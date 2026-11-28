@@ -144,7 +144,21 @@ pub SealAt seal_at(Str dir) {
     if (!filesystem.exists(ptr)) { return SealAt {.on = sealed_root(dir), .key = []}; }
     Str kf = str_trim(filesystem.read_all(ptr));
     List(Int) k = if (str_len(kf) == 0) { [] } else { filesystem.read_bytes(kf) };
-    return SealAt {.on = true, .key = if (k.len() == 32) { k } else { [] }};
+    return SealAt {.on = true, .key = if (k.len() == 32 && seal_key_fits(dir, k)) { k } else { [] }};
+}
+
+// C-8. The pointer is a plain file: someone who can write the directory
+// could point it at a key of their own, and every file they then planted
+// sealed under it would open. A cosigner directory's root key is sealed
+// under the real key (format 2) and is read at every turn, so a key it
+// does not open under is not the directory's: nothing opens, nothing is
+// written. (A root in the clear or in format 1 is a migration under way,
+// and reads as nothing in a sealed directory anyway.)
+@requires(filesystem)
+Bool seal_key_fits(Str dir, List(Int) k) {
+    List(Int) r = filesystem.read_bytes(dir + "/root");
+    if (r.len() < 36 || r[0..8] != seal_magic2()) { return true; }
+    return match unseal_bytes(k, "root", r) { Some(_) => true, None => false };
 }
 
 // A directory sealed although its pointer is not there: its mark, the
@@ -162,6 +176,29 @@ pub Bool seal_put(Str path, List(Int) b) {
     if (!s.on) { return filesystem.write_secret(path, b); }
     List(Int) sealed = seal_bytes(s.key, seal_base_of(path), b);
     return sealed.len() > 0 && filesystem.write_secret(path, sealed);
+}
+
+// `b` put at `path` whole (C-8): written to a hidden file beside it (mode
+// 0600; no sealing pass takes a name starting with "." for a secret) and
+// renamed over it, so a run cut short leaves the old file or the new one,
+// never part of each.
+@requires(filesystem)
+pub Bool put_file_whole(Str path, List(Int) b) {
+    Str tmp = seal_dir_of(path) + "/." + seal_base_of(path) + ".seal-tmp";
+    if (filesystem.write_secret(tmp, b) && filesystem.rename(tmp, path)) { return true; }
+    _ = filesystem.remove(tmp);
+    return false;
+}
+
+// A secret file put whole (put_file_whole), sealed for its own name when its
+// directory is sealed, and not written at all when the key is not there
+// (as seal_put).
+@requires(filesystem)
+pub Bool seal_replace(Str path, List(Int) b) {
+    SealAt s = seal_at(seal_dir_of(path));
+    if (!s.on) { return put_file_whole(path, b); }
+    List(Int) x = seal_bytes(s.key, seal_base_of(path), b);
+    return x.len() > 0 && put_file_whole(path, x);
 }
 
 // A file's contents, opened when it is sealed ([] when it cannot be). In a

@@ -151,14 +151,27 @@ Bool move_file(Str from, Str to) {
     return ok;
 }
 
+// A secret file moved to `to` (C-8): sealed for its own name, a sealed file
+// opens only under it (boxseal.resid), so a rename would leave the
+// configuration at cg-<e>.cfg sealed for pending-...cfg, which opens
+// nowhere. It is opened and put whole at `to`, sealed for that name; the
+// pending one is wiped with the rest of its set. One that does not open is
+// not moved.
+@requires(filesystem)
+Bool move_secret(Str from, Str to) {
+    if (!filesystem.exists(from)) { return true; }
+    List(Int) b = seal_get(from);
+    return b.len() > 0 && seal_replace(to, b);
+}
+
 @requires(filesystem)
 Bool promote_set(Str dir, Str tag, Int e, Quorum nq, List(Int) me) {
     Str s = f"{e}";
     List(Int) kitb = seal_get(pending_file(dir, tag, "kitb"));
     List(Int) kb = seal_get(pending_file(dir, tag, "kb"));
     Str half = dir + "/kit-half-" + s + ".raw";
-    Bool ok = move_file(pending_file(dir, tag, "cfg"), dir + "/cg-" + s + ".cfg")
-        && move_file(pending_file(dir, tag, "kitb"), dir + "/kit-b-" + s)
+    Bool ok = move_secret(pending_file(dir, tag, "cfg"), dir + "/cg-" + s + ".cfg")
+        && move_secret(pending_file(dir, tag, "kitb"), dir + "/kit-b-" + s)
         && (kitb.len() != 32 || kb.len() != 32 || filesystem.exists(half) || seal_put(half, kitb.concat(kb)))
         && promote_kv(dir, tag, s, nq, me)
         && move_file(pending_file(dir, tag, "invite"), dir + "/reshare-" + s + ".invite")

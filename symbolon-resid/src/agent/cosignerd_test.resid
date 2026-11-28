@@ -13,6 +13,7 @@ import "serials.resid";
 import "device.resid";
 import "cosignerd.resid";
 import "epochfiles.resid";
+import "boxseal.resid";
 import "cggmp_store.resid";
 import "../recovery/recovery.resid";
 import "crypto.resid";
@@ -235,4 +236,57 @@ test "a kept log copy is replaced only by a log that holds every kept event unch
     // Shorter (a rollback), or another event at 1 (a fork).
     expect(extends_kept(kept, [raw([1], 0)], 0)).toBeFalse();
     expect(extends_kept(kept, [raw([1], 0), raw([9], 0), raw([3], 0)], 0)).toBeFalse();
+}
+
+// ─── Sealed at rest (C-8) ───────────────────────────────────────
+
+// A cosigner directory sealed under `k` (in `run`, as a Home box or
+// cosseal.resid puts it in memory), its root key sealed.
+@requires(filesystem, declassify)
+Str sealed_dir(List(Int) k) {
+    Str d = fresh_dir();
+    Str run = fresh_dir();
+    _ = filesystem.write_secret(run + "/box.key", k);
+    _ = filesystem.write_all(d + "/" + seal_ptr_name(), run + "/box.key");
+    _ = put_secret_file(d + "/root", rep(2, 32));
+    return d;
+}
+
+// A sealed file opens only under its own name, so a re-share's outcome,
+// sealed for its pending names, was renamed to cg-<e>.cfg and kit-b-<e>
+// where it opened nowhere: the promoted epoch was not dealt from.
+@requires(filesystem, declassify)
+test "on a sealed directory a re-share's outcome opens under its epoch's names once promoted (C-8)" {
+    Str d = sealed_dir(rep(3, 32));
+    expect(put_secret_file(d + "/cg-1.cfg", cg_cfg_encode(cfg_of(1)))).toBeTrue();
+    Cosigner c = cosigner_in(d);
+    List(Int) t2 = rep(20, 32);
+    expect(keep_reshare(d, invite_to(2, 3), Some(cfg_of(2)), rep(5, 32), t2)).toBeTrue();
+    _ = kit_key_kept(c, rep(4, 32), rep(12, 32));
+    List(SignedEvent) es = [inception(), ev(1, ReshareBody(q_of(2, t2, [])))];
+    expect(promote_reshares(d, es, 2, c.cfg.party)).toEqual(1);
+    expect(is_sealed(filesystem.read_bytes(d + "/cg-2.cfg"))).toBeTrue();
+    expect(dealt_from(c, q_of(2, t2, []), es)).toEqual("2");
+    expect(hex_encode(get_file(d + "/kit-b-2"))).toEqual(hex_encode(rep(5, 32)));
+    expect(half_key(c)).toEqual(hex_encode(rep(12, 32)));
+    expect(pending_left(d, filesystem.list_dir(d), 0, 0)).toEqual(0);
+}
+
+// The pointer to the key in memory is a plain file: pointed at a key of
+// someone else's, it opened what they sealed under it.
+@requires(filesystem, declassify)
+test "a cosigner directory pointed at another key opens nothing and writes nothing (C-8)" {
+    Str d = sealed_dir(rep(3, 32));
+    expect(put_secret_file(d + "/cg-1.cfg", [1, 2, 3])).toBeTrue();
+    expect(hex_encode(get_file(d + "/cg-1.cfg"))).toEqual(hex_encode([1, 2, 3]));
+    Str good = filesystem.read_all(d + "/" + seal_ptr_name());
+    Str run = fresh_dir();
+    _ = filesystem.write_secret(run + "/evil.key", rep(4, 32));
+    _ = filesystem.write_all(d + "/" + seal_ptr_name(), run + "/evil.key");
+    _ = filesystem.write_secret(d + "/cg-2.cfg", seal_bytes(rep(4, 32), "cg-2.cfg", [9, 9]));
+    expect(hex_encode(get_file(d + "/cg-2.cfg"))).toEqual("");
+    expect(hex_encode(get_file(d + "/cg-1.cfg"))).toEqual("");
+    expect(put_secret_file(d + "/cg-3.cfg", [7])).toBeFalse();
+    _ = filesystem.write_all(d + "/" + seal_ptr_name(), good);
+    expect(hex_encode(get_file(d + "/cg-1.cfg"))).toEqual(hex_encode([1, 2, 3]));
 }

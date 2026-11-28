@@ -318,7 +318,7 @@ Str pass_file_of(Str flag) {
     return if (str_len(str_trim(filesystem.read_all(docker_secret()))) > 0) { docker_secret() } else { "" };
 }
 
-Str chomp(Str l) {
+pub Str chomp(Str l) {
     Int n = str_len(l);
     if (n > 0 && (str_slice(l, n - 1, n) == "\n" || str_slice(l, n - 1, n) == "\r")) { return chomp(str_slice(l, 0, n - 1)); }
     return l;
@@ -380,13 +380,16 @@ List(Int) fail_key(Str m) { eprintln(m); return []; }
 // it lies, for its path (boxseal.resid, R4-9): an empty or missing file,
 // or one sealed already, stays as it is; with `again`, a file sealed in
 // format 1 (one constant for every path) is sealed again for its path.
+// C-8: the sealed file is written beside it (a hidden name, which no
+// sealing pass takes for a secret) and renamed over it, so a run cut short
+// leaves the file whole, in the clear or sealed, never half of each.
 @requires(filesystem)
 pub Bool seal_in_place(Str root, Str rel, List(Int) k, Bool again) {
     Str path = root + "/" + rel;
     List(Int) b = filesystem.read_bytes(path);
     if (b.len() == 0 || (is_sealed(b) && !(again && is_sealed1(b)))) { return true; }
     Option(List(Int)) s = seal_again(k, rel, b);
-    return match s { None => false, Some(x) => filesystem.write_secret(path, x) };
+    return match s { None => false, Some(x) => put_file_whole(path, x) };
 }
 
 // A box file's contents (`rel` below the box's directory `dir`): opened
@@ -403,7 +406,7 @@ pub List(Int) box_file(Str dir, Str rel, List(Int) k) {
 pub Bool cos_secret_name(Str n) { return seal_secret_name(n); }
 
 @requires(filesystem)
-Bool seal_cos_dir(Str cos, List(Str) names, Int i, List(Int) k, Bool again) {
+pub Bool seal_cos_dir(Str cos, List(Str) names, Int i, List(Int) k, Bool again) {
     if (i >= names.len()) { return true; }
     Bool ok = !cos_secret_name(names[i]) || seal_in_place(cos, names[i], k, again);
     return ok && seal_cos_dir(cos, names, i + 1, k, again);
@@ -420,7 +423,7 @@ Bool seal_people(Str dir, List(Str) people, Int i, List(Int) k, Bool again) {
 // The directory marked sealed (boxseal.resid seal_mark_name): so it stays
 // sealed when its pointer is taken away.
 @requires(filesystem)
-Bool seal_mark(Str d) { return filesystem.exists(d + "/" + seal_mark_name()) || filesystem.write_all(d + "/" + seal_mark_name(), "sealed"); }
+pub Bool seal_mark(Str d) { return filesystem.exists(d + "/" + seal_mark_name()) || filesystem.write_all(d + "/" + seal_mark_name(), "sealed"); }
 
 // Every object of the relay's directory store (its claim and challenge
 // keys, sign-in sessions, mailboxes, logs, blobs), sealed where it lies,
@@ -494,7 +497,7 @@ pub Int seal_format_at(Str dir, List(Int) k) {
 pub Bool seal_format_write(Str dir, List(Int) k, Str v) {
     _ = filesystem.create_dir(dir + "/seal");
     List(Int) x = seal_bytes(k, seal_format_rel(), str_to_bytes(v));
-    return x.len() > 0 && filesystem.write_secret(seal_format_file(dir), x);
+    return x.len() > 0 && put_file_whole(seal_format_file(dir), x);
 }
 
 @requires(filesystem)
@@ -977,7 +980,7 @@ Bool wipe_run(Str r) {
 }
 
 @requires(filesystem)
-Bool wipe_names(Str r, List(Str) ns, Int i) {
+pub Bool wipe_names(Str r, List(Str) ns, Int i) {
     if (i >= ns.len()) { return true; }
     Str p = r + "/" + ns[i];
     _ = if (filesystem.exists(p)) { filesystem.write_secret(p, zeros_n(filesystem.read_bytes(p).len(), ListBuf())) && filesystem.remove(p) } else { true };
