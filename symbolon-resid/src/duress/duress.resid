@@ -33,8 +33,9 @@ pub Int blob_len() { return 12 + profile_len() + 16; }
 pub Int slot_len() { return 65 + profile_len() + 16; }
 
 // SPEC 6.1: Argon2id m = 256 MiB, t = 3, p = 1, what new devices use
-// (measured with this Resid's Argon2id: about 5 s and 1.5 GB resident a
-// stretch). Devices made before it used OWASP's minimum, m = 19 MiB, t = 2
+// (measured with this Resid's Argon2id: about 5 s and 1.0-1.1 GB resident
+// for one unlock, up to 2.2 GB for a command that stretches several times).
+// Devices made before it used OWASP's minimum, m = 19 MiB, t = 2
 // (the legacy parameters): an unprotected one is moved to the SPEC's at
 // its next unlock under each PIN (device.resid unlock_dir), and nothing is
 // sealed under the legacy parameters again. Tests use m = 64 KiB, t = 1
