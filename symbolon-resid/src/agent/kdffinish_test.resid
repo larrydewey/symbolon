@@ -8,11 +8,11 @@
 //   (256 MiB, 3 passes), not the legacy ones (19 MiB, 2 passes).
 // - A new or changed PIN (and duress PIN) has at least 8 characters; a
 //   PIN chosen before under the old minimum of 4 still opens its device.
-// - A device made under the legacy parameters has each profile moved to
-//   the SPEC's at its next unlock under that profile's PIN (both files
-//   written whole), after which the legacy stretch opens nothing; `device
-//   security-update` (both PINs) finishes it, and a configuration edited
-//   back to weaker parameters brings back nothing weaker.
+// - A device made under the legacy parameters writes nothing at an unlock;
+//   `device security-update` (both PINs) moves both profiles to the SPEC's
+//   (both files written whole), after which the legacy stretch opens
+//   nothing, and a configuration edited back to weaker parameters brings
+//   back nothing weaker.
 // - `--fast-kdf` needs SYMBOLON_TEST_FAST_KDF=1 (run these tests without
 //   it).
 // - The first security key of the real profile seals its blob under a

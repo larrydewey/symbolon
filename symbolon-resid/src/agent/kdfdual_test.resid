@@ -1,0 +1,107 @@
+// D-7: while an unprotected device moves off the legacy Argon2id
+// parameters (its duress profile still under them), a new PIN equal to the
+// duress PIN is refused under the real PIN, and nothing is written. A file
+// of its own (kdfpin_test.resid has the rest): a test binary keeps each
+// 256 MiB stretch's memory to its end, and one file holds about six.
+// Devices in target/test-kdfdual/; the helpers are kdfpin_test.resid's.
+
+import "../types.resid";
+import "../duress/duress.resid";
+import "state.resid";
+import "common.resid";
+import "device.resid";
+import "fidokey.resid";
+import "keycli.resid";
+import "secupdate.resid";
+import "crypto.resid";
+import "word.resid";
+
+List(Int) rep(Int b, Int n) { return if (n <= 0) { [] } else { [b].concat(rep(b, n - 1)) }; }
+
+@requires(filesystem)
+Str fresh_dir() {
+    _ = filesystem.create_dir("target");
+    _ = filesystem.create_dir("target/test-kdfdual");
+    Str d = "target/test-kdfdual/" + hex_encode(random_bytes(8));
+    _ = filesystem.create_dir(d);
+    return d;
+}
+
+DeviceConfig cfg_none() {
+    return DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = true, .argon_m_kib = 0, .argon_t = 0, .salt = [],
+        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
+}
+
+DeviceConfig with_params(DeviceConfig c, Int m, Int t) {
+    return DeviceConfig {.relay_host = c.relay_host, .relay_port = c.relay_port, .ca = c.ca, .witnesses = c.witnesses, .unprotected = c.unprotected,
+        .argon_m_kib = m, .argon_t = t, .salt = c.salt, .tpm_dk = c.tpm_dk, .tpm_unlock_a = c.tpm_unlock_a, .tpm_unlock_b = c.tpm_unlock_b,
+        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = c.hpke_pub, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers};
+}
+
+@requires(filesystem)
+DeviceConfig cfg(Str dir) { return load_config(dir) else { cfg_none() }; }
+
+Str pin() { return "24682468"; }
+Str dpin() { return "13571357"; }
+
+// An unprotected device, its log id set (no relay is asked).
+@requires(filesystem, device, declassify, provision, network, environment)
+DeviceConfig made(Str dir, Str p, Str d, Bool fast) {
+    _ = device_new_pins(dir, "relay.invalid", 1, true, false, fast, "", p, d);
+    DeviceConfig c = with_log(cfg(dir), [], rep(9, 32), 0, []);
+    _ = save_config(dir, c);
+    return c;
+}
+
+// The profile `p` opens sealed again, as it is, under PIN `np` stretched
+// under (m, t): both files written, as a PIN change writes them.
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Bool reseal(Str dir, DeviceConfig c, Str p, Str np, Int m, Int t) {
+    Unlocked u = unlock_dir(dir, c, p);
+    if (u.kind != 1 && u.kind != 2) { return false; }
+    OwnList o = open_own(dir, u.ukey);
+    List(Secret(UInt(8))) nk = unlock_key(pin_stretch(pin_bytes(np), c.salt, m, t), c.salt);
+    List(Secret(UInt(8))) none = [];
+    List(Secret(UInt(8))) plain = if (u.kind == 1) { encode_real(u.real) else { none } } else { encode_duress(u.duress) else { none } };
+    List(Int) blob = seal_blob(nk, random_bytes(12), plain);
+    Bool ok = write_change(dir, o, o.list, nk, u.wrap, blob, duress_list(dir, o));
+    return ok;
+}
+
+// A device as one made before this change: PIN and duress PIN under the
+// legacy parameters, which its configuration names.
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+DeviceConfig legacy_device(Str dir) {
+    DeviceConfig c = made(dir, pin(), dpin(), true);
+    _ = reseal(dir, c, pin(), pin(), 19456, 2);
+    _ = reseal(dir, c, dpin(), dpin(), 19456, 2);
+    DeviceConfig l = with_params(c, 19456, 2);
+    _ = save_config(dir, l);
+    return l;
+}
+
+// Which profile file `p` stretched under (m, t) opens ("" for none).
+@requires(filesystem, device, declassify, provision, network, environment)
+Str opens_under(Str dir, DeviceConfig c, Str p, Int m, Int t) {
+    Found f = find_own(dir, c, pin_stretch(pin_bytes(p), c.salt, m, t), true);
+    OwnList o = f.o;
+    return o.which;
+}
+
+@requires(filesystem, declassify)
+Str real_bytes(Unlocked u) { return hex_encode(reveal(u.real.share)) + hex_encode(reveal(u.real.cc)) + hex_encode(reveal(u.real.vault_key)) + hex_encode(reveal(u.real.dek)); }
+
+@requires(filesystem, declassify)
+Str duress_bytes(Unlocked u) { return hex_encode(reveal(u.duress.share)) + hex_encode(reveal(u.duress.subkey)) + hex_encode(reveal(u.duress.vault_key)) + hex_encode(reveal(u.duress.hpke_priv)); }
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "while the duress profile is under the legacy parameters a new PIN equal to the duress PIN is still refused" {
+    Str dir = fresh_dir();
+    DeviceConfig c = legacy_device(dir);
+    expect(device_pin_with(dir, c, pin(), dpin())).toEqual(1);
+    // Both profiles are as they were (each 256 MiB stretch stays in a test
+    // binary's memory to its end, so these checks use the cheap legacy
+    // stretch).
+    expect(opens_under(dir, c, dpin(), 19456, 2) == "").toBeFalse();
+    expect(opens_under(dir, c, pin(), 19456, 2) == "").toBeFalse();
+}

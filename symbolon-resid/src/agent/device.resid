@@ -206,11 +206,12 @@ pub List(Secret(UInt(8))) seal_stretch(Str dir, DeviceConfig c, List(Secret(UInt
 }
 
 // Whether this unprotected device may still hold a profile sealed under
-// the legacy parameters: its configuration still names them. Each PIN's
-// profile moves to the SPEC's at its next unlock (unlock_dir); the
-// configuration names the SPEC's once both have, which only `device
-// security-update` can tell, given both PINs (finish_kdf_update). Until
-// then each unlock stretches the PIN under both, whichever PIN it is.
+// the legacy parameters: its configuration still names them. Both
+// profiles move to the SPEC's in `device security-update`, given both PINs
+// (finish_kdf_update), which then has the configuration name the SPEC's.
+// Until then each unlock stretches the PIN under both, whichever PIN it
+// is, and writes nothing (unlock_v2_dual); a PIN change seals the new PIN
+// under the SPEC's.
 pub Bool kdf_dual(DeviceConfig c) { return c.unprotected && is_legacy_kdf(c.argon_m_kib, c.argon_t); }
 
 @requires(filesystem)
@@ -386,13 +387,18 @@ Unlocked unlock_v2(Str dir, DeviceConfig c, List(Secret(UInt(8))) st, Bool a_fir
     return u;
 }
 
-// The move off the legacy parameters (an unprotected device, kdf_dual):
-// the PIN stretched under both, always both and both lists tried, so the
-// work does not depend on which PIN it is or which profile has moved. A
-// profile that opens under the legacy stretch only is sealed again under
-// the SPEC's (move_kdf), written as a PIN change is (both files, whole,
-// each a new file renamed over the old one), and opened under it from then
-// on; its legacy header is gone from the device.
+// An unlock while the device moves off the legacy parameters (an
+// unprotected device, kdf_dual): the PIN stretched under both, always both
+// and both lists tried, so the work does not depend on which PIN it is or
+// which profile has moved. It writes nothing (D7-1): a profile moved at
+// its first unlock would have written the files at the duress PIN's first
+// use, typically under coercion, while the real PIN's profile moved on the
+// first day, and the files' times or an earlier copy would have told the
+// two apart. The profiles move together in `device security-update`
+// (finish_kdf_update), which has both PINs. The stretched PIN kept is the
+// SPEC's whichever opened, so that a change this command seals under it
+// (act_pin) is never under the legacy parameters; the unlock key kept is
+// the one that opened (it opens the profile's list and blob).
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 Unlocked unlock_v2_dual(Str dir, DeviceConfig c, List(Secret(UInt(8))) st_old, List(Secret(UInt(8))) st_new, Bool a_first) {
     Found fn = find_own(dir, c, st_new, a_first);
@@ -400,25 +406,21 @@ Unlocked unlock_v2_dual(Str dir, DeviceConfig c, List(Secret(UInt(8))) st_old, L
     if (fn.o.which != "") { Unlocked n = unlock_found(dir, fn, st_new); return n; }
     if (fo.o.which == "") { return with_stretched(unlocked_none(), st_new); }
     Unlocked u = unlock_found(dir, fo, st_old);
-    if (u.kind != 1 && u.kind != 2) { return u; }
-    Unlocked m = move_kdf(dir, c, u, st_new);
-    return m;
+    return with_stretched(u, st_new);
 }
 
-// `u` (opened under the legacy stretch) sealed again under the SPEC's
-// stretch `st_new`: its blob under the new unlock key, its file's header
-// too. When that cannot be written the profile opens as it did, this
-// once, and the move is tried again at the next unlock; its stretched PIN
-// is the SPEC's either way, so that whatever this command seals again
-// under it (act_pin) is never under the legacy parameters.
+// `u` (opened under the PIN) sealed again under the SPEC's stretch
+// `st_new`: its blob under the new unlock key, its file's header too,
+// written as a PIN change is (both files, whole, each a new file renamed
+// over the old one). False when that cannot be written or does not open
+// again; the profile is then as it was.
 @requires(filesystem, declassify, provision)
-pub Unlocked move_kdf(Str dir, DeviceConfig c, Unlocked u, List(Secret(UInt(8))) st_new) {
+pub Bool move_kdf(Str dir, DeviceConfig c, Unlocked u, List(Secret(UInt(8))) st_new) {
     List(Secret(UInt(8))) nk = unlock_key(st_new, c.salt);
     List(Secret(UInt(8))) p = own_plain(u);
     List(Int) blob = if (p.len() == 0) { [] } else { seal_blob(nk, random_bytes(12), p) };
     Bool ok = blob.len() == blob_len() && unlock(nk, blob, []).kind == u.kind && repin_file(dir, u, nk, blob);
-    if (!ok) { eprintln("device: cannot move the profile to the stronger PIN stretch now; it is tried again at the next unlock"); return with_stretched(u, st_new); }
-    return with_ukey(with_stretched(u, st_new), nk);
+    return ok;
 }
 
 // The profile list `f` names, opened: with W from the list (a touch of

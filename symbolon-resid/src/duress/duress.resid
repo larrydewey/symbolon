@@ -36,8 +36,9 @@ pub Int slot_len() { return 65 + profile_len() + 16; }
 // (measured with this Resid's Argon2id: about 5 s and 1.0-1.1 GB resident
 // for one unlock, up to 2.2 GB for a command that stretches several times).
 // Devices made before it used OWASP's minimum, m = 19 MiB, t = 2
-// (the legacy parameters): an unprotected one is moved to the SPEC's at
-// its next unlock under each PIN (device.resid unlock_dir), and nothing is
+// (the legacy parameters): an unprotected one is moved to the SPEC's by
+// `device security-update`, under both PINs at once (an unlock before it
+// writes nothing: device.resid unlock_v2_dual), and nothing is
 // sealed under the legacy parameters again. Tests use m = 64 KiB, t = 1
 // (`--fast-kdf`, which the command line takes only with
 // SYMBOLON_TEST_FAST_KDF=1 set). Each device records its parameters in its

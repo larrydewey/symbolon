@@ -4,11 +4,11 @@
 //   (256 MiB, 3 passes), not the legacy ones (19 MiB, 2 passes).
 // - A new or changed PIN (and duress PIN) has at least 8 characters; a
 //   PIN chosen before under the old minimum of 4 still opens its device.
-// - A device made under the legacy parameters has each profile moved to
-//   the SPEC's at its next unlock under that profile's PIN (both files
-//   written whole), after which the legacy stretch opens nothing; `device
-//   security-update` (both PINs) finishes it, and a configuration edited
-//   back to weaker parameters brings back nothing weaker.
+// - A device made under the legacy parameters opens under either PIN and
+//   writes nothing at an unlock (D7-1); `device security-update` (both
+//   PINs, kdffinish_test.resid) moves both profiles, after which the legacy
+//   stretch opens nothing, and a configuration edited back to weaker
+//   parameters brings back nothing weaker.
 // - `--fast-kdf` needs SYMBOLON_TEST_FAST_KDF=1 (run these tests without
 //   it).
 // - The first security key of the real profile seals its blob under a
@@ -142,38 +142,34 @@ test "a PIN or duress PIN shorter than 8 characters is refused when chosen; one 
     expect(unlock_dir(dir, c, dpin()).kind).toEqual(2);
 }
 
-@requires(filesystem, device, declassify, provision, network, environment, clock)
-test "a legacy device's profile moves to the SPEC's parameters at its next unlock, under either PIN, and the legacy stretch opens it no more" {
-    Str dir = fresh_dir();
-    DeviceConfig c = legacy_device(dir);
-    expect(opens_under(dir, c, pin(), 19456, 2) == "").toBeFalse();
-    expect(opens_under(dir, c, dpin(), 19456, 2) == "").toBeFalse();
-    Unlocked r0 = unlock_dir(dir, c, pin());
-    expect(r0.kind).toEqual(1);
-    // The real profile has moved; its legacy header is gone.
-    expect(opens_under(dir, c, pin(), 19456, 2)).toEqual("");
-    // The duress profile has not been unlocked: it is as it was.
-    expect(opens_under(dir, c, dpin(), 19456, 2) == "").toBeFalse();
-    Unlocked d0 = unlock_dir(dir, c, dpin());
-    expect(d0.kind).toEqual(2);
-    expect(opens_under(dir, c, dpin(), 19456, 2)).toEqual("");
-    // Both open again, to what they held.
-    Unlocked r1 = unlock_dir(dir, c, pin());
-    expect(r1.kind).toEqual(1);
-    expect(real_bytes(r1)).toEqual(real_bytes(r0));
-    expect(unlock_dir(dir, c, "99999999").kind).toEqual(0);
+// Every file in the device directory: its name, size, time of last change
+// and bytes.
+@requires(filesystem)
+Str snapshot(Str dir) { return snap_of(dir, filesystem.list_dir(dir), 0, ""); }
+
+@requires(filesystem)
+Str snap_of(Str dir, List(Str) ns, Int i, Str acc) {
+    if (i >= ns.len()) { return acc; }
+    Str f = dir + "/" + ns[i];
+    return snap_of(dir, ns, i + 1, acc + ns[i] + f" {filesystem.size(f)} {filesystem.modified_ms(f)} " + hex_encode(get_file(f)) + "\n");
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
-test "while the duress profile is under the legacy parameters a new PIN equal to the duress PIN is still refused" {
+test "while a legacy device moves, an unlock under either PIN writes nothing, so the first use of the duress PIN leaves no trace (D7-1)" {
     Str dir = fresh_dir();
     DeviceConfig c = legacy_device(dir);
-    expect(device_pin_with(dir, c, pin(), dpin())).toEqual(1);
-    // The duress profile is still under its PIN, as it was, and the real
-    // one moved (each 256 MiB stretch stays in a test binary's memory to
-    // its end, so these checks use the cheap legacy stretch).
+    Str s0 = snapshot(dir);
+    // The duress PIN first, as under coercion, then the real PIN.
+    Unlocked d0 = unlock_dir(dir, c, dpin());
+    expect(d0.kind).toEqual(2);
+    expect(snapshot(dir)).toEqual(s0);
+    Unlocked r0 = unlock_dir(dir, c, pin());
+    expect(r0.kind).toEqual(1);
+    expect(snapshot(dir)).toEqual(s0);
+    // Both profiles are still under the legacy stretch until the update.
+    expect(opens_under(dir, c, pin(), 19456, 2) == "").toBeFalse();
     expect(opens_under(dir, c, dpin(), 19456, 2) == "").toBeFalse();
-    expect(opens_under(dir, c, pin(), 19456, 2)).toEqual("");
+    expect(unlock_dir(dir, c, "99999999").kind).toEqual(0);
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
