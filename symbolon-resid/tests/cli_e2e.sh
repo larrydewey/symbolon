@@ -80,6 +80,9 @@ fi
 # The tests' Argon2id parameters and short PINs are refused (D-7).
 printf '24682468\n\n' | env -u SYMBOLON_TEST_FAST_KDF "$BIN" device new "$W/devfast" 127.0.0.1 "$RP" --unprotected --fast-kdf > "$W/fast.log" 2>&1 && fail "--fast-kdf was taken without SYMBOLON_TEST_FAST_KDF=1"
 grep -q "for tests only" "$W/fast.log" && [ ! -e "$W/devfast/config.cbor" ] || fail "--fast-kdf refusal: $(cat "$W/fast.log")"
+printf 'correct horse battery staple\n' > "$W/cosfast.pass"
+env -u SYMBOLON_TEST_FAST_KDF "$BIN" cosigner new "$W/cosfast" 127.0.0.1 "$RP" --seal passphrase --passphrase-file "$W/cosfast.pass" --fast-kdf > "$W/cosfast.log" 2>&1 && fail "cosigner --fast-kdf was taken without SYMBOLON_TEST_FAST_KDF=1"
+grep -q "for tests only" "$W/cosfast.log" && [ ! -e "$W/cosfast/root" ] || fail "cosigner --fast-kdf refusal: $(cat "$W/cosfast.log")"
 printf '1234567\n\n' | run 120 "$BIN" device new "$W/devshort" 127.0.0.1 "$RP" --unprotected --fast-kdf > "$W/short.log" 2>&1 && fail "a 7-character PIN was taken"
 grep -q "at least 8 characters" "$W/short.log" || fail "short PIN refusal: $(cat "$W/short.log")"
 DEV=$(printf '24682468\n13571357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new"

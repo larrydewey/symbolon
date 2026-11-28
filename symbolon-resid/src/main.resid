@@ -551,12 +551,14 @@ Int main_cmd() {
     if (a1 == "home" && a2 == "serve" && n >= 4) { return home_serve(args.get(3), args.get(0), flag_arg("--passphrase-file", 1, 4), flag_arg("--run", 1, 4)); }
     if (a1 == "home" && a2 == "pair-serve" && n == 5) { return home_pair_serve(args.get(3), args.get(4), args.get(0)); }
     if (a1 == "home" && a2 == "pair-child" && n == 6) { return home_pair_child(args.get(3), str_parse_int(args.get(4)), args.get(5)); }
+    if (a1 == "cosigner" && a2 == "new" && positional(3) == 6 && has_flag("--fast-kdf", 6) && !fast_kdf_allowed()) { eprintln("cosigner: --fast-kdf is for tests only (it makes the passphrase easy to guess from a copy of the cosigner's files): it needs SYMBOLON_TEST_FAST_KDF=1"); return 1; }
     if (a1 == "cosigner" && a2 == "new" && positional(3) == 6) { return cos_new(args.get(3), args.get(4), str_parse_int(args.get(5)), ca_text(), seal_opts(6)); }
     if (a1 == "cosigner" && a2 == "pair" && n == 5) { return cosignerd_pair(args.get(3), args.get(4)); }
     if (a1 == "cosigner" && a2 == "serve" && (positional(3) == 4 || positional(3) == 5)) {
         Int cp = positional(3);
         return cos_serve(args.get(3), if (cp == 5) { args.get(4) } else { "" }, args.get(0), flag_arg("--passphrase-file", 1, cp), flag_arg("--run", 1, cp));
     }
+    if (a1 == "cosigner" && a2 == "secure" && positional(3) == 4 && has_flag("--fast-kdf", 4) && !fast_kdf_allowed()) { eprintln("cosigner: --fast-kdf is for tests only (it makes the passphrase easy to guess from a copy of the cosigner's files): it needs SYMBOLON_TEST_FAST_KDF=1"); return 1; }
     if (a1 == "cosigner" && a2 == "secure" && positional(3) == 4) { return cos_secure(args.get(3), seal_opts(4)); }
     if (a1 == "cosigner" && a2 == "status" && n == 4) { return cos_status(args.get(3)); }
     if (a1 == "cosigner" && a2 == "serve-for" && n == 6) { return cosignerd_serve_for(args.get(3), args.get(4), str_parse_int(args.get(5))); }
