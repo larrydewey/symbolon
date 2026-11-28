@@ -1,6 +1,6 @@
 // A cosigner's keys sealed at rest on its own machine (agent/cosseal.resid,
-// C-8), to a passphrase (the TPM path is the Home box's, home.resid; no
-// test here touches a TPM), over fresh directories under /tmp.
+// C-8), to a passphrase; the TPM only under the TPM simulator
+// (SYMBOLON_TEST_TPM_SIM=1, tests/tpm_bridge.py), over fresh directories under /tmp.
 
 import "../types.resid";
 import "state.resid";
@@ -85,7 +85,7 @@ test "cosigner secure seals every secret of a cosigner made in the clear, for it
     expect(str_contains(cos_status_json(d), "in the clear")).toBeTrue();
     expect(cos_secure(d, pass_opts(d))).toEqual(0);
     expect(cos_seal_kind(d)).toEqual("passphrase");
-    expect(str_contains(cos_status_json(d), "\"sealed\": true, \"seal\": \"passphrase\", \"reminder\": \"\"")).toBeTrue();
+    expect(str_contains(cos_status_json(d), "\"sealed\": true, \"seal\": \"passphrase\", \"recovery\": false, \"reminder\": \"\"")).toBeTrue();
     expect(unsealed_on_disk(d, secret_names(), 0, "")).toEqual("");
     List(Int) rs = filesystem.read_bytes(d + "/root");
     expect(is_sealed(rs) && !contains_bytes(rs, root[0..8], 0)).toBeTrue();
@@ -128,7 +128,7 @@ test "a sealed cosigner refuses a share planted in the clear or under another na
     expect(cos_ready(d, pass_opts(d).pass_file, "")).toBeTrue();
     expect(hex_encode(filesystem.read_bytes(d + "/cg-9.cfg"))).toEqual("0909");
     expect(hex_encode(get_file(d + "/cg-9.cfg"))).toEqual("");
-    expect(seal_format_at(d, cos_open_key(d, pass_opts(d).pass_file))).toEqual(3);
+    expect(seal_format_at(d, cos_open_key(d, pass_opts(d).pass_file))).toEqual(4);
     // The pointer, the mark and the marker all gone: still sealed (its root
     // key is), nothing opens, nothing is written in the clear.
     _ = cos_unpoint(d);
@@ -154,7 +154,7 @@ test "a sealed cosigner whose key file is gone does not run, and a sealing cut s
     expect(seal_format_write(d, k, "1")).toBeTrue();
     expect(seal_in_place(d, "cg-1.cfg", k, false)).toBeTrue();
     expect(cos_ready(d, pass_opts(d).pass_file, "")).toBeTrue();
-    expect(seal_format_at(d, k)).toEqual(3);
+    expect(seal_format_at(d, k)).toEqual(4);
     expect(unsealed_on_disk(d, secret_names(), 0, "")).toEqual("");
     expect(unopened(d, secret_names(), 0, "")).toEqual("");
     // The sealed key taken away: the directory stays sealed and is refused.
@@ -198,4 +198,176 @@ test "a cosigner on a Home box is left to the box" {
     expect(filesystem.exists(box_key_file(d))).toBeFalse();
     expect(filesystem.exists(d + "/" + seal_ptr_name())).toBeFalse();
     expect(is_sealed(filesystem.read_bytes(d + "/root"))).toBeFalse();
+}
+
+// ─── The red team's round (C8-1 .. C8-4) ────────────────────────
+// These use only names that were there before the fixes, so they run
+// against both.
+
+// C8-1: a cosigner in the clear was sealed to the TPM at its next serve,
+// with nobody asking, which tied its backups to this machine's TPM. Run
+// under the TPM simulator (SYMBOLON_TEST_TPM_SIM=1, tests/tpm_bridge.py)
+// that is what this catches; without a TPM it holds either way.
+@requires(filesystem, declassify, provision, environment, device)
+test "a cosigner in the clear stays in the clear across serve unless it is secured (C8-1)" {
+    Str d = clear_cosigner();
+    expect(cos_ready(d, "", "")).toBeTrue();
+    expect(cos_seal_kind(d)).toEqual("clear");
+    expect(filesystem.exists(d + "/seal/box.key")).toBeFalse();
+    expect(is_sealed(filesystem.read_bytes(d + "/root"))).toBeFalse();
+    expect(unopened(d, secret_names(), 0, "")).toEqual("");
+    expect(str_contains(cos_status_json(d), "\"sealed\": false")).toBeTrue();
+}
+
+// C8-1: sealed to the TPM with a recovery passphrase, the directory opens
+// with the passphrase once the TPM does not open it (here: the sealed
+// key's salt changed, so the TPM's HMAC is another). Only under the TPM
+// simulator; elsewhere it says "skipped".
+@requires(filesystem, declassify, provision, environment, device)
+Str tpm_recovery_case() {
+    if (environment.get("SYMBOLON_TEST_TPM_SIM") != "1") { return "skipped"; }
+    Str d = clear_cosigner();
+    Str pf = seal_dir_of(d) + "/pass";
+    if (cos_secure(d, SealOpts {.mode = "tpm", .pass_file = pf, .fast = true}) != 0) { return "secure failed"; }
+    if (cos_seal_kind(d) != "tpm") { return "not tpm"; }
+    if (box_key_kind(filesystem.read_bytes(d + "/seal/recovery.key")) != kind_passphrase()) { return "no recovery copy"; }
+    if (!cos_ready(d, "", "")) { return "tpm does not open"; }
+    if (unopened(d, secret_names(), 0, "") != "") { return "files do not open"; }
+    _ = cos_unpoint(d);
+    List(Int) b = filesystem.read_bytes(d + "/seal/box.key");
+    _ = filesystem.write_secret(d + "/seal/box.key", b[0..13].concat(key32(5)).concat(b[45..b.len()]));
+    if (!cos_ready(d, pf, "")) { return "recovery does not open"; }
+    Str r = if (unopened(d, secret_names(), 0, "") == "") { "ok" } else { "files do not open after recovery" };
+    _ = cos_unpoint(d);
+    return r;
+}
+
+@requires(filesystem, declassify, provision, environment, device)
+test "sealed to the TPM with a recovery passphrase, the directory opens without the TPM (C8-1)" {
+    Str r = tpm_recovery_case();
+    expect(r == "ok" || r == "skipped").toBeTrue();
+    expect(r).toEqual(if (environment.get("SYMBOLON_TEST_TPM_SIM") == "1") { "ok" } else { "skipped" });
+}
+
+// C8-2: the key check was the root key alone, and failed open when root
+// was missing: someone who can write the directory mid-turn takes root
+// away and points it at their key; what the turn writes next is sealed to
+// them, and what they planted under it opens.
+@requires(filesystem, declassify, provision, environment, device)
+test "a sealed cosigner pointed at another key with its root key gone opens and writes nothing (C8-2)" {
+    Str d = clear_cosigner();
+    expect(cos_secure(d, pass_opts(d))).toEqual(0);
+    expect(cos_ready(d, pass_opts(d).pass_file, "")).toBeTrue();
+    Str good = filesystem.read_all(d + "/" + seal_ptr_name());
+    List(Int) root = filesystem.read_bytes(d + "/root");
+    _ = filesystem.write_all(d + "/root", "");
+    _ = filesystem.remove(d + "/root");
+    Str evil = seal_dir_of(d) + "/evil.key";
+    _ = filesystem.write_secret(evil, key32(66));
+    _ = filesystem.write_all(d + "/" + seal_ptr_name(), evil);
+    expect(put_secret_file(d + "/cg-7.cfg", [7, 7])).toBeFalse();
+    expect(filesystem.exists(d + "/cg-7.cfg")).toBeFalse();
+    _ = filesystem.write_secret(d + "/cg-8.cfg", seal_bytes(key32(66), "cg-8.cfg", [8, 8]));
+    expect(hex_encode(get_file(d + "/cg-8.cfg"))).toEqual("");
+    // A root key in the clear put in its place does not help either.
+    _ = filesystem.write_secret(d + "/root", key32(67));
+    expect(put_secret_file(d + "/cg-7.cfg", [7, 7])).toBeFalse();
+    // The real key back: it opens again.
+    _ = filesystem.write_secret(d + "/root", root);
+    _ = filesystem.write_all(d + "/" + seal_ptr_name(), good);
+    expect(unopened(d, secret_names(), 0, "")).toEqual("");
+    _ = cos_unpoint(d);
+}
+
+// C8-3: alert-keys (where duress alerts go), alerts.cbor, pair.keys and
+// the re-share invites were read in the clear in a sealed directory, and
+// left in the clear by the migration.
+List(Str) trusted_names() { return ["alert-keys", "alerts.cbor", "pair.keys", "reshare-2.invite", "pending-3-aabbccddeeff0011.invite"]; }
+
+@requires(filesystem)
+Str clear_on_disk(Str d, List(Str) ns, Int i, Str acc) {
+    if (i >= ns.len()) { return acc; }
+    Bool sealed = is_sealed(filesystem.read_bytes(d + "/" + ns[i]));
+    return clear_on_disk(d, ns, i + 1, if (sealed) { acc } else { acc + ns[i] + " " });
+}
+
+@requires(filesystem)
+Str read_any(Str d, List(Str) ns, Int i, Str acc) {
+    if (i >= ns.len()) { return acc; }
+    Bool some = get_file(d + "/" + ns[i]).len() > 0;
+    return read_any(d, ns, i + 1, if (some) { acc + ns[i] + " " } else { acc });
+}
+
+@requires(filesystem, declassify, provision, environment, device)
+test "the alert keys, alert settings, pairing and re-share invites are sealed, and planted ones read as nothing (C8-3)" {
+    Str d = clear_cosigner();
+    _ = write_trusted(d, trusted_names(), 0);
+    expect(cos_secure(d, pass_opts(d))).toEqual(0);
+    expect(cos_ready(d, pass_opts(d).pass_file, "")).toBeTrue();
+    // Sealed by the migration, and read back.
+    expect(clear_on_disk(d, trusted_names(), 0, "")).toEqual("");
+    expect(hex_encode(get_file(d + "/alert-keys"))).toEqual(hex_encode(key32(30)));
+    // Planted in the clear: read as nothing.
+    _ = write_trusted(d, trusted_names(), 0);
+    expect(read_any(d, trusted_names(), 0, "")).toEqual("");
+    _ = cos_unpoint(d);
+}
+
+@requires(filesystem)
+Bool write_trusted(Str d, List(Str) ns, Int i) {
+    if (i >= ns.len()) { return true; }
+    return filesystem.write_secret(d + "/" + ns[i], key32(30 + i)) && write_trusted(d, ns, i + 1);
+}
+
+// C8-3 on a Home box sealed before (seal/format "3"): its cosigners'
+// alert settings, written in the clear until now, are sealed in place
+// once, and read back.
+@requires(filesystem, declassify, provision, environment, device)
+test "a Home box sealed before seals its cosigners' alert settings in place once (C8-3)" {
+    Str h = tmp_dir();
+    Str run = tmp_dir();
+    List(Int) k = key32(77);
+    Str cos = h + "/people/alice/cos";
+    _ = filesystem.create_dir(cos);
+    _ = filesystem.write_secret(run + "/box.key", k);
+    _ = filesystem.write_all(cos + "/" + seal_ptr_name(), run + "/box.key");
+    _ = filesystem.write_secret(cos + "/root", seal_bytes(k, "root", key32(78)));
+    expect(seal_format_write(h, k, "3")).toBeTrue();
+    _ = filesystem.write_secret(cos + "/alerts.cbor", key32(79));
+    expect(seal_migrate(h, k)).toBeTrue();
+    expect(is_sealed(filesystem.read_bytes(cos + "/alerts.cbor"))).toBeTrue();
+    expect(hex_encode(get_file(cos + "/alerts.cbor"))).toEqual(hex_encode(key32(79)));
+    // After that, one in the clear is refused.
+    _ = filesystem.write_secret(cos + "/alerts.cbor", key32(80));
+    expect(hex_encode(get_file(cos + "/alerts.cbor"))).toEqual("");
+}
+
+// C8-4: `cosigner secure` must not run beside the cosigner's serve: a
+// share written in the clear between the migration's listing and its end
+// read as nothing after. serve holds .serve.lock ("PID STARTTIME").
+
+// "PID STARTTIME" of process `pid`, as /proc says.
+@requires(filesystem)
+Str proc_line_id(Str pid) {
+    Str s = filesystem.read_all("/proc/" + pid + "/stat");
+    List(Str) a = str_split(s, ") ");
+    if (a.len() < 2) { return ""; }
+    List(Str) f = str_split(a[a.len() - 1], " ");
+    return if (f.len() > 19) { pid + " " + f[19] } else { "" };
+}
+
+@requires(filesystem, declassify, provision, environment, device)
+test "cosigner secure refuses while the cosigner's serve holds its lock, and takes a stale one over (C8-4)" {
+    Str d = clear_cosigner();
+    // A live holder (pid 1 stands in for a running serve).
+    expect(str_len(proc_line_id("1")) > 0).toBeTrue();
+    _ = filesystem.write_all(d + "/.serve.lock", proc_line_id("1"));
+    expect(cos_secure(d, pass_opts(d))).toEqual(1);
+    expect(cos_seal_kind(d)).toEqual("clear");
+    expect(unopened(d, secret_names(), 0, "")).toEqual("");
+    // The same pid with another start time: a process that has exited.
+    _ = filesystem.write_all(d + "/.serve.lock", "1 1");
+    expect(cos_secure(d, pass_opts(d))).toEqual(0);
+    expect(cos_seal_kind(d)).toEqual("passphrase");
+    expect(filesystem.exists(d + "/.serve.lock")).toBeFalse();
 }

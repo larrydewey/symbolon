@@ -86,7 +86,7 @@ grep -q "for tests only" "$W/cosfast.log" && [ ! -e "$W/cosfast/root" ] || fail 
 printf '1234567\n\n' | run 120 "$BIN" device new "$W/devshort" 127.0.0.1 "$RP" --unprotected --fast-kdf > "$W/short.log" 2>&1 && fail "a 7-character PIN was taken"
 grep -q "at least 8 characters" "$W/short.log" || fail "short PIN refusal: $(cat "$W/short.log")"
 DEV=$(printf '24682468\n13571357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new"
-run 60 "$BIN" cosigner pair "$W/cos" "$DEV" || fail "cosigner pair"
+run 60 "$BIN" cosigner pair "$W/cos" "$DEV" "${COSSERVE[@]}" || fail "cosigner pair"
 runc 3600 "$BIN" cosigner serve "$W/cos" "$W/cosigner.primes" "${COSSERVE[@]}" > "$W/cosigner.log" 2>&1 & PIDS+=($!)
 
 echo "inception (key generation with three parties; a minute or two)..."
