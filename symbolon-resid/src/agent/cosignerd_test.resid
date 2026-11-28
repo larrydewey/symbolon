@@ -248,6 +248,8 @@ Str sealed_dir(List(Int) k) {
     Str run = fresh_dir();
     _ = filesystem.write_secret(run + "/box.key", k);
     _ = filesystem.write_all(d + "/" + seal_ptr_name(), run + "/box.key");
+    _ = filesystem.create_dir(d + "/seal");
+    _ = filesystem.write_secret(d + "/seal/format", seal_bytes(k, "seal/format", [52]));
     _ = put_secret_file(d + "/root", rep(2, 32));
     return d;
 }

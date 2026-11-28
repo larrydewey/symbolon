@@ -144,13 +144,6 @@ Option(Quorum) reshare_of(List(SignedEvent) es, Int e, List(Int) digest, List(In
     return reshare_of(es, e, digest, ids, i + 1);
 }
 
-@requires(filesystem)
-Bool move_file(Str from, Str to) {
-    if (!filesystem.exists(from)) { return true; }
-    Bool ok = filesystem.rename(from, to);
-    return ok;
-}
-
 // A secret file moved to `to` (C-8): sealed for its own name, a sealed file
 // opens only under it (boxseal.resid), so a rename would leave the
 // configuration at cg-<e>.cfg sealed for pending-...cfg, which opens
@@ -174,7 +167,7 @@ Bool promote_set(Str dir, Str tag, Int e, Quorum nq, List(Int) me) {
         && move_secret(pending_file(dir, tag, "kitb"), dir + "/kit-b-" + s)
         && (kitb.len() != 32 || kb.len() != 32 || filesystem.exists(half) || seal_put(half, kitb.concat(kb)))
         && promote_kv(dir, tag, s, nq, me)
-        && move_file(pending_file(dir, tag, "invite"), dir + "/reshare-" + s + ".invite")
+        && move_secret(pending_file(dir, tag, "invite"), dir + "/reshare-" + s + ".invite")
         && filesystem.write_all(dir + "/reshare-" + s + ".tag", tag);
     if (!ok) { return false; }
     Bool gone = discard_set(dir, tag);

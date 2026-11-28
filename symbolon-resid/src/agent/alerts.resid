@@ -151,7 +151,7 @@ pub Bool save_settings(Str cos, Str person, List(AlertContact) cs) {
     AlertState old = person_settings(cos);
     AlertState s = AlertState {.session_id = [], .person = person, .contacts = cs, .topics = topics_for(cs, old, 0, ListBuf()), .duress = false, .started_at = 0, .party = []};
     Result(List(Int), SerialError) b = to_cbor(s);
-    return match b { Ok(x) => filesystem.write_secret(cos + "/alerts.cbor", x), Err(_) => false };
+    return match b { Ok(x) => put_secret_file(cos + "/alerts.cbor", x), Err(_) => false };
 }
 
 List(Str) topics_for(List(AlertContact) cs, AlertState old, Int i, ListBuf(Str) acc) {

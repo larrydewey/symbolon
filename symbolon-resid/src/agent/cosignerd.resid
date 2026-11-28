@@ -158,7 +158,7 @@ pub Int cosignerd_pair(Str dir, Str keys_hex) {
     if (!filesystem.exists(dir + "/cosigner.cbor")) { return fail_msg("cosigner: not set up"); }
     return match keys_of_cbor(cose_hex_decode(keys_hex)) {
         None => fail_msg("cosigner: those are not party keys"),
-        Some(_) => if (filesystem.write_all(dir + "/pair.keys", keys_hex)) { 0 } else { 1 }
+        Some(_) => if (put_secret_file(dir + "/pair.keys", str_to_bytes(keys_hex))) { 0 } else { fail_msg("cosigner: cannot write the pairing (a sealed cosigner whose key is not in memory: run it, or pair through `symbolon cosigner pair` with its passphrase)") }
     };
 }
 
@@ -166,9 +166,9 @@ pub Int cosignerd_pair(Str dir, Str keys_hex) {
 // before an inception.
 @requires(filesystem)
 CosignerConfig take_pairing(Str dir, CosignerConfig c) {
-    Str k = str_trim(filesystem.read_all(dir + "/pair.keys"));
+    Str k = str_trim(seal_text(get_file(dir + "/pair.keys")));
     if (str_len(k) == 0) { return c; }
-    _ = filesystem.write_all(dir + "/pair.keys", "");
+    _ = put_secret_file(dir + "/pair.keys", []);
     if (c.log_id.len() > 0) { eprintln("cosigner: a pairing after the inception is ignored"); return c; }
     return match keys_of_cbor(cose_hex_decode(k)) {
         None => c,
@@ -970,7 +970,7 @@ pub Bool keep_reshare(Str dir, ReshareInvite inv, Option(CgConfig) ncfg, List(In
     Bool ok = match ncfg { Some(x) => put_secret_file(pending_file(dir, tag, "cfg"), cg_cfg_encode(x)), None => true }
         && (b.len() == 0 || put_secret_file(pending_file(dir, tag, "kitb"), b))
         && filesystem.write_bytes(pending_file(dir, tag, "parties"), ids_of(inv.new_parties, 0, []))
-        && filesystem.write_bytes(pending_file(dir, tag, "invite"), match to_cbor(inv) { Ok(x) => x, Err(_) => [] })
+        && put_secret_file(pending_file(dir, tag, "invite"), match to_cbor(inv) { Ok(x) => x, Err(_) => [] })
         && filesystem.write_bytes(pending_file(dir, tag, "transcript"), transcript)
         && filesystem.write_all(dir + "/pending.tag", tag);
     return ok;

@@ -120,7 +120,23 @@ pub Bool seal_secret_name(Str n) {
 // Read in the clear they could be planted or rolled back by anyone who can
 // write the box's disk: a planted spread mark kept a held veto from the
 // witnesses. Sealed for their names, they are the cosigner's or nothing.
-pub Bool seal_state_name(Str n) { return n == "state.cbor" || str_starts_with(n, "veto-") || str_starts_with(n, "spread-"); }
+pub Bool seal_state_name(Str n) { return seal_r57_name(n) || seal_trusted_name(n); }
+
+// The state R5-7 sealed (a box's format "2" step looks for them).
+pub Bool seal_r57_name(Str n) { return n == "state.cbor" || str_starts_with(n, "veto-") || str_starts_with(n, "spread-"); }
+
+// C8-3. Files the cosigner trusts that were still read in the clear in a
+// sealed directory: alert-keys (where its duress alerts, with the place,
+// are sent: a planted one sent them to whoever planted it), alerts.cbor
+// (this person's alert settings), reshare-<e>.invite and a re-share's
+// pending-*.invite (they decide whose kit key the cosigner takes) and
+// pair.keys (the device it lets run the inception). Sealed for their
+// names like the rest; on a box or cosigner sealed before, sealed in place
+// once (seal/format "4", home.resid seal_migrate, cosseal.resid).
+pub Bool seal_trusted_name(Str n) {
+    return n == "alert-keys" || n == "alerts.cbor" || n == "pair.keys"
+        || (str_starts_with(n, "reshare-") && str_ends_with(n, ".invite")) || (str_starts_with(n, "pending-") && str_ends_with(n, ".invite"));
+}
 
 // The directory part of a path ("" for none).
 pub Str seal_dir_of(Str path) {
@@ -149,16 +165,39 @@ pub SealAt seal_at(Str dir) {
 
 // C-8. The pointer is a plain file: someone who can write the directory
 // could point it at a key of their own, and every file they then planted
-// sealed under it would open. A cosigner directory's root key is sealed
-// under the real key (format 2) and is read at every turn, so a key it
-// does not open under is not the directory's: nothing opens, nothing is
-// written. (A root in the clear or in format 1 is a migration under way,
-// and reads as nothing in a sealed directory anyway.)
+// sealed under it would open. So the key it names is taken only when it
+// opens what the sealed root holds under the real key:
+//
+// - the seal/format marker (sealed, written by every sealing and present
+//   from its first step on) of the sealed root: the directory's own (a
+//   cosigner sealed on its own machine), its parent's (a Home box's relay
+//   store) or the box's (a Home box's cosigner, BOX/people/NAME/cos). At
+//   least one must be there, and every one that is there must open;
+// - and a cosigner's root key, when there is one: it must be sealed in
+//   format 2 under the key.
+//
+// C8-2: the root key alone failed open (a root missing, short or in the
+// clear passed), so someone who could write the directory mid-turn could
+// take root away and point the directory at their key. Now a directory
+// whose key cannot be checked so opens nothing and writes nothing.
 @requires(filesystem)
-Bool seal_key_fits(Str dir, List(Int) k) {
+pub Bool seal_key_fits(Str dir, List(Int) k) {
+    Int n = seal_anchors_open([dir + "/seal/format", dir + "/../seal/format", dir + "/../../../seal/format"], 0, k, 0);
+    if (n < 1) { return false; }
     List(Int) r = filesystem.read_bytes(dir + "/root");
-    if (r.len() < 36 || r[0..8] != seal_magic2()) { return true; }
+    if (r.len() == 0) { return true; }
     return match unseal_bytes(k, "root", r) { Some(_) => true, None => false };
+}
+
+// How many of the markers `ps` are there, all opening under `k`; -1 when
+// one that is there does not.
+@requires(filesystem)
+Int seal_anchors_open(List(Str) ps, Int i, List(Int) k, Int n) {
+    if (i >= ps.len()) { return n; }
+    List(Int) b = filesystem.read_bytes(ps[i]);
+    if (b.len() == 0) { return seal_anchors_open(ps, i + 1, k, n); }
+    Bool ok = match unseal_bytes(k, "seal/format", b) { Some(_) => true, None => false };
+    return if (ok) { seal_anchors_open(ps, i + 1, k, n + 1) } else { -1 };
 }
 
 // A directory sealed although its pointer is not there: its mark, the
@@ -181,11 +220,17 @@ pub Bool seal_put(Str path, List(Int) b) {
 // `b` put at `path` whole (C-8): written to a hidden file beside it (mode
 // 0600; no sealing pass takes a name starting with "." for a secret) and
 // renamed over it, so a run cut short leaves the old file or the new one,
-// never part of each.
+// never part of each. C8-5: the new file is synced before the rename and
+// the directory after it (as device.resid save_config_whole), so a power
+// cut after a migration leaves the sealed file on the disk, not an empty
+// one under its name.
 @requires(filesystem)
 pub Bool put_file_whole(Str path, List(Int) b) {
     Str tmp = seal_dir_of(path) + "/." + seal_base_of(path) + ".seal-tmp";
-    if (filesystem.write_secret(tmp, b) && filesystem.rename(tmp, path)) { return true; }
+    if (filesystem.write_secret(tmp, b) && filesystem.sync(tmp) && filesystem.rename(tmp, path)) {
+        _ = filesystem.sync(seal_dir_of(path));
+        return true;
+    }
     _ = filesystem.remove(tmp);
     return false;
 }

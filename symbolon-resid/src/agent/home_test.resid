@@ -73,9 +73,13 @@ test "a cosigner directory that names the box key writes its secrets sealed, and
     // Not sealed: a plain 0600 file, as before.
     expect(seal_put(d + "/root", root)).toBeTrue();
     expect(filesystem.read_bytes(d + "/root")).toEqual(root);
-    // Sealed: the disk holds no key bytes; get_file opens it.
+    // Sealed: the disk holds no key bytes; get_file opens it. (A root key
+    // left in the clear in a sealed directory opens nothing, C8-2: sealed
+    // ones are sealed in place, never beside one in the clear.)
+    _ = filesystem.remove(d + "/root");
     _ = filesystem.write_secret(run + "/box.key", k);
     _ = filesystem.write_all(d + "/" + seal_ptr_name(), run + "/box.key");
+    expect(seal_format_write(d, k, "4")).toBeTrue();
     expect(put_secret_file(d + "/root", root)).toBeTrue();
     List(Int) disk = filesystem.read_bytes(d + "/root");
     expect(is_sealed(disk)).toBeTrue();
@@ -180,6 +184,7 @@ test "the relay's directory store on a sealed box writes every object sealed, an
     // reads as none (home secure and home serve seal those in place).
     _ = filesystem.write_secret(run + "/box.key", k);
     _ = filesystem.write_all(d + "/" + seal_ptr_name(), run + "/box.key");
+    expect(seal_format_write(d, k, "4")).toBeTrue();
     expect(st_put_new(st, "auth/claim-key", claim)).toEqual(1);
     List(Int) disk = filesystem.read_bytes(d + "/auth/claim-key");
     expect(is_sealed(disk)).toBeTrue();
@@ -215,6 +220,7 @@ test "the alert settings on a sealed box are written sealed and read by the cosi
     // The cosigners read it through the box key the box's directory names.
     _ = filesystem.write_secret(run + "/box.key", k);
     _ = filesystem.write_all(d + "/" + seal_ptr_name(), run + "/box.key");
+    expect(seal_format_write(d, k, "4")).toBeTrue();
     BoxAlerts b = box_alerts(d);
     expect(setting(b, "smtp_pass")).toEqual("hunter2-secret");
     expect(setting(b, "ntfy_token")).toEqual("tk_abcdef");
@@ -238,6 +244,7 @@ test "a sealed file opens only at its own path, and a sealed directory stays sea
     List(Int) k = key32(90);
     _ = filesystem.write_secret(run + "/box.key", k);
     _ = filesystem.write_all(d + "/" + seal_ptr_name(), run + "/box.key");
+    expect(seal_format_write(d, k, "4")).toBeTrue();
     expect(put_secret_file(d + "/root", key32(91))).toBeTrue();
     expect(put_secret_file(d + "/cg-1.cfg", key32(92))).toBeTrue();
     expect(put_secret_file(d + "/cg-2.cfg", key32(93))).toBeTrue();
@@ -259,6 +266,7 @@ test "a sealed file opens only at its own path, and a sealed directory stays sea
     Str r = tmp_dir();
     Store st = FsStore(r);
     _ = filesystem.write_all(r + "/" + seal_ptr_name(), run + "/box.key");
+    expect(seal_format_write(r, k, "4")).toBeTrue();
     expect(st_put(st, "auth/challenge-key", key32(96))).toBeTrue();
     expect(st_put(st, "blob/a", [1, 1])).toBeTrue();
     expect(st_put(st, "blob/b", [2, 2])).toBeTrue();
@@ -298,7 +306,7 @@ test "home serve seals files of the old format again for their paths, once" {
     expect(get_file(cos + "/cg-1.cfg")).toEqual([]);
     expect(box_file(d, "w1.key", k)).toEqual([]);
     expect(seal_migrate(d, k)).toBeTrue();
-    expect(seal_format_at(d, k)).toEqual(3);
+    expect(seal_format_at(d, k)).toEqual(4);
     expect(is_sealed(filesystem.read_bytes(seal_format_file(d)))).toBeTrue();
     expect(box_file(d, "w1.key", k)).toEqual(key32(101));
     expect(get_file(cos + "/root")).toEqual(key32(102));

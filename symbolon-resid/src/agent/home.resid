@@ -478,11 +478,17 @@ Bool seal_box_files_at(Str dir, List(Int) k, Bool again) {
 // vetoes it holds (veto-*) and their marks (spread-*) are sealed too now
 // (boxseal.resid seal_secret_name): a box at format 2 seals them in place
 // once, unless one of them is sealed already (the plain "2" was put back).
+//
+// C8-3. The files the cosigner trusts but read in the clear until now
+// (boxseal.resid seal_trusted_name: alert-keys, alerts.cbor, pair.keys,
+// the re-share invites) are sealed in place once by a box at "3"; "4" says
+// that is done, and from then on one of them in the clear reads as
+// nothing.
 pub Str seal_format_file(Str dir) { return dir + "/seal/format"; }
 
 pub Str seal_format_rel() { return "seal/format"; }
 
-// 3: done (sealed "3"); 2: format 2 by a box from before R5-7 (the plain
+// 4: done (sealed "4"); 3: done before C8-3 (sealed "3"); 2: format 2 by a box from before R5-7 (the plain
 // "2"); 1: a migration under way (sealed "1"); 0: no marker, or one that
 // does not open under `k`.
 @requires(filesystem)
@@ -490,6 +496,7 @@ pub Int seal_format_at(Str dir, List(Int) k) {
     List(Int) b = filesystem.read_bytes(seal_format_file(dir));
     Option(List(Int)) o = unseal_bytes(k, seal_format_rel(), b);
     Str t = match o { Some(x) => seal_text(x), None => "" };
+    if (t == "4") { return 4; }
     if (t == "3") { return 3; }
     if (t == "1") { return 1; }
     return if (!is_sealed(b) && str_trim(seal_text(b)) == "2") { 2 } else { 0 };
@@ -505,14 +512,15 @@ pub Bool seal_format_write(Str dir, List(Int) k, Str v) {
 @requires(filesystem)
 pub Bool seal_migrate(Str dir, List(Int) k) {
     Int f = seal_format_at(dir, k);
-    if (f == 3) { return true; }
-    if (f == 1) { return seal_box_files_at(dir, k, true) && seal_format_write(dir, k, "3"); }
+    if (f == 4) { return true; }
+    if (f == 3) { return seal_people_state(dir, filesystem.list_dir(dir + "/people"), 0, k) && seal_format_write(dir, k, "4"); }
+    if (f == 1) { return seal_box_files_at(dir, k, true) && seal_format_write(dir, k, "4"); }
     if (f == 2) {
         if (state_sealed_any(dir, filesystem.list_dir(dir + "/people"), 0)) { return seal_tampered(dir, k); }
-        return seal_people_state(dir, filesystem.list_dir(dir + "/people"), 0, k) && seal_format_write(dir, k, "3");
+        return seal_people_state(dir, filesystem.list_dir(dir + "/people"), 0, k) && seal_format_write(dir, k, "4");
     }
     if (box_sealed2_any(dir)) { return seal_tampered(dir, k); }
-    return seal_format_write(dir, k, "1") && seal_box_files_at(dir, k, true) && seal_format_write(dir, k, "3");
+    return seal_format_write(dir, k, "1") && seal_box_files_at(dir, k, true) && seal_format_write(dir, k, "4");
 }
 
 // The marker gone or changed while the box's files are sealed in format 2
@@ -521,7 +529,7 @@ pub Bool seal_migrate(Str dir, List(Int) k) {
 Bool seal_tampered(Str dir, List(Int) k) {
     eprintln("home: WARNING: " + seal_format_file(dir) + " is missing or was changed, but this box's files are sealed already: "
         + "nothing is sealed again (has someone changed this box's disk?)");
-    return seal_format_write(dir, k, "3");
+    return seal_format_write(dir, k, "4");
 }
 
 // The cosigner state files (boxseal.resid seal_state_name).
@@ -534,7 +542,7 @@ Bool seal_people_state(Str dir, List(Str) people, Int i, List(Int) k) {
 }
 
 @requires(filesystem)
-Bool seal_state_dir(Str cos, List(Str) names, Int i, List(Int) k) {
+pub Bool seal_state_dir(Str cos, List(Str) names, Int i, List(Int) k) {
     if (i >= names.len()) { return true; }
     Bool ok = !seal_state_name(names[i]) || seal_in_place(cos, names[i], k, false);
     return ok && seal_state_dir(cos, names, i + 1, k);
@@ -552,7 +560,7 @@ Bool state_sealed_any(Str dir, List(Str) people, Int i) {
 @requires(filesystem)
 Bool names_sealed2(Str d, List(Str) names, Int i, Bool only_state) {
     if (i >= names.len()) { return false; }
-    Bool look = !str_starts_with(names[i], ".") && (!only_state || seal_state_name(names[i]));
+    Bool look = !str_starts_with(names[i], ".") && (!only_state || seal_r57_name(names[i]));
     Bool hit = look && sealed2_file(d + "/" + names[i]);
     return hit || names_sealed2(d, names, i + 1, only_state);
 }
@@ -823,7 +831,7 @@ pub Int home_secure(Str dir, List(Str) witnesses, Str witness_ca, SealOpts so) {
     // finishes it); a box sealed already is migrated first (R5-7).
     if (!was && !seal_format_write(dir, k, "1")) { eprintln("home: cannot write " + seal_format_file(dir)); return 1; }
     if (was && !seal_migrate(dir, k)) { eprintln("home: cannot seal the box's files again for their paths"); return 1; }
-    if (!seal_box_files(dir, k) || !seal_format_write(dir, k, "3")) { eprintln("home: cannot seal every key file; run home secure again"); return 1; }
+    if (!seal_box_files(dir, k) || !seal_format_write(dir, k, "4")) { eprintln("home: cannot seal every key file; run home secure again"); return 1; }
     Str trust = filesystem.read_all(trust_file(dir));
     Bool ok = (witnesses.len() == 0 || filesystem.write_all(dir + "/witnesses.txt", lines(witnesses, 0, StrBuf())))
            && (str_len(wca) == 0 || filesystem.write_all(dir + "/tls/trust.pem", trust + wca));
