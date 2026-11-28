@@ -414,9 +414,37 @@ Int at_least(Int a, Int b) { return if (a > b) { a } else { b }; }
 // majority answer.
 @requires(network, clock(readonly), declassify)
 pub Int witness_now(List(WitnessRef) ws0, Str ca, List(Int) nonce) {
+    Int t = witness_now_reach(ws0, ca, nonce, reach_any());
+    return t;
+}
+
+// Which witness addresses may be called. A device or a cosigner calls the
+// witnesses of its own logs wherever they are (reach_any). A relay calls
+// those of anyone's log (R3P-4, R4-8): only at public addresses, judged
+// at connect time (net/services.resid dial), unless `private_ok`
+// (relay serve --allow-private-witnesses) or the witness is named in
+// `allowed` (HOST:PORT, comma-separated: --allow-witness).
+pub type WitnessReach = { Bool private_ok; Str allowed; };
+
+pub WitnessReach reach_any() { return WitnessReach {.private_ok = true, .allowed = ""}; }
+
+// endpoint_of_url, called only at a public address unless `r` lets it.
+pub Option(Endpoint) endpoint_reach(Str u, Str ca, WitnessReach r) {
+    Option(Endpoint) oe = endpoint_of_url(u, ca);
+    return match oe {
+        None => None,
+        Some(e) => Some(Endpoint {.host = e.host, .port = e.port, .ca = e.ca, .token = e.token, .public_only = !r.private_ok && !witness_allowed(e, r.allowed)})
+    };
+}
+
+Bool witness_allowed(Endpoint e, Str allowed) { return str_split(allowed, ",").contains(str_to_lower(e.host) + f":{e.port}"); }
+
+// witness_now, each witness called as `r` lets it.
+@requires(network, clock(readonly), declassify)
+pub Int witness_now_reach(List(WitnessRef) ws0, Str ca, List(Int) nonce, WitnessReach r) {
     // Each witness key once (R5-3): a majority of distinct witnesses.
     List(WitnessRef) ws = witnesses_distinct(ws0);
-    List(Int) ts = sort(witness_times_par(ws, ca, nonce));
+    List(Int) ts = sort(witness_times_par(ws, ca, nonce, r));
     if (ts.len() * 2 <= ws.len()) { return 0; }
     return ts[(ts.len() - 1) / 2];
 }
@@ -428,8 +456,8 @@ pub Int witness_now(List(WitnessRef) ws0, Str ca, List(Int) nonce) {
 // (R3P-4: a log may name 32 witnesses that never answer): the ones left
 // count as not answering.
 @requires(network, clock(readonly), declassify)
-List(Int) witness_times_par(List(WitnessRef) ws, Str ca, List(Int) nonce) {
-    List(Int) ts = times_batched(ws, ca, nonce, 0, [], clock_now_seconds() + witness_deadline_secs());
+List(Int) witness_times_par(List(WitnessRef) ws, Str ca, List(Int) nonce, WitnessReach r) {
+    List(Int) ts = times_batched(ws, ca, nonce, r, 0, [], clock_now_seconds() + witness_deadline_secs());
     return ts;
 }
 
@@ -437,13 +465,13 @@ List(Int) witness_times_par(List(WitnessRef) ws, Str ca, List(Int) nonce) {
 pub Int witness_deadline_secs() { return 20; }
 
 @requires(network, clock(readonly), declassify)
-List(Int) times_batched(List(WitnessRef) ws, Str ca, List(Int) nonce, Int i, List(Int) acc, Int until) {
+List(Int) times_batched(List(WitnessRef) ws, Str ca, List(Int) nonce, WitnessReach r, Int i, List(Int) acc, Int until) {
     if (i >= ws.len() || (i > 0 && clock_now_seconds() > until)) { return acc; }
-    Result(Option(Int), RegionError) a = spawn (network, clock(readonly), declassify) { return time_of(ws, i, ca, nonce); };
-    Result(Option(Int), RegionError) b = spawn (network, clock(readonly), declassify) { return time_of(ws, i + 1, ca, nonce); };
-    Result(Option(Int), RegionError) c = spawn (network, clock(readonly), declassify) { return time_of(ws, i + 2, ca, nonce); };
+    Result(Option(Int), RegionError) a = spawn (network, clock(readonly), declassify) { return time_of(ws, i, ca, nonce, r); };
+    Result(Option(Int), RegionError) b = spawn (network, clock(readonly), declassify) { return time_of(ws, i + 1, ca, nonce, r); };
+    Result(Option(Int), RegionError) c = spawn (network, clock(readonly), declassify) { return time_of(ws, i + 2, ca, nonce, r); };
     List(Int) here = got(a).concat(got(b)).concat(got(c));
-    return times_batched(ws, ca, nonce, i + 3, acc.concat(here), until);
+    return times_batched(ws, ca, nonce, r, i + 3, acc.concat(here), until);
 }
 
 List(Int) got(Result(Option(Int), RegionError) r) {
@@ -451,9 +479,9 @@ List(Int) got(Result(Option(Int), RegionError) r) {
 }
 
 @requires(network, clock(readonly), declassify)
-Option(Int) time_of(List(WitnessRef) ws, Int i, Str ca, List(Int) nonce) {
+Option(Int) time_of(List(WitnessRef) ws, Int i, Str ca, List(Int) nonce, WitnessReach r) {
     if (i >= ws.len()) { return None; }
-    Option(Endpoint) oe = endpoint_of_url(ws[i].url, ca);
+    Option(Endpoint) oe = endpoint_reach(ws[i].url, ca, r);
     return match oe { None => None, Some(e) => time_from(e, ws[i].key, nonce) };
 }
 
@@ -467,7 +495,7 @@ Option(Int) time_of(List(WitnessRef) ws, Int i, Str ca, List(Int) nonce) {
 pub Option(Endpoint) endpoint_of_url(Str u, Str ca) {
     Str hp = witness_addr(u);
     List(Str) parts = str_split(hp, ":");
-    return if (parts.len() == 2) { Some(Endpoint {.host = parts[0], .port = str_parse_int(parts[1]), .ca = ca, .token = ""}) } else { None };
+    return if (parts.len() == 2) { Some(Endpoint {.host = parts[0], .port = str_parse_int(parts[1]), .ca = ca, .token = "", .public_only = false}) } else { None };
 }
 
 // Whether a policy's witnesses include one at a loopback, private,
@@ -476,18 +504,19 @@ pub Option(Endpoint) endpoint_of_url(Str u, Str ca) {
 // a log naming any URLs, so it calls such a host only when started to
 // (relay serve --allow-private-witnesses), or one named in `allowed`
 // (HOST:PORT, comma-separated: --allow-witness, the household box's own
-// witnesses). A host name is judged as written: one that resolves to an
-// internal address is not caught here.
+// witnesses). A host name is judged as written here, so that such a log
+// is refused at once with a reason; one that resolves to an internal
+// address is refused where it is called (WitnessReach, R4-8).
 pub Bool witnesses_private(List(WitnessRef) ws, Str allowed) {
     if (ws.len() == 0) { return false; }
     Option(Endpoint) oe = endpoint_of_url(ws[0].url, "");
-    Bool here = match oe { None => false, Some(e) => host_private(e.host) && !str_split(allowed, ",").contains(str_to_lower(e.host) + f":{e.port}") };
+    Bool here = match oe { None => false, Some(e) => host_private(e.host) && !witness_allowed(e, allowed) };
     return here || witnesses_private(ws[1..ws.len()], allowed);
 }
 
 // "localhost" and its subdomains, ".local", ".internal", and IPv4
-// literals in 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12,
-// 192.168/16 and 224/3; a numeric host in any other form than four
+// literals in the ranges net/services.resid ipv4_private names (the ones
+// the connect-time check refuses); a numeric host in any other form than four
 // decimal octets is refused as well (resolvers read "2130706433" or
 // "0x7f.1" as 127.0.0.1).
 pub Bool host_private(Str host) {
@@ -498,9 +527,7 @@ pub Bool host_private(Str host) {
     Bool numeric = all_digits(last, 0) || (str_len(last) > 1 && str_slice(last, 0, 2) == "0x");
     if (!numeric) { return false; }
     if (ls.len() != 4 || !octets_ok(ls, 0)) { return true; }
-    Int a = str_parse_int(ls[0]);
-    Int b = str_parse_int(ls[1]);
-    return a == 0 || a == 10 || a == 127 || a >= 224 || (a == 100 && b >= 64 && b < 128) || (a == 169 && b == 254) || (a == 172 && b >= 16 && b < 32) || (a == 192 && b == 168);
+    return ipv4_private(str_parse_int(ls[0]), str_parse_int(ls[1]), str_parse_int(ls[2]), str_parse_int(ls[3]));
 }
 
 Bool all_digits(Str s, Int i) {
@@ -551,7 +578,14 @@ Option(WitnessHead) head_from(Endpoint e, List(Int) wkey, List(Int) l, List(Int)
 // order of `ws` (None for a witness that did not answer).
 @requires(network, clock(readonly), declassify)
 pub List(Option(WitnessHead)) witness_heads(List(WitnessRef) ws, Str ca, List(Int) l) {
-    List(Option(WitnessHead)) hs = heads_from(ws, ca, l, random_bytes(32), 0, [], clock_now_seconds() + witness_deadline_secs());
+    List(Option(WitnessHead)) hs = witness_heads_reach(ws, ca, l, reach_any());
+    return hs;
+}
+
+// witness_heads, each witness called as `r` lets it.
+@requires(network, clock(readonly), declassify)
+pub List(Option(WitnessHead)) witness_heads_reach(List(WitnessRef) ws, Str ca, List(Int) l, WitnessReach r) {
+    List(Option(WitnessHead)) hs = heads_from(ws, ca, r, l, random_bytes(32), 0, [], clock_now_seconds() + witness_deadline_secs());
     return hs;
 }
 
@@ -559,11 +593,11 @@ pub List(Option(WitnessHead)) witness_heads(List(WitnessRef) ws, Str ca, List(In
 // answering (R3P-4), which every user of the answers treats as failing
 // closed.
 @requires(network, clock(readonly), declassify)
-List(Option(WitnessHead)) heads_from(List(WitnessRef) ws, Str ca, List(Int) l, List(Int) nonce, Int i, List(Option(WitnessHead)) acc, Int until) {
+List(Option(WitnessHead)) heads_from(List(WitnessRef) ws, Str ca, WitnessReach r, List(Int) l, List(Int) nonce, Int i, List(Option(WitnessHead)) acc, Int until) {
     if (i >= ws.len()) { return acc; }
-    Option(Endpoint) oe = if (i > 0 && clock_now_seconds() > until) { None } else { endpoint_of_url(ws[i].url, ca) };
+    Option(Endpoint) oe = if (i > 0 && clock_now_seconds() > until) { None } else { endpoint_reach(ws[i].url, ca, r) };
     Option(WitnessHead) h = match oe { None => None, Some(e) => head_from(e, ws[i].key, l, nonce) };
-    return heads_from(ws, ca, l, nonce, i + 1, acc.concat([h]), until);
+    return heads_from(ws, ca, r, l, nonce, i + 1, acc.concat([h]), until);
 }
 
 // Whether the head `vh` is the log's head as a majority of its policy's

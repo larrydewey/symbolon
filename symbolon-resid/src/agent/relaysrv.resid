@@ -82,7 +82,9 @@ import "clock.resid";
 // `private_witnesses`: whether the relay calls witnesses at loopback,
 // private or link-local addresses (relay serve --allow-private-witnesses:
 // tests and a household box, SPEC 20.5); otherwise a log naming one is
-// refused before any call (R3P-4). `allowed_witnesses`: HOST:PORT,
+// refused before any call (R3P-4), and a witness named by a host name is
+// called only if the address it is connected to is public (R4-8: a name
+// that resolves to an internal address gets no request). `allowed_witnesses`: HOST:PORT,
 // comma-separated, of private witnesses called all the same (relay serve
 // --allow-witness: the household box's own and the ones it was given).
 pub type RelayCfg = { StoreCfg store; Str ca; Str console; Str names; Bool private_witnesses; Str allowed_witnesses; };
@@ -311,7 +313,7 @@ HttpReply signed_in(RelayCfg g, Store root, VerifiedHead vh, List(Int) l, List(S
 HttpReply witnessed(RelayCfg g, Store root, VerifiedHead vh, List(Int) l, List(SignedEvent) evs, Int t, Party x) {
     // No call to a witness this relay does not call (R3P-4).
     if (!g.private_witnesses && witnesses_private(vh.head.policy.witnesses, g.allowed_witnesses)) { return http_reply_status(403); }
-    Int now = witness_now(witnesses_at(vh.head.policy.witnesses, ""), g.ca, random_bytes(32));
+    Int now = witness_now_reach(witnesses_at(vh.head.policy.witnesses, ""), g.ca, random_bytes(32), WitnessReach {.private_ok = g.private_witnesses, .allowed = g.allowed_witnesses});
     Result(VerifiedHead, SymbolonError) rv = il_verify(l, evs, if (now > t) { now } else { t }, lambda(y) { false });
     Bool still = match rv {
         Err(_) => false,
@@ -1386,6 +1388,10 @@ HttpReply claim_reply(RelayCfg g, Store root, Str who, Str n, List(Int) body) {
 // `time` negative: both asked of the log's witnesses now.
 pub type ClaimEnv = { Str ca; Bool private_ok; Str allowed; Int time; List(Option(WitnessHead)) heads; };
 
+// The witnesses this relay calls for a claim: at public addresses only,
+// judged at connect time (R4-8), unless started to call private ones.
+WitnessReach env_reach(ClaimEnv env) { return WitnessReach {.private_ok = env.private_ok, .allowed = env.allowed}; }
+
 @requires(filesystem, network, clock(readonly), declassify)
 pub HttpReply claim_reply_at(ClaimEnv env, Store root, Str who, Str n, List(Int) body) {
     if (!hex_len(who, 64) || !dec_ok(n, 0) || str_parse_int(n) < 1) { return http_reply_status(404); }
@@ -1523,13 +1529,13 @@ HttpReply claim_decide(ClaimEnv env, Store root, Str k, List(Int) l, Int seq, Si
     // as a recovery's delay runs) must not hold a sequence the witnesses
     // would then refuse it at. No witness time (a majority did not
     // answer): no claim.
-    Int now = if (env.time >= 0) { env.time } else { witness_now(witnesses_at(ws, ""), env.ca, random_bytes(32)) };
+    Int now = if (env.time >= 0) { env.time } else { witness_now_reach(witnesses_at(ws, ""), env.ca, random_bytes(32), env_reach(env)) };
     if (now <= 0) { return http_reply_text(503, "text/plain", "the log's witnesses did not give the time"); }
     // A claim on another event lapses (R3P-6) only once that event can no
     // longer be co-signed and no majority of the witnesses co-signed it:
     // the new claim then carries the lapsed ones as evidence.
     if (cur.gen >= 0) {
-        List(Option(WitnessHead)) hs = if (env.time >= 0) { env.heads } else { witness_heads(witnesses_at(ws, ""), env.ca, l) };
+        List(Option(WitnessHead)) hs = if (env.time >= 0) { env.heads } else { witness_heads_reach(witnesses_at(ws, ""), env.ca, l, env_reach(env)) };
         Str stays = lapse_problem(l, before, rec_event(cur.rec), now, hs, ws.len(), seq);
         if (str_len(stays) > 0) { return claim_answer(cur, d); }
     }
@@ -1539,7 +1545,7 @@ HttpReply claim_decide(ClaimEnv env, Store root, Str k, List(Int) l, Int seq, Si
     List(List(Int)) lapsed = if (cur.gen >= 0) { cur.lapsed.concat([cur.rec]) } else { [] };
     return match ok {
         Err(w) => http_reply_text(403, "text/plain", match w { ErrInvalidLog(m) => m, _ => "refused" }),
-        Ok(nx) => if (str_len(why) > 0) { http_reply_text(403, "text/plain", why) } else { claim_new(env.ca, root, k, cur.gen + 1, lapsed, l, seq, d, nx, stored_bare(e, body)) }
+        Ok(nx) => if (str_len(why) > 0) { http_reply_text(403, "text/plain", why) } else { claim_new(env.ca, env_reach(env), root, k, cur.gen + 1, lapsed, l, seq, d, nx, stored_bare(e, body)) }
     };
 }
 
@@ -1596,7 +1602,7 @@ List(Int) stored_bare(SignedEvent e, List(Int) body) {
 }
 
 @requires(filesystem, network, clock(readonly), declassify)
-HttpReply claim_new(Str ca, Store root, Str k, Int gen, List(List(Int)) lapsed, List(Int) l, Int seq, List(Int) d, NextOk nx, List(Int) ev) {
+HttpReply claim_new(Str ca, WitnessReach r, Store root, Str k, Int gen, List(List(Int)) lapsed, List(Int) l, Int seq, List(Int) d, NextOk nx, List(Int) ev) {
     List(WitnessRef) sq = nx.sequencer;
     List(Int) priv = claim_priv(root);
     if (priv.len() != 32) { return http_reply_status(500); }
@@ -1616,7 +1622,7 @@ HttpReply claim_new(Str ca, Store root, Str k, Int gen, List(List(Int)) lapsed, 
         // witnesses cannot leave it held (if the witnesses cannot be
         // reached now, any device that is answered with this claim
         // carries the event later).
-        _ = claim_complete(ca, root, l, seq, d, nx.witnesses, ev, c);
+        _ = claim_complete(ca, r, root, l, seq, d, nx.witnesses, ev, c);
         return claim_answer(ClaimCur {.gen = gen, .rec = rec, .lapsed = lapsed}, d);
     }
     if (w < 0) { return http_reply_status(500); }
@@ -1628,11 +1634,11 @@ HttpReply claim_new(Str ca, Store root, Str k, Int gen, List(List(Int)) lapsed, 
 // policy's witnesses before it) and stored as the log's next event; false
 // when the witnesses did not co-sign it (yet) or it was stored already.
 @requires(filesystem, network, clock(readonly), declassify)
-Bool claim_complete(Str ca, Store root, List(Int) l, Int seq, List(Int) d, List(WitnessRef) ws, List(Int) ev, RelayClaim c) {
+Bool claim_complete(Str ca, WitnessReach r, Store root, List(Int) l, Int seq, List(Int) d, List(WitnessRef) ws, List(Int) ev, RelayClaim c) {
     if (ws.len() == 0) { return false; }
     List(List(Int)) shown = raw_events(root, l, 0, seq, []).concat([ev]);
     if (shown.len() != seq + 1) { return false; }
-    List(WitnessCosignature) cs = claim_cosigs(ws, ca, l, seq, d, shown, c, 0, [], clock_now_seconds() + witness_deadline_secs());
+    List(WitnessCosignature) cs = claim_cosigs(ws, ca, r, l, seq, d, shown, c, 0, [], clock_now_seconds() + witness_deadline_secs());
     if (cs.len() * 2 <= ws.len()) { return false; }
     Option(StoredEvent) se = event_of_cbor(ev);
     StoredEvent x = se else { StoredEvent {.encoded = [], .sigs = [], .cosigs = []} };
@@ -1654,11 +1660,11 @@ List(List(Int)) raw_events(Store root, List(Int) l, Int i, Int n, List(List(Int)
 // on the witnesses is bounded, however many a log names); the ones left
 // are not asked, and the devices carry the event to them.
 @requires(network, clock(readonly), declassify)
-List(WitnessCosignature) claim_cosigs(List(WitnessRef) ws, Str ca, List(Int) l, Int seq, List(Int) d, List(List(Int)) shown, RelayClaim c, Int i, List(WitnessCosignature) acc, Int until) {
+List(WitnessCosignature) claim_cosigs(List(WitnessRef) ws, Str ca, WitnessReach r, List(Int) l, Int seq, List(Int) d, List(List(Int)) shown, RelayClaim c, Int i, List(WitnessCosignature) acc, Int until) {
     if (i >= ws.len() || clock_now_seconds() > until) { return acc; }
-    Option(Endpoint) oe = endpoint_of_url(ws[i].url, ca);
+    Option(Endpoint) oe = endpoint_reach(ws[i].url, ca, r);
     Option(WitnessCosignature) w = match oe { None => None, Some(e) => cosign_try(e, ws[i].key, l, (UInt(64))seq, d, shown, Some(c)).cosig };
-    return claim_cosigs(ws, ca, l, seq, d, shown, c, i + 1, match w { None => acc, Some(x) => acc.concat([x]) }, until);
+    return claim_cosigs(ws, ca, r, l, seq, d, shown, c, i + 1, match w { None => acc, Some(x) => acc.concat([x]) }, until);
 }
 
 // A mailbox message is one HPKE envelope of one Packet (net/proto.resid).

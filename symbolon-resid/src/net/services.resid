@@ -228,7 +228,13 @@ pub HttpOut http_call_bytes(Str host, Int port, Str method, Str path, List(Int) 
 // As http_call_bytes, with `extra` header lines (each ending in CRLF).
 @requires(network)
 pub HttpOut http_call_head(Str host, Int port, Str method, Str path, Str extra, List(Int) body) {
-    Int fd = resid_tcp_connect(host, port);
+    HttpOut o = http_call_on(resid_tcp_connect(host, port), host, method, path, extra, body);
+    return o;
+}
+
+// As http_call_head, on `fd`: a socket already connected to `host`, or -1.
+@requires(network)
+HttpOut http_call_on(Int fd, Str host, Str method, Str path, Str extra, List(Int) body) {
     if (fd < 0) { return HttpOut {.status = 0, .body = []}; }
     Str head = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\n" + extra + "Connection: close\r\nContent-Length: " + f"{body.len()}" + "\r\n\r\n";
     _ = resid_tcp_send_bin(fd, ascii(head).concat(body));
@@ -265,13 +271,71 @@ ListBuf(Int) push_all(ListBuf(Int) acc, List(Int) xs, Int i) {
 // posing as the relay or a witness.
 // `token`: a session from the relay's sign-in (SPEC 29.4), sent as a
 // bearer token; "" sends none.
-pub type Endpoint = { Str host; Int port; Str ca; Str token; };
+// `public_only`: the host is someone else's choice (a witness that a log
+// names, and anyone can make a log, R4-8), so it is called only at a
+// public address: see dial_endpoint.
+pub type Endpoint = { Str host; Int port; Str ca; Str token; Bool public_only; };
+
+// A socket connected to e.host:e.port, or -1. With e.public_only the
+// address the socket is connected to is judged (addr_private) before a
+// byte is sent: a name that resolves to a loopback, private or link-local
+// address, at once or by rebinding, is refused. The name is resolved once,
+// by the connect, and never again for this call; TLS on the socket is
+// verified against e.host (link_dial), not the address.
+@requires(network)
+pub Int dial_endpoint(Endpoint e) {
+    Int fd = resid_tcp_connect(e.host, e.port);
+    if (fd < 0 || !e.public_only) { return fd; }
+    if (!peer_private(resid_tcp_peer(fd))) { return fd; }
+    _ = resid_tcp_close(fd);
+    return -1;
+}
+
+// resid_tcp_peer's [n, address (n bytes), port_hi, port_lo]: whether the
+// address is not a public one (addr_private); true when there is none.
+pub Bool peer_private(List(Int) p) {
+    if (p.len() < 1 || (p[0] != 4 && p[0] != 16) || p.len() < 1 + p[0]) { return true; }
+    return addr_private(p[1..1 + p[0]]);
+}
+
+// Whether a 4- or 16-byte address is one a relay must not be made to call
+// (R3P-4, R4-8). IPv4: 0/8, 10/8, 100.64/10, 127/8, 169.254/16,
+// 172.16/12, 192.0.0/24, 192.168/16, 198.18/15 and 224/3 (multicast,
+// reserved, broadcast). IPv6: ::ffff:0:0/96 (IPv4-mapped), 64:ff9b::/96
+// (NAT64) and 2002::/16 (6to4) judged by the IPv4 address they carry;
+// the rest of ::/8 (unspecified, loopback, IPv4-compatible, other NAT64
+// prefixes), 100::/64, fc00::/7, fe80::/10, fec0::/10 and ff00::/8.
+// Any other length: true.
+pub Bool addr_private(List(Int) a) {
+    if (a.len() == 4) { return ipv4_private(a[0], a[1], a[2], a[3]); }
+    if (a.len() != 16) { return true; }
+    if (bytes_zero(a, 0, 10) && a[10] == 255 && a[11] == 255) { return ipv4_private(a[12], a[13], a[14], a[15]); }
+    Bool nat64 = a[0] == 0 && a[1] == 100 && a[2] == 255 && a[3] == 155 && bytes_zero(a, 4, 12);
+    if (nat64) { return ipv4_private(a[12], a[13], a[14], a[15]); }
+    if (a[0] == 32 && a[1] == 2) { return ipv4_private(a[2], a[3], a[4], a[5]); }
+    return a[0] == 0 || (a[0] == 1 && bytes_zero(a, 1, 8)) || a[0] == 252 || a[0] == 253 || (a[0] == 254 && a[1] >= 128) || a[0] == 255;
+}
+
+// a.b.c.d in one of the IPv4 ranges addr_private names.
+pub Bool ipv4_private(Int a, Int b, Int c, Int d) {
+    return a == 0 || a == 10 || a == 127 || a >= 224 || (a == 100 && b >= 64 && b < 128) || (a == 169 && b == 254)
+        || (a == 172 && b >= 16 && b < 32) || (a == 192 && b == 168) || (a == 192 && b == 0 && c == 0) || (a == 198 && (b == 18 || b == 19));
+}
+
+Bool bytes_zero(List(Int) a, Int i, Int end) { return i >= end || (a[i] == 0 && bytes_zero(a, i + 1, end)); }
 
 // One request to `e`: HTTPS under e.ca when it is set, else plain HTTP.
 @requires(network, clock(readonly), declassify)
 pub HttpOut http_call_ep(Endpoint e, Str method, Str path, List(Int) body) {
     Str auth = if (str_len(e.token) == 0) { "" } else { "Authorization: Bearer " + e.token + "\r\n" };
-    if (str_len(e.ca) == 0) { return http_call_head(e.host, e.port, method, path, auth, body); }
+    if (str_len(e.ca) == 0) { return http_call_on(dial_endpoint(e), e.host, method, path, auth, body); }
+    // A host that must be public: one request on a connection that dial_endpoint
+    // made and judged, its certificate checked against e.host.
+    if (e.public_only) {
+        LinkOut r = link_try(link_dial(e), method, path, body);
+        _ = link_close(r.l);
+        return HttpOut {.status = r.status, .body = r.body};
+    }
     TrustStore store = trust_store_add_pem(trust_store_empty(), e.ca);
     HttpsGet g = tls_https_request("https://" + e.host + ":" + f"{e.port}" + path, "", store, ["http/1.1"], 30000, method, auth, body);
     return HttpOut {.status = g.status, .body = g.bytes};
@@ -336,7 +400,9 @@ Link link_closed(Link l) { return Link {.e = l.e, .tls = l.tls, .conn = None, .f
 @requires(network, clock(readonly), declassify)
 Link link_dial(Endpoint e) {
     TrustStore store = trust_store_add_pem(trust_store_empty(), e.ca);
-    TlsDial d = tls_client_connect(e.host, e.port, tls_client_cfg_within(tls_client_cfg(e.host, store, ["http/1.1"]), link_request_ms()));
+    Int fd = dial_endpoint(e);
+    if (fd < 0) { return Link {.e = e, .tls = true, .conn = None, .fresh = true, .born = clock_monotonic_ns()}; }
+    TlsDial d = tls_client_on(fd, tls_client_cfg_within(tls_client_cfg(e.host, store, ["http/1.1"]), link_request_ms()));
     return Link {.e = e, .tls = true, .conn = if (str_len(d.err) == 0) { Some(d.conn) } else { None }, .fresh = true, .born = clock_monotonic_ns()};
 }
 
@@ -397,6 +463,13 @@ LinkOut link_exchange(Link l, TlsClient c, Str method, Str path, List(Int) body)
     if (h.end < 0) { return link_broken(l, h.conn); }
     List(Str) lines = str_split(http_text(h.data, 0, h.end), "\r\n");
     Int status = link_status(lines[0]);
+    // A chunked answer (a witness behind a proxy that re-frames it; the
+    // relay's are not): decoded, and the connection not used again.
+    if (status > 0 && str_contains(str_to_lower(link_header(lines, "transfer-encoding", 1)), "chunked")) {
+        LinkBody cb = link_chunked(h.conn, h.data[(h.end + 4)..h.data.len()], 1024);
+        _ = wire_close(cb.conn);
+        return LinkOut {.l = link_closed(l), .status = if (cb.ok) { status } else { 0 }, .body = if (cb.ok) { cb.data } else { [] }};
+    }
     Str cl = link_header(lines, "content-length", 1);
     if (status <= 0 || !dec_name(cl, 0) || str_len(cl) > 9) { return link_broken(l, h.conn); }
     Int want = str_parse_int(cl);
@@ -409,6 +482,32 @@ LinkOut link_exchange(Link l, TlsClient c, Str method, Str path, List(Int) body)
     if (!keep) { _ = wire_close(b.conn); }
     Link next = if (keep) { Link {.e = l.e, .tls = true, .conn = Some(b.conn), .fresh = false, .born = l.born} } else { link_closed(l) };
     return LinkOut {.l = next, .status = status, .body = b.data[0..want]};
+}
+
+// The most a chunked answer may take: witnesses' answers are a few
+// hundred bytes.
+pub Int link_chunked_max() { return 1048576; }
+
+// A chunked body (RFC 9112 7.1) that starts `acc`, decoded once it is
+// whole (it is tried only when what came so far ends in CR LF CR LF): at
+// most link_chunked_max() bytes in at most `rounds` reads.
+@requires(network, declassify)
+LinkBody link_chunked(TlsClient c, List(Int) acc, Int rounds) {
+    Int n = acc.len();
+    Bool ends = n >= 5 && acc[n - 4] == 13 && acc[n - 3] == 10 && acc[n - 2] == 13 && acc[n - 1] == 10;
+    Option(List(Int)) d = if (ends) { https_dechunk(acc, 0, ListBuf()) } else { None };
+    return match d {
+        Some(b) => LinkBody {.conn = c, .data = b, .ok = true},
+        None => link_chunked_more(c, acc, rounds)
+    };
+}
+
+@requires(network, declassify)
+LinkBody link_chunked_more(TlsClient c, List(Int) acc, Int rounds) {
+    if (rounds <= 0 || acc.len() > link_chunked_max()) { return LinkBody {.conn = c, .data = [], .ok = false}; }
+    WireIn(TlsClient) in = wire_fill(c, acc, acc.len() + 1, link_chunked_max() + 1);
+    if (in.data.len() <= acc.len()) { return LinkBody {.conn = in.conn, .data = [], .ok = false}; }
+    return link_chunked(in.conn, in.data, rounds - 1);
 }
 
 @requires(network, declassify)
@@ -527,7 +626,7 @@ pub Fetched relay_wait(Endpoint e, List(Post) posts, List(Int) parties, List(Int
 @requires(network, clock, declassify)
 Fetched relay_wait_on(Str host, Int port, Str ca, Str token, List(Int) parties, List(Int) nexts, Int until) {
     List(Post) none = [];
-    Fetched f = relay_burst(Endpoint {.host = host, .port = port, .ca = ca, .token = token}, none, parties, nexts, true, until);
+    Fetched f = relay_burst(Endpoint {.host = host, .port = port, .ca = ca, .token = token, .public_only = false}, none, parties, nexts, true, until);
     if (f.envs.len() > 0 || clock_now_seconds() > until) { return f; }
     return relay_wait_on(host, port, ca, token, parties, nexts, until);
 }

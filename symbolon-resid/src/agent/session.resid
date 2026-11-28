@@ -400,7 +400,7 @@ List(Int) nexts_of(List(Cursor) cs, Int i, ListBuf(Int) acc) {
 @requires(network, declassify, clock)
 pub Int wait_mail(Str host, Int port, Str ca, List(Int) parties, List(Int) nexts, Int until) {
     List(Post) none = [];
-    Fetched f = relay_wait(Endpoint {.host = host, .port = port, .ca = ca, .token = ""}, none, parties, nexts, until);
+    Fetched f = relay_wait(Endpoint {.host = host, .port = port, .ca = ca, .token = "", .public_only = false}, none, parties, nexts, until);
     return if (f.envs.len() > 0) { 1 } else { 0 };
 }
 

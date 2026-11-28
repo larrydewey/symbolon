@@ -209,7 +209,7 @@ pub Str settle_pending(Str dir) {
     return match oc { None => "", Some(c) => settle_next_share(dir, c, p) };
 }
 
-pub Endpoint next_share_relay(DeviceConfig c) { return Endpoint {.host = c.relay_host, .port = c.relay_port, .ca = c.ca, .token = ""}; }
+pub Endpoint next_share_relay(DeviceConfig c) { return Endpoint {.host = c.relay_host, .port = c.relay_port, .ca = c.ca, .token = "", .public_only = false}; }
 
 @requires(filesystem, network, clock(readonly), declassify)
 Str settle_next_share(Str dir, DeviceConfig c, SharePending p) {

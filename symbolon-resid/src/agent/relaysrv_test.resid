@@ -1327,3 +1327,168 @@ test "the relay calls no witness for an event it would refuse anyway, nor one at
     expect(claim_t(s, hl, 1, kit_recover_at(hl, h0, 4, 20)).status).toEqual(200);
     expect(absent(s, "claimlock/" + hex_encode(hl) + "/1")).toBeTrue();
 }
+
+// ─── Witnesses named by a host name (R4-8) ──────────────────────
+
+// A fake witness on 127.0.0.1 that counts the requests it is sent and
+// answers each with nothing a witness would sign; GET /stop ends it, its
+// state then -1 - the count.
+HttpTurn(Int, Int) counting(Int n, HttpRequest r) {
+    return HttpTurn { .state = if (r.path == "/stop") { -1 - n } else { n + 1 }, .out = Whole(http_reply_text(200, "text/plain", "no")) };
+}
+
+// A name /etc/hosts gives a 127.x address that the policy check does not
+// take for an internal host by its spelling ("vm", "runsc"), or "".
+@requires(filesystem)
+Str loopback_alias() {
+    Str t = filesystem.read_all("/etc/hosts");
+    return alias_in(str_split(t, "\n"), 0);
+}
+
+Str alias_in(List(Str) ls, Int i) {
+    if (i >= ls.len()) { return ""; }
+    List(Str) ws = str_split(str_trim(str_replace(ls[i], "\t", " ")), " ");
+    Str n = if (ws.len() >= 2 && str_starts_with(ws[0], "127.")) { alias_name_in(ws, 1) } else { "" };
+    return if (str_len(n) > 0) { n } else { alias_in(ls, i + 1) };
+}
+
+Str alias_name_in(List(Str) ws, Int i) {
+    if (i >= ws.len() || str_starts_with(ws[i], "#")) { return ""; }
+    return if (str_len(ws[i]) > 0 && !host_private(ws[i])) { ws[i] } else { alias_name_in(ws, i + 1) };
+}
+
+List(Int) zeros16(Int last) { return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]; }
+
+// R4-8: a log's witness named by a host name that resolves to an internal
+// address (localhost here) is not sent a request by a relay unless it was
+// started to call such witnesses (or that one): the address the socket
+// connected to is judged, before a byte is sent.
+@requires(filesystem, network, clock(readonly), declassify)
+test "a witness whose name resolves to a loopback address is called only when the relay allows private witnesses (R4-8)" {
+    expect(addr_private([127, 0, 0, 1])).toBeTrue();
+    expect(addr_private([0, 1, 2, 3])).toBeTrue();
+    expect(addr_private([10, 9, 8, 7])).toBeTrue();
+    expect(addr_private([100, 64, 0, 1])).toBeTrue();
+    expect(addr_private([100, 128, 0, 1])).toBeFalse();
+    expect(addr_private([169, 254, 169, 254])).toBeTrue();
+    expect(addr_private([172, 31, 0, 1])).toBeTrue();
+    expect(addr_private([172, 32, 0, 1])).toBeFalse();
+    expect(addr_private([192, 168, 0, 1])).toBeTrue();
+    expect(addr_private([224, 0, 0, 1])).toBeTrue();
+    expect(addr_private([255, 255, 255, 255])).toBeTrue();
+    expect(addr_private([8, 8, 8, 8])).toBeFalse();
+    expect(addr_private(zeros16(1))).toBeTrue();                                                // ::1
+    expect(addr_private(zeros16(0))).toBeTrue();                                                // ::
+    expect(addr_private([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1])).toBeTrue();   // ::ffff:127.0.0.1
+    expect(addr_private([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 8, 8, 8, 8])).toBeFalse();    // ::ffff:8.8.8.8
+    expect(addr_private([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8])).toBeTrue();         // ::8.8.8.8 (compatible)
+    expect(addr_private([0, 100, 255, 155, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1])).toBeTrue();  // 64:ff9b::10.0.0.1
+    expect(addr_private([0, 100, 255, 155, 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8])).toBeFalse();  // 64:ff9b::8.8.8.8
+    expect(addr_private([32, 2, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])).toBeTrue();      // 2002:7f00:1::1
+    expect(addr_private([32, 2, 8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])).toBeFalse();       // 2002:808:808::1
+    expect(addr_private([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])).toBeTrue();         // 100::1
+    expect(addr_private([252, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])).toBeTrue();       // fc00::1
+    expect(addr_private([253, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])).toBeTrue();      // fd12::1
+    expect(addr_private([254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])).toBeTrue();     // fe80::1
+    expect(addr_private([254, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])).toBeTrue();     // fec0::1
+    expect(addr_private([255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])).toBeTrue();       // ff02::1
+    expect(addr_private([32, 1, 72, 96, 72, 96, 0, 0, 0, 0, 0, 0, 0, 0, 136, 136])).toBeFalse(); // 2001:4860:4860::8888
+    expect(addr_private([1, 2, 3])).toBeTrue();
+    expect(peer_private([])).toBeTrue();
+    expect(peer_private([4, 8, 8, 8, 8, 1, 187])).toBeFalse();
+    expect(peer_private([4, 127, 0, 0, 1, 1, 187])).toBeTrue();
+    expect(host_private("198.18.0.1")).toBeTrue();
+    expect(host_private("192.0.0.8")).toBeTrue();
+    Int lfd = http_listen_at("127.0.0.1", 0);
+    Int port = http_bound_port(lfd);
+    HttpLimits lim = HttpLimits { .head_max = 8192, .body_max = 65536, .requests_max = 100, .request_ms = 5000, .reply_ms = 5000, .open_max = 64 };
+    HttpTurn(Int, Int) closure(Int, HttpRequest) h = lambda(a, r) { counting(a, r) };
+    HttpStep(Int) closure(Int, Int) t = lambda(a, k) { fake_tick(a, k) };
+    Bool closure(Int) keep = lambda(a) { a >= 0 };
+    Result(HttpLoopEnd(Int), RegionError) srv = spawn (network(readonly)) {
+        return http_state_loop_until(lfd, 0, h, t, keep, lim, 0);
+    };
+    List(WitnessRef) ws = [WitnessRef {.url = f"http://localhost:{port}", .key = lpub(7)}];
+    WitnessReach relay = WitnessReach {.private_ok = false, .allowed = ""};
+    // Refused: no request reaches it (plain HTTP, and HTTPS, whose TLS
+    // would be checked against the name).
+    expect(witness_now_reach(ws, "", random_bytes(32), relay)).toEqual(0);
+    List(Option(WitnessHead)) hs = witness_heads_reach(ws, "", lid(1), relay);
+    expect(hs.len()).toEqual(1);
+    expect(http_call_ep(Endpoint {.host = "localhost", .port = port, .ca = "", .token = "", .public_only = true}, "POST", "/time", [1]).status).toEqual(0);
+    expect(http_call_ep(Endpoint {.host = "localhost", .port = port, .ca = "-", .token = "", .public_only = true}, "POST", "/time", [1]).status).toEqual(0);
+    expect(dial_endpoint(Endpoint {.host = "localhost", .port = port, .ca = "", .token = "", .public_only = true}) < 0).toBeTrue();
+    // Called: by a relay started with --allow-private-witnesses, by one
+    // with --allow-witness naming it, and by a device (its own witnesses).
+    _ = witness_now_reach(ws, "", random_bytes(32), WitnessReach {.private_ok = true, .allowed = ""});
+    _ = witness_now_reach(ws, "", random_bytes(32), WitnessReach {.private_ok = false, .allowed = f"10.0.0.1:1,localhost:{port}"});
+    _ = witness_now(ws, "", random_bytes(32));
+    expect(http_call_ep(Endpoint {.host = "localhost", .port = port, .ca = "", .token = "", .public_only = false}, "POST", "/time", [1]).status).toEqual(200);
+    Int stopped = stop_fake(port);
+    HttpLoopEnd(Int) end = srv else { HttpLoopEnd { .accepted = -1, .state = 0 } };
+    _ = resid_tcp_close(lfd);
+    expect(-1 - end.state).toEqual(4);
+    expect(stopped >= 0).toBeTrue();
+}
+
+// A public name is still called, over TLS verified against the name (when
+// this machine reaches the Internet at all).
+@requires(filesystem, network, clock(readonly), declassify)
+test "a witness at a public address is still called, over TLS to its name (R4-8)" {
+    Int probe = resid_tcp_connect("example.com", 443);
+    if (probe < 0) { println("skipped: example.com:443 is not reachable from here"); }
+    if (probe >= 0) {
+        List(Int) p = resid_tcp_peer(probe);
+        expect(peer_private(p)).toBeFalse();
+        _ = resid_tcp_close(probe);
+        Str roots = filesystem.read_all("/etc/ssl/certs/ca-certificates.crt");
+        Endpoint e = Endpoint {.host = "example.com", .port = 443, .ca = roots, .token = "", .public_only = true};
+        Int fd = dial_endpoint(e);
+        expect(fd >= 0).toBeTrue();
+        _ = resid_tcp_close(fd);
+        // (Its answer is chunked: decoded on the judged connection.)
+        expect(http_call_ep(e, "GET", "/", []).status).toEqual(200);
+    }
+}
+
+// R4-8 at the relay: a log naming a witness by a name that /etc/hosts
+// gives 127.0.0.1 passes the check by spelling (R3P-4), and is still sent
+// no request unless the relay allows private witnesses or that one.
+@requires(filesystem, network, clock(readonly), declassify)
+test "a relay sends no request to a witness whose name resolves to a loopback address (R4-8)" {
+    Str alias = loopback_alias();
+    if (str_len(alias) == 0) { println("skipped: /etc/hosts names no loopback alias"); }
+    if (str_len(alias) > 0) {
+        Int lfd = http_listen_at("127.0.0.1", 0);
+        Int port = http_bound_port(lfd);
+        HttpLimits lim = HttpLimits { .head_max = 8192, .body_max = 65536, .requests_max = 100, .request_ms = 5000, .reply_ms = 5000, .open_max = 64 };
+        HttpTurn(Int, Int) closure(Int, HttpRequest) h = lambda(a, r) { counting(a, r) };
+        HttpStep(Int) closure(Int, Int) t = lambda(a, k) { fake_tick(a, k) };
+        Bool closure(Int) keep = lambda(a) { a >= 0 };
+        Result(HttpLoopEnd(Int), RegionError) srv = spawn (network(readonly)) {
+            return http_state_loop_until(lfd, 0, h, t, keep, lim, 0);
+        };
+        Store s = tmp_store();
+        RelayCfg g = cfg_of(s, "");
+        List(Int) k = cose_hex_decode(str_trim(http_body_text_of(relay_serve_handle(g, get("/claim-key")).body)));
+        WitnessRef me = WitnessRef {.url = "relay:1", .key = k};
+        // Not called: the witnesses give no time (503), and it saw nothing.
+        StoredEvent p0 = log_e0_seq(alias + f":{port}", [me]);
+        List(Int) pl = put_e0(s, p0);
+        expect(relay_serve_handle(g, treq("POST", "/claim/" + hex_encode(pl) + "/1", "", kit_recover_at(pl, p0, 4, 20))).status).toEqual(503);
+        // Called: with --allow-private-witnesses, and with --allow-witness naming it.
+        RelayCfg gp = RelayCfg {.store = g.store, .ca = "", .console = "", .names = "", .private_witnesses = true, .allowed_witnesses = ""};
+        StoredEvent q0 = log_e0_seq("http://" + alias + f":{port}", [me]);
+        List(Int) ql = put_e0(s, q0);
+        expect(relay_serve_handle(gp, treq("POST", "/claim/" + hex_encode(ql) + "/1", "", kit_recover_at(ql, q0, 4, 20))).status).toEqual(503);
+        RelayCfg ga = RelayCfg {.store = g.store, .ca = "", .console = "", .names = "", .private_witnesses = false, .allowed_witnesses = alias + f":{port}"};
+        StoredEvent a0 = log_e0_seq("HTTP://" + alias + f":{port}", [me]);
+        List(Int) al = put_e0(s, a0);
+        expect(relay_serve_handle(ga, treq("POST", "/claim/" + hex_encode(al) + "/1", "", kit_recover_at(al, a0, 4, 20))).status).toEqual(503);
+        Int stopped = stop_fake(port);
+        HttpLoopEnd(Int) end = srv else { HttpLoopEnd { .accepted = -1, .state = 0 } };
+        _ = resid_tcp_close(lfd);
+        expect(-1 - end.state).toEqual(2);
+        expect(stopped >= 0).toBeTrue();
+    }
+}

@@ -177,7 +177,7 @@ pub List(WitnessEp) witnesses_for(DeviceConfig c, List(List(Int)) before) {
 @requires(network, clock(readonly), declassify)
 List(CosignOut) cosign_all(List(WitnessEp) ws, Str ca, List(Int) l, UInt(64) seq, List(Int) d, List(List(Int)) events, Option(RelayClaim) cl, Int i, List(CosignOut) acc) {
     if (i >= ws.len()) { return acc; }
-    CosignOut o = cosign_try(Endpoint {.host = ws[i].host, .port = ws[i].port, .ca = ca, .token = ""}, ws[i].key, l, seq, d, events, cl);
+    CosignOut o = cosign_try(Endpoint {.host = ws[i].host, .port = ws[i].port, .ca = ca, .token = "", .public_only = false}, ws[i].key, l, seq, d, events, cl);
     return cosign_all(ws, ca, l, seq, d, events, cl, i + 1, acc.concat([o]));
 }
 
@@ -249,7 +249,7 @@ Int sequence_with(Str dir, DeviceConfig c, Str at, Str pin) {
     Str name = if (str_len(at) > 0) { at } else { c.relay_host + f":{c.relay_port}" };
     List(Str) hp = str_split(name, ":");
     if (hp.len() != 2 || str_len(hp[0]) == 0 || str_parse_int(hp[1]) < 1 || str_parse_int(hp[1]) > 65535) { return dfail("give the relay as HOST:PORT"); }
-    List(Int) ck = claim_key_get(Endpoint {.host = hp[0], .port = str_parse_int(hp[1]), .ca = c.ca, .token = ""});
+    List(Int) ck = claim_key_get(Endpoint {.host = hp[0], .port = str_parse_int(hp[1]), .ca = c.ca, .token = "", .public_only = false});
     if (ck.len() == 0) { return dfail("that relay serves no claim key (GET /claim-key)"); }
     Result(VerifiedHead, SymbolonError) rv = verified_log(relay_ep(c), c.log_id);
     return match rv {

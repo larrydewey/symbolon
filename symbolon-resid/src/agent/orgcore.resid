@@ -292,7 +292,7 @@ pub Str accept_blob(List(Int) org, List(Int) id) { return "accept-" + hex_encode
 @requires(filesystem)
 pub Endpoint relay_at(Str dir, DeviceConfig c) {
     List(Str) p = str_split(str_trim(filesystem.read_all(dir + "/relay.token")), " ");
-    return Endpoint {.host = c.relay_host, .port = c.relay_port, .ca = c.ca, .token = if (p.len() >= 1 && str_len(p[0]) == 64) { p[0] } else { "" }};
+    return Endpoint {.host = c.relay_host, .port = c.relay_port, .ca = c.ca, .token = if (p.len() >= 1 && str_len(p[0]) == 64) { p[0] } else { "" }, .public_only = false};
 }
 
 // ─── This device's organization ─────────────────────────────────

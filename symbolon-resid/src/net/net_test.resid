@@ -19,10 +19,10 @@ import "clock.resid";
 List(Int) rep(Int b, Int n) { return if (n == 0) { [] } else { [b].concat(rep(b, n - 1)) }; }
 
 @requires(environment)
-Endpoint relay_at() { return Endpoint {.host = "127.0.0.1", .port = str_parse_int(environment.get("SYM_RELAY_PORT")), .ca = "", .token = ""}; }
+Endpoint relay_at() { return Endpoint {.host = "127.0.0.1", .port = str_parse_int(environment.get("SYM_RELAY_PORT")), .ca = "", .token = "", .public_only = false}; }
 
 @requires(environment)
-Endpoint witness_at() { return Endpoint {.host = "127.0.0.1", .port = str_parse_int(environment.get("SYM_WITNESS_PORT")), .ca = "", .token = ""}; }
+Endpoint witness_at() { return Endpoint {.host = "127.0.0.1", .port = str_parse_int(environment.get("SYM_WITNESS_PORT")), .ca = "", .token = "", .public_only = false}; }
 
 @requires(network, environment, declassify, clock(readonly))
 test "relay: mailboxes in order, a log takes only its valid next event, blobs; names are checked" {

@@ -48,10 +48,10 @@ import "clock.resid";
 // at the start of each turn by cos_mail_ready), "" for none (SPEC 20.2).
 pub type Cosigner = { Str dir; CosignerConfig cfg; List(Secret(UInt(8))) root; Str mail; };
 
-Endpoint relay_of(CosignerConfig c) { return Endpoint {.host = c.relay_host, .port = c.relay_port, .ca = c.ca, .token = ""}; }
+Endpoint relay_of(CosignerConfig c) { return Endpoint {.host = c.relay_host, .port = c.relay_port, .ca = c.ca, .token = "", .public_only = false}; }
 
 // The relay with the cosigner's mail session: for the messages it posts.
-Endpoint mail_of(Cosigner c) { return Endpoint {.host = c.cfg.relay_host, .port = c.cfg.relay_port, .ca = c.cfg.ca, .token = c.mail}; }
+Endpoint mail_of(Cosigner c) { return Endpoint {.host = c.cfg.relay_host, .port = c.cfg.relay_port, .ca = c.cfg.ca, .token = c.mail, .public_only = false}; }
 
 @requires(declassify)
 List(Secret(UInt(8))) cos_dk(List(Secret(UInt(8))) root) { return software_key(root, "symbolon v1 cosigner dk"); }

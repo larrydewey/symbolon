@@ -4,7 +4,7 @@
 //       the sync service (SPEC 20.1, 29.4, 29.9); --console-origin https://HOST:PORT serves the console (29.10); --name HOST:PORT[,...]: the names devices reach the relay at, bound into their sign-in (29.4),
 //       required (or --console-origin) unless --insecure-any-name takes any name a device signs; --store: a directory (DIR by default),
 //       postgres://USER:PASSWORD@HOST:PORT/DB, s3://KEY:SECRET@HOST:PORT/BUCKET?region=R, or @FILE holding one;
-//       --allow-private-witnesses: call witnesses at loopback, private or link-local addresses (tests);
+//       --allow-private-witnesses: call witnesses at loopback, private or link-local addresses, by IP or by a name that resolves to one (tests);
 //       --allow-witness HOST:PORT[,...]: call those of them only (a household box's own witnesses)
 //   symbolon witness keygen KEYFILE            a witness's signing key; prints its public key
 //   symbolon relay scim-token DIR ORG-ID          a bearer token for ORG-ID's SCIM directory (SPEC 29.7)
