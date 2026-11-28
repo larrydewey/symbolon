@@ -84,7 +84,7 @@ printf '2468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1
 grep -q '^log ' "$W/init.log" || fail "no log id printed"
 grep -q 'RECOVERY KIT' "$W/init.log" || fail "no kit printed"
 if [ -n "${SEAL:-}" ]; then
-  for f in root cg-1.cfg kit-half.cbor; do head -c 8 "$W/cos/$f" | grep -q SYMBSEA2 || fail "the cosigner's $f is not sealed"; done
+  for f in root cg-1.cfg; do head -c 8 "$W/cos/$f" | grep -q SYMBSEA2 || fail "the cosigner's $f is not sealed"; done
 fi
 run 120 "$BIN" device status "$W/dev" > "$W/status.log" 2>&1 || fail "status"
 grep -q 'head sequence 0 epoch 1 parties 3 threshold 2' "$W/status.log" || fail "status: $(cat "$W/status.log")"
@@ -523,7 +523,7 @@ printf '3333\n' | run 300 "$BIN" device vault list "$W/dev3" --long > "$W/offl.l
 printf '3333\nx\n' | run 300 "$BIN" device vault put "$W/dev3" other > "$W/offp.log" 2>&1 && fail "an offline change was made"
 echo "offline: the vault reads from the device's verified copy; changes wait for the relay"
 if [ -n "${SEAL:-}" ]; then
-  for f in "$W"/cos/cg-*.cfg "$W"/cos/kit-b-* "$W"/cos/kv-*; do [ -e "$f" ] || continue; head -c 8 "$f" | grep -q SYMBSEA2 || fail "$f is not sealed"; done
+  for f in "$W"/cos/root "$W"/cos/cg-*.cfg "$W"/cos/kit-b-* "$W"/cos/kit-half* "$W"/cos/kv-* "$W"/cos/state.cbor; do [ -e "$f" ] || continue; head -c 8 "$f" | grep -q SYMBSEA2 || fail "$f is not sealed"; done
   echo "sealed cosigner: every share, kit part and OPRF share on its disk is sealed: $(cd "$W/cos" && ls cg-*.cfg kit-b-* 2>/dev/null | tr '\n' ' ')"
 fi
 echo "PASS cli_e2e${TLS:+ (TLS)}${SEAL:+ (sealed cosigner)}"
