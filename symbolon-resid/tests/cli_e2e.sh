@@ -59,15 +59,33 @@ for i in 1 2 3; do
 done
 wait_port "$RP" || fail "relay did not start"
 
-COS=$(run 60 "$BIN" cosigner new "$W/cos" 127.0.0.1 "$RP" "${CA[@]}") || fail "cosigner new"
+# SEAL=1: the cosigner's keys sealed at rest to a passphrase (C-8,
+# agent/cosseal.resid); without, and with no TPM here, they stay in the
+# clear and the cosigner says so.
+COSSEAL=(); COSSERVE=()
+if [ -n "${SEAL:-}" ]; then
+  printf 'correct horse battery staple\n' > "$W/cos.pass"
+  COSSEAL=(--seal passphrase --passphrase-file "$W/cos.pass" --fast-kdf); COSSERVE=(--passphrase-file "$W/cos.pass")
+fi
+COS=$(run 60 "$BIN" cosigner new "$W/cos" 127.0.0.1 "$RP" "${CA[@]}" "${COSSEAL[@]}" 2> "$W/cosnew.err") || fail "cosigner new: $(cat "$W/cosnew.err")"
+if [ -n "${SEAL:-}" ]; then
+  run 30 "$BIN" cosigner status "$W/cos" | grep -q '"sealed": true, "seal": "passphrase"' || fail "cosigner status: not sealed"
+  head -c 8 "$W/cos/root" | grep -q SYMBSEA2 || fail "the cosigner's root key is not sealed"
+elif [ ! -w /dev/tpmrm0 ]; then
+  grep -q 'in the clear' "$W/cosnew.err" || fail "no warning for a cosigner in the clear"
+  run 30 "$BIN" cosigner status "$W/cos" | grep -q '"sealed": false' || fail "cosigner status: sealed?"
+fi
 DEV=$(printf '2468\n1357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new"
 run 60 "$BIN" cosigner pair "$W/cos" "$DEV" || fail "cosigner pair"
-runc 3600 "$BIN" cosigner serve "$W/cos" "$W/cosigner.primes" > "$W/cosigner.log" 2>&1 & PIDS+=($!)
+runc 3600 "$BIN" cosigner serve "$W/cos" "$W/cosigner.primes" "${COSSERVE[@]}" > "$W/cosigner.log" 2>&1 & PIDS+=($!)
 
 echo "inception (key generation with three parties; a minute or two)..."
 printf '2468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
 grep -q '^log ' "$W/init.log" || fail "no log id printed"
 grep -q 'RECOVERY KIT' "$W/init.log" || fail "no kit printed"
+if [ -n "${SEAL:-}" ]; then
+  for f in root cg-1.cfg kit-half.cbor; do head -c 8 "$W/cos/$f" | grep -q SYMBSEA2 || fail "the cosigner's $f is not sealed"; done
+fi
 run 120 "$BIN" device status "$W/dev" > "$W/status.log" 2>&1 || fail "status"
 grep -q 'head sequence 0 epoch 1 parties 3 threshold 2' "$W/status.log" || fail "status: $(cat "$W/status.log")"
 # The inception dealt the vault OPRF key (SPEC 18.10.1); its public key C_0
@@ -504,4 +522,8 @@ printf '3333\n' | run 300 "$BIN" device vault get "$W/dev3" mail > "$W/off.log" 
 printf '3333\n' | run 300 "$BIN" device vault list "$W/dev3" --long > "$W/offl.log" 2>&1 || fail "offline list"
 printf '3333\nx\n' | run 300 "$BIN" device vault put "$W/dev3" other > "$W/offp.log" 2>&1 && fail "an offline change was made"
 echo "offline: the vault reads from the device's verified copy; changes wait for the relay"
-echo "PASS cli_e2e${TLS:+ (TLS)}"
+if [ -n "${SEAL:-}" ]; then
+  for f in "$W"/cos/cg-*.cfg "$W"/cos/kit-b-* "$W"/cos/kv-*; do [ -e "$f" ] || continue; head -c 8 "$f" | grep -q SYMBSEA2 || fail "$f is not sealed"; done
+  echo "sealed cosigner: every share, kit part and OPRF share on its disk is sealed: $(cd "$W/cos" && ls cg-*.cfg kit-b-* 2>/dev/null | tr '\n' ' ')"
+fi
+echo "PASS cli_e2e${TLS:+ (TLS)}${SEAL:+ (sealed cosigner)}"

@@ -1,0 +1,318 @@
+// A cosigner's keys sealed at rest on its own machine (C-8), as a Symbolon
+// Home box seals the cosigners it runs (home.resid, boxseal.resid). Its
+// secret files -- the root key its device key and HPKE key derive from,
+// its CGGMP21 configuration of each epoch (cg-<e>.cfg: its share of the
+// root key and its Paillier primes), its contributions to the recovery
+// kit and its half of the kit's material (kit-b-<e>, kit-half.cbor,
+// kit-half-<e>.raw), its vault OPRF shares, a re-share's pending ones,
+// its duress keys, its mail session and its state (boxseal.resid
+// seal_secret_name) -- were written in the clear, mode 0600, outside a
+// Home box: a backup or a copy of the disk held them.
+//
+// Now a cosigner directory may hold its own key, made at random and
+// sealed in seal/box.key in the format of a Home box's key (home.resid):
+// to the machine's TPM (an HMAC key that never leaves it, the Home box's,
+// each directory with its own salt), or to a passphrase (Argon2id). Under
+// it every secret file is sealed for its own name, "SYMBSEA2" || IV ||
+// AES-256-GCM(key, IV, file, "symbolon v1 home sealed file" || 0 ||
+// NAME), so a file opens only under the name it was written for: one
+// epoch's share cannot be put where another's is, nor the kit's half
+// where the share is.
+//
+// - `cosigner new` seals the directory before it writes the root key, to
+//   the TPM when there is one this user can use (/dev/tpmrm0), or to the
+//   passphrase with --seal passphrase. `cosigner secure DIR` seals a
+//   cosigner made before (stop it first).
+// - `cosigner serve` opens the key (the TPM, or the passphrase from
+//   --passphrase-file FILE, SYMBOLON_COSIGNER_PASSPHRASE_FILE, or typed),
+//   puts it in a new directory in memory (tmpfs: /dev/shm, or --run DIR)
+//   and names that in .box-seal.path, which put_secret_file and get_file
+//   follow. A cosigner made before, in the clear, is sealed to the TPM at
+//   its first start when the machine has one.
+// - Migration: each file is read once, sealed and written whole (beside
+//   it, then renamed over it). seal/format, itself sealed, says "1" while
+//   the migration is under way (a run cut short finishes it) and "3" once
+//   it is done. After that a secret file in the clear reads as nothing,
+//   whether or not the pointer, the format marker or the key file are
+//   still there (boxseal.resid: a directory with a sealed root key, a
+//   .box-sealed mark or seal/box.key is sealed): a plaintext share planted
+//   where the sealed one was is refused, not used. The marker gone while
+//   files are sealed seals nothing more from the clear.
+// - The key the pointer names must open the sealed root key
+//   (boxseal.resid seal_key_fits), so a pointer changed to a key of
+//   someone else's opens nothing.
+//
+// Without a TPM and without a passphrase there is nothing on the machine
+// to seal under that is not beside the files: a key derived from the root
+// key, or kept next to it, would be in every copy that has the files, so
+// it would change their bytes and protect nothing. Such a cosigner keeps
+// its files in the clear, mode 0600, as before, and says so: a warning at
+// every `cosigner new` and `cosigner serve`, and `cosigner status DIR`
+// ("sealed": false, with the reminder). A cosigner on a Home box
+// (BOX/people/NAME/cos) is the box's to seal (`home secure`): nothing
+// here touches it.
+//
+// What is left: the plaintext bytes a migration replaces stay in the
+// disk's free blocks until they are overwritten (Resid has no secure
+// delete, epochfiles.resid); the key lies in memory (tmpfs) while the
+// cosigner runs, and until the next start or a reboot after it stops.
+
+import "../types.resid";
+import "state.resid";
+import "common.resid";
+import "boxseal.resid";
+import "home.resid";
+import "cosignerd.resid";
+import "crypto.resid";
+
+// Whether `dir` is a person's cosigner on a Symbolon Home box
+// (BOX/people/NAME/cos): the box seals it.
+@requires(filesystem)
+pub Bool cos_on_home(Str dir) { return seal_base_of(seal_dir_of(seal_dir_of(dir))) == "people" && filesystem.exists(dir + "/../../../home.txt"); }
+
+// How the cosigner in `dir` keeps its keys at rest: "tpm", "passphrase",
+// "home" (a Home box's), "no-key" (sealed, but seal/box.key is gone or is
+// not a sealed key) or "clear".
+@requires(filesystem)
+pub Str cos_seal_kind(Str dir) {
+    if (cos_on_home(dir)) { return "home"; }
+    Int kind = box_key_kind(filesystem.read_bytes(box_key_file(dir)));
+    if (kind == kind_tpm()) { return "tpm"; }
+    if (kind == kind_passphrase()) { return "passphrase"; }
+    return if (sealed_root(dir)) { "no-key" } else { "clear" };
+}
+
+pub Str cos_clear_warning() {
+    return "WARNING: this cosigner's keys are on the disk in the clear (mode 0600): its root key, its CGGMP21 shares (cg-*.cfg), its halves of the recovery kit and its vault OPRF shares. "
+        + "There is no TPM here this user can use (/dev/tpmrm0) and no passphrase was set, so anyone with a copy of this directory (a backup, the disk) holds them. "
+        + "To seal them: stop the cosigner, run `symbolon cosigner secure DIR --seal passphrase`, and start it with --passphrase-file FILE";
+}
+
+pub Str cos_no_key_message(Str dir) {
+    return "cosigner: " + dir + " is sealed, but its sealed key " + box_key_file(dir) + " is missing or damaged: nothing opens without it, and nothing is written in the clear instead. Put back the seal directory from a copy of this cosigner";
+}
+
+// "tpm", "passphrase" or "" (no sealing): what `o` asks for, the TPM when
+// it names none and there is one this user can use.
+@requires(device, declassify)
+Str cos_mode(SealOpts o) {
+    if (str_len(o.mode) > 0) { return o.mode; }
+    return if (tpm_box_key_ready()) { "tpm" } else { "" };
+}
+
+// The passphrase: from `flag`, SYMBOLON_COSIGNER_PASSPHRASE_FILE, or typed
+// (twice, `twice`: "" when the two differ).
+@requires(filesystem, environment)
+Str cos_pass(Str flag, Bool twice) {
+    Str f = if (str_len(flag) > 0) { flag } else { environment.get("SYMBOLON_COSIGNER_PASSPHRASE_FILE") };
+    if (str_len(f) > 0) { return chomp(filesystem.read_all(f)); }
+    eprintln("cosigner: the passphrase that seals this cosigner's keys (it unseals them at every start; keep it off this machine's disk and its backups):");
+    Str a = chomp(resid_read_line());
+    if (!twice) { return a; }
+    eprintln("cosigner: the passphrase again:");
+    Str b = chomp(resid_read_line());
+    return if (a == b) { a } else { "" };
+}
+
+// The key `k` sealed to `mode` ("tpm" or "passphrase"), or [] (said why).
+@requires(filesystem, environment, device, declassify)
+List(Int) cos_key_blob(List(Int) k, Str mode, SealOpts o) {
+    if (mode == "tpm") {
+        List(Int) b = if (tpm_box_key_ready()) { box_key_seal_tpm(k) } else { [] };
+        if (b.len() == 0) { eprintln("cosigner: the TPM did not take the key (is /dev/tpmrm0 there and writable?); --seal passphrase seals it to a passphrase instead"); }
+        return b;
+    }
+    if (mode != "passphrase") { eprintln("cosigner: --seal is tpm or passphrase"); return []; }
+    Str p = cos_pass(o.pass_file, true);
+    if (str_len(p) < min_passphrase()) { eprintln(f"cosigner: a passphrase of at least {min_passphrase()} characters (five random words are better), the same twice"); return []; }
+    return box_key_seal_pass(k, p, if (o.fast) { 64 } else { box_argon_m_kib() }, if (o.fast) { 1 } else { box_argon_t() });
+}
+
+List(Int) cfail(Str m) { eprintln(m); return []; }
+
+// The directory's key, opened by the TPM or the passphrase, or [] (said why).
+@requires(filesystem, environment, device, declassify)
+pub List(Int) cos_open_key(Str dir, Str pass_flag) {
+    List(Int) b = filesystem.read_bytes(box_key_file(dir));
+    Int kind = box_key_kind(b);
+    if (kind == kind_tpm()) {
+        Option(List(Int)) k = box_key_open_tpm(b);
+        return match k { Some(x) => x, None => cfail("cosigner: the TPM does not unseal this cosigner's keys (another machine's disk, the TPM was cleared, or /dev/tpmrm0 is not writable by this user)") };
+    }
+    if (kind != kind_passphrase()) { return cfail(cos_no_key_message(dir)); }
+    Option(List(Int)) k = box_key_open_pass(b, cos_pass(pass_flag, false));
+    return match k { Some(x) => x, None => cfail("cosigner: wrong passphrase: the keys stay sealed") };
+}
+
+// Whether any secret file of `dir` is sealed for its name already.
+@requires(filesystem)
+Bool cos_sealed_any(Str dir, List(Str) names, Int i) {
+    if (i >= names.len()) { return false; }
+    List(Int) b = filesystem.read_bytes(dir + "/" + names[i]);
+    Bool hit = seal_secret_name(names[i]) && is_sealed(b) && !is_sealed1(b);
+    return hit || cos_sealed_any(dir, names, i + 1);
+}
+
+// Every secret file of the cosigner directory `dir` sealed under `k`, once
+// (seal/format "1" while under way, "3" when done). With the marker gone
+// or changed while files are sealed already, nothing more is sealed from
+// the clear: someone changed the disk.
+@requires(filesystem)
+pub Bool cos_seal_migrate(Str dir, List(Int) k) {
+    Int f = seal_format_at(dir, k);
+    if (f == 3) { return seal_mark(dir); }
+    if (f != 1 && cos_sealed_any(dir, filesystem.list_dir(dir), 0)) {
+        eprintln("cosigner: WARNING: " + seal_format_file(dir) + " is missing or was changed, but this cosigner's files are sealed already: "
+            + "nothing is sealed again from the clear (has someone changed this disk?)");
+        return seal_mark(dir) && seal_format_write(dir, k, "3");
+    }
+    return (f == 1 || seal_format_write(dir, k, "1")) && seal_cos_dir(dir, filesystem.list_dir(dir), 0, k, false)
+        && seal_mark(dir) && seal_format_write(dir, k, "3");
+}
+
+// A directory in the clear sealed under a new key `k`, sealed to `mode`:
+// the key is written first, then every secret file (cos_seal_migrate).
+@requires(filesystem, environment, device, declassify)
+Bool cos_seal_new(Str dir, List(Int) k, Str mode, SealOpts o) {
+    List(Int) blob = cos_key_blob(k, mode, o);
+    if (blob.len() == 0) { return false; }
+    _ = filesystem.create_dir(dir + "/seal");
+    if (!put_file_whole(box_key_file(dir), blob)) { eprintln("cosigner: cannot write " + box_key_file(dir)); return false; }
+    if (!cos_seal_migrate(dir, k)) { eprintln("cosigner: cannot seal every key file; run `symbolon cosigner secure` again"); return false; }
+    return true;
+}
+
+// Where the key lives while the cosigner runs: a new directory under
+// `base0` (default /dev/shm), which must be in memory; the one before it
+// (seal/run.path) is wiped first.
+@requires(filesystem)
+pub Str cos_run_dir(Str dir, Str base0) {
+    Str base = if (str_len(base0) == 0) { "/dev/shm" } else { base0 };
+    if (!in_memory_fs(base, filesystem.read_all("/proc/self/mounts"))) {
+        eprintln("cosigner: " + base + " is not a file system in memory (tmpfs): the unsealed key must not touch a disk; --run DIR names one that is");
+        return "";
+    }
+    _ = cos_wipe_run(dir);
+    Str r = base + "/symbolon-cos-" + hex_encode(random_bytes(8));
+    if (!filesystem.create_dir(r) && !filesystem.is_dir(r)) { eprintln("cosigner: cannot make " + r); return ""; }
+    return if (filesystem.write_all(dir + "/seal/run.path", r)) { r } else { "" };
+}
+
+@requires(filesystem)
+Bool cos_wipe_run(Str dir) {
+    Str r = str_trim(filesystem.read_all(dir + "/seal/run.path"));
+    if (str_len(r) == 0 || !str_contains(r, "/symbolon-cos-")) { return true; }
+    return wipe_names(r, ["box.key"], 0);
+}
+
+// The key `k` in memory under `run_base`, and `dir` pointing at it.
+@requires(filesystem)
+Bool cos_point(Str dir, List(Int) k, Str run_base) {
+    Str run = cos_run_dir(dir, run_base);
+    if (str_len(run) == 0) { return false; }
+    return filesystem.write_secret(run + "/box.key", k) && filesystem.write_all(dir + "/" + seal_ptr_name(), run + "/box.key") && seal_mark(dir);
+}
+
+// The key out of memory, and the pointer gone (the directory stays sealed).
+@requires(filesystem)
+pub Bool cos_unpoint(Str dir) {
+    _ = cos_wipe_run(dir);
+    _ = filesystem.write_all(dir + "/" + seal_ptr_name(), "");
+    return filesystem.remove(dir + "/" + seal_ptr_name()) || true;
+}
+
+// Before `cosigner serve`: the key opened and in memory, the directory
+// pointing at it; a cosigner in the clear sealed to the TPM first when the
+// machine has one, else run in the clear with the warning. False: it does
+// not run (said why).
+@requires(filesystem, environment, device, declassify)
+pub Bool cos_ready(Str dir, Str pass_flag, Str run_base) {
+    Str kind = cos_seal_kind(dir);
+    if (kind == "home") { return true; }
+    if (kind == "no-key") { eprintln(cos_no_key_message(dir)); return false; }
+    if (kind == "clear") {
+        SealOpts o = SealOpts {.mode = "", .pass_file = pass_flag, .fast = false};
+        if (cos_mode(o) != "tpm") { eprintln("cosigner: " + cos_clear_warning()); return true; }
+        eprintln("cosigner: sealing this cosigner's keys to this machine's TPM (once)");
+        Bool done = cos_seal_new(dir, random_bytes(32), "tpm", o);
+        // The key not written: nothing changed, it runs in the clear as before.
+        if (!done && cos_seal_kind(dir) == "clear") { eprintln("cosigner: " + cos_clear_warning()); return true; }
+        if (!done) { return false; }
+    }
+    List(Int) k = cos_open_key(dir, pass_flag);
+    if (k.len() != 32) { return false; }
+    if (!cos_seal_migrate(dir, k)) { eprintln("cosigner: cannot seal every key file; it does not run"); return false; }
+    if (!cos_point(dir, k, run_base)) { eprintln("cosigner: cannot put the key in memory"); return false; }
+    eprintln("cosigner: keys sealed to the " + if (cos_seal_kind(dir) == "tpm") { "TPM" } else { "passphrase" } + ", unsealed in memory only");
+    return true;
+}
+
+// `symbolon cosigner serve DIR [PRIMES] [--passphrase-file FILE] [--run DIR]`.
+@requires(filesystem, environment, device, declassify, process, provision)
+pub Int cos_serve(Str dir, Str primes_file, Str self, Str pass_flag, Str run_base) {
+    if (!filesystem.exists(dir + "/cosigner.cbor")) { eprintln("cosigner: not set up"); return 1; }
+    if (!cos_ready(dir, pass_flag, run_base)) { return 1; }
+    return cosignerd_serve(dir, primes_file, self);
+}
+
+// `symbolon cosigner new DIR RELAY_HOST RELAY_PORT [--ca CA.pem] [--seal tpm|passphrase] [--passphrase-file FILE]`:
+// sealed before the root key is written (the TPM when there is one).
+@requires(filesystem, environment, device, declassify, provision)
+pub Int cos_new(Str dir, Str host, Int port, Str ca, SealOpts o) {
+    if (filesystem.exists(dir + "/root")) { eprintln("cosigner: already set up"); return 1; }
+    _ = filesystem.create_dir(dir);
+    if (cos_on_home(dir)) { return cosignerd_new(dir, host, port, ca); }
+    if (cos_seal_kind(dir) != "clear") { eprintln("cosigner: " + dir + " holds a sealed cosigner's files already"); return 1; }
+    Str mode = cos_mode(o);
+    if (mode == "") {
+        eprintln("cosigner: " + cos_clear_warning());
+        return cosignerd_new(dir, host, port, ca);
+    }
+    List(Int) k = random_bytes(32);
+    if (!cos_seal_new(dir, k, mode, o)) { return 1; }
+    if (!cos_point(dir, k, "")) { eprintln("cosigner: cannot put the key in memory"); return 1; }
+    Int rc = cosignerd_new(dir, host, port, ca);
+    _ = cos_unpoint(dir);
+    if (rc == 0) { eprintln("cosigner: keys sealed to the " + if (mode == "tpm") { "TPM" } else { "passphrase" }); }
+    return rc;
+}
+
+// `symbolon cosigner secure DIR [--seal tpm|passphrase] [--passphrase-file FILE]`:
+// seals a cosigner made in the clear (stopped), or finishes a sealing cut
+// short.
+@requires(filesystem, environment, device, declassify)
+pub Int cos_secure(Str dir, SealOpts o) {
+    if (!filesystem.exists(dir + "/cosigner.cbor")) { eprintln("cosigner: not set up"); return 1; }
+    Str kind = cos_seal_kind(dir);
+    if (kind == "home") { eprintln("cosigner: this cosigner is on a Symbolon Home box: `symbolon home secure BOX` seals it"); return 1; }
+    if (kind == "no-key") { eprintln(cos_no_key_message(dir)); return 1; }
+    if (kind == "tpm" || kind == "passphrase") {
+        List(Int) k = cos_open_key(dir, o.pass_file);
+        if (k.len() != 32 || !cos_seal_migrate(dir, k)) { return 1; }
+        println("cosigner: keys sealed (already, to the " + if (kind == "tpm") { "TPM" } else { "passphrase" } + ")");
+        return 0;
+    }
+    Str mode = cos_mode(o);
+    if (mode == "") { eprintln("cosigner: no TPM here this user can use (/dev/tpmrm0): --seal passphrase seals the keys to a passphrase"); return 1; }
+    if (!cos_seal_new(dir, random_bytes(32), mode, o)) { return 1; }
+    println("cosigner: keys sealed to the " + if (mode == "tpm") { "TPM" } else { "passphrase" } + "; `cosigner serve` unseals them"
+        + if (mode == "passphrase") { " with --passphrase-file FILE (or SYMBOLON_COSIGNER_PASSPHRASE_FILE)" } else { "" });
+    return 0;
+}
+
+// `symbolon cosigner status DIR`: JSON, whether its keys are sealed and how;
+// the reminder while they are not.
+@requires(filesystem)
+pub Str cos_status_json(Str dir) {
+    Str kind = cos_seal_kind(dir);
+    Bool sealed = kind == "tpm" || kind == "passphrase" || kind == "no-key" || (kind == "home" && sealed_root(dir));
+    Str r = if (kind == "clear") { cos_clear_warning() } else { if (kind == "no-key") { "the sealed key seal/box.key is missing or damaged: this cosigner cannot run" } else { "" } };
+    return "{\"sealed\": " + if (sealed) { "true" } else { "false" } + ", \"seal\": \"" + kind + "\", \"reminder\": \"" + r + "\"}";
+}
+
+@requires(filesystem)
+pub Int cos_status(Str dir) {
+    if (!filesystem.exists(dir + "/cosigner.cbor")) { eprintln("cosigner: not set up"); return 1; }
+    println(cos_status_json(dir));
+    return 0;
+}

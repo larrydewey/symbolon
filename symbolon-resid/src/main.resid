@@ -13,9 +13,16 @@
 //                                              clock (tests: time passing)
 //       --tls: serve HTTPS with the PEM certificate chain CERT and private key KEY;
 //       --bind: the address to listen on (default 127.0.0.1)
-//   symbolon cosigner new DIR RELAY_HOST RELAY_PORT [--ca CA.pem]   prints the cosigner's keys
+//   symbolon cosigner new DIR RELAY_HOST RELAY_PORT [--ca CA.pem] [--seal tpm|passphrase] [--passphrase-file FILE] [--fast-kdf]
+//                                              prints the cosigner's keys; its keys sealed at rest to the
+//                                              TPM when there is one, or to the passphrase (agent/cosseal.resid)
 //   symbolon cosigner pair DIR DEVICE_KEYS              pins the device that runs the inception
-//   symbolon cosigner serve DIR [PRIMES]
+//   symbolon cosigner serve DIR [PRIMES] [--passphrase-file FILE] [--run DIR]
+//                                              a cosigner in the clear is sealed to the TPM at its first start
+//                                              when the machine has one; without, it warns
+//   symbolon cosigner secure DIR [--seal tpm|passphrase] [--passphrase-file FILE] [--fast-kdf]
+//                                              seals a stopped cosigner's keys at rest
+//   symbolon cosigner status DIR               JSON: whether its keys are sealed, and the reminder while not
 //   symbolon cosigner scan-leaks DIR           checks the mailbox for key material an old build exposed (SPEC 6.2.1)
 //   symbolon device new DIR RELAY_HOST RELAY_PORT [--unprotected] [--fast-kdf] [--ca CA.pem]
 //       --ca: speak TLS to the relay and the witnesses, trusting the PEM anchor CA.pem
@@ -185,6 +192,7 @@ import "agent/webauthn.resid";
 import "agent/secupdate.resid";
 import "agent/migrate.resid";
 import "agent/home.resid";
+import "agent/cosseal.resid";
 import "agent/leakscan.resid";
 import "httpserv.resid";
 import "ecdsa.resid";
@@ -539,9 +547,14 @@ Int main_cmd() {
     if (a1 == "home" && a2 == "serve" && n >= 4) { return home_serve(args.get(3), args.get(0), flag_arg("--passphrase-file", 1, 4), flag_arg("--run", 1, 4)); }
     if (a1 == "home" && a2 == "pair-serve" && n == 5) { return home_pair_serve(args.get(3), args.get(4), args.get(0)); }
     if (a1 == "home" && a2 == "pair-child" && n == 6) { return home_pair_child(args.get(3), str_parse_int(args.get(4)), args.get(5)); }
-    if (a1 == "cosigner" && a2 == "new" && positional(3) == 6) { return cosignerd_new(args.get(3), args.get(4), str_parse_int(args.get(5)), ca_text()); }
+    if (a1 == "cosigner" && a2 == "new" && positional(3) == 6) { return cos_new(args.get(3), args.get(4), str_parse_int(args.get(5)), ca_text(), seal_opts(6)); }
     if (a1 == "cosigner" && a2 == "pair" && n == 5) { return cosignerd_pair(args.get(3), args.get(4)); }
-    if (a1 == "cosigner" && a2 == "serve" && (n == 4 || n == 5)) { return cosignerd_serve(args.get(3), if (n == 5) { args.get(4) } else { "" }, args.get(0)); }
+    if (a1 == "cosigner" && a2 == "serve" && (positional(3) == 4 || positional(3) == 5)) {
+        Int cp = positional(3);
+        return cos_serve(args.get(3), if (cp == 5) { args.get(4) } else { "" }, args.get(0), flag_arg("--passphrase-file", 1, cp), flag_arg("--run", 1, cp));
+    }
+    if (a1 == "cosigner" && a2 == "secure" && positional(3) == 4) { return cos_secure(args.get(3), seal_opts(4)); }
+    if (a1 == "cosigner" && a2 == "status" && n == 4) { return cos_status(args.get(3)); }
     if (a1 == "cosigner" && a2 == "serve-for" && n == 6) { return cosignerd_serve_for(args.get(3), args.get(4), str_parse_int(args.get(5))); }
     if (a1 == "device" && a2 == "new" && n >= 6) { return device_new(args.get(3), args.get(4), str_parse_int(args.get(5)), has_flag("--unprotected", 6), has_flag("--keystore", 6), has_flag("--fast-kdf", 6), ca_text()); }
     if (a1 == "device" && a2 == "init" && (n == 8 || n == 10)) {

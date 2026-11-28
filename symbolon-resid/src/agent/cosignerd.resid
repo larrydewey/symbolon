@@ -7,7 +7,8 @@
 // Files in its directory: cosigner.cbor (public configuration), root (32
 // secret bytes its DK and HPKE key derive from, mode 0600), cg-<epoch>.cfg
 // (its CGGMP21 configuration for each epoch it took part in, mode 0600;
-// layer 8 open: held as public types; with kit-b-<epoch> and
+// in memory the Resid library's CgConfig, public List(UInt(64)) limbs
+// until PLAN-CGGMP layer 8; with kit-b-<epoch> and
 // kit-half-<epoch>.raw, overwritten and removed once the verified log is at
 // a later epoch it holds a configuration of, epochfiles.resid),
 // pending-<epoch>-<digest>.* and pending.tag (a re-share's outcome, held
@@ -15,6 +16,16 @@
 // aborts.bin (the abort book, SPEC 6.2),
 // state.cbor (the policy state: verified head, sessions, records),
 // kit-half.cbor (its half of the kit's material).
+//
+// At rest (C-8) every secret file (boxseal.resid seal_secret_name) is
+// written by put_secret_file and read by get_file: sealed (AES-256-GCM,
+// bound to its file name) when the directory is sealed -- by its Home box
+// (home.resid, boxseal.resid), or on its own machine under a key sealed
+// to the TPM or a passphrase (cosseal.resid) -- and refused when it is in
+// the clear there. A cosigner with neither TPM nor passphrase keeps them
+// in the clear, mode 0600, and says so at every start and in `cosigner
+// status` (cosseal.resid: there is nothing on such a machine to seal
+// under that a copy of the directory would not also hold).
 
 import "../types.resid";
 import "../core/log.resid";

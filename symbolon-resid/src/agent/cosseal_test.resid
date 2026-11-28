@@ -1,0 +1,201 @@
+// A cosigner's keys sealed at rest on its own machine (agent/cosseal.resid,
+// C-8), to a passphrase (the TPM path is the Home box's, home.resid; no
+// test here touches a TPM), over fresh directories under /tmp.
+
+import "../types.resid";
+import "state.resid";
+import "common.resid";
+import "boxseal.resid";
+import "home.resid";
+import "device.resid";
+import "cosignerd.resid";
+import "cosseal.resid";
+import "crypto.resid";
+
+@requires(filesystem, declassify)
+Str tmp_dir() {
+    Str d = "/tmp/symbolon-cosseal-test-" + hex_encode(random_bytes(8));
+    _ = filesystem.create_dir(d);
+    return d;
+}
+
+List(Int) key32(Int n) { return sha256_bytes([n]); }
+
+Bool contains_bytes(List(Int) hay, List(Int) needle, Int i) {
+    if (needle.len() == 0) { return true; }
+    if (i + needle.len() > hay.len()) { return false; }
+    return hay[i..i + needle.len()] == needle || contains_bytes(hay, needle, i + 1);
+}
+
+// The secret files a cosigner made before holds, in the clear, and the
+// bytes each holds.
+List(Str) secret_names() {
+    return ["cg-1.cfg", "cg-2.cfg", "kit-b-2", "kit-half.cbor", "kit-half-2.raw", "kv-1", "pending-3-aabbccddeeff0011.cfg", "pending-3-aabbccddeeff0011.kitb", "state.cbor", "duress-keys"];
+}
+
+List(Int) content(Int i) { return key32(40 + i).concat(key32(60 + i)); }
+
+// A cosigner made in the clear (`cosigner new` before C-8) with a share of
+// each kind on its disk; its passphrase in `dir`/../pass.
+@requires(filesystem, declassify, provision)
+Str clear_cosigner() {
+    Str top = tmp_dir();
+    Str d = top + "/cos";
+    _ = filesystem.create_dir(d);
+    _ = cosigner_make(d, "127.0.0.1", 1, "");
+    _ = write_all_names(d, secret_names(), 0);
+    _ = filesystem.write_all(top + "/pass", "correct horse battery staple\n");
+    return d;
+}
+
+@requires(filesystem)
+Bool write_all_names(Str d, List(Str) ns, Int i) {
+    if (i >= ns.len()) { return true; }
+    return filesystem.write_secret(d + "/" + ns[i], content(i)) && write_all_names(d, ns, i + 1);
+}
+
+// Each named file sealed on the disk, holding none of what it seals.
+@requires(filesystem)
+Str unsealed_on_disk(Str d, List(Str) ns, Int i, Str acc) {
+    if (i >= ns.len()) { return acc; }
+    List(Int) b = filesystem.read_bytes(d + "/" + ns[i]);
+    Bool ok = is_sealed(b) && !contains_bytes(b, content(i)[0..8], 0);
+    return unsealed_on_disk(d, ns, i + 1, if (ok) { acc } else { acc + ns[i] + " " });
+}
+
+// Each named file opened to what it held.
+@requires(filesystem)
+Str unopened(Str d, List(Str) ns, Int i, Str acc) {
+    if (i >= ns.len()) { return acc; }
+    Bool ok = hex_encode(get_file(d + "/" + ns[i])) == hex_encode(content(i));
+    return unopened(d, ns, i + 1, if (ok) { acc } else { acc + ns[i] + " " });
+}
+
+SealOpts pass_opts(Str d) { return SealOpts {.mode = "passphrase", .pass_file = seal_dir_of(d) + "/pass", .fast = true}; }
+
+@requires(filesystem, declassify, provision, environment, device)
+test "cosigner secure seals every secret of a cosigner made in the clear, for its name, and serve opens them in memory only" {
+    Str d = clear_cosigner();
+    expect(unopened(d, secret_names(), 0, "")).toEqual("");
+    List(Int) root = filesystem.read_bytes(d + "/root");
+    expect(root.len()).toEqual(32);
+    List(Int) pub_cfg = filesystem.read_bytes(d + "/cosigner.cbor");
+    expect(cos_seal_kind(d)).toEqual("clear");
+    expect(str_contains(cos_status_json(d), "\"sealed\": false")).toBeTrue();
+    expect(str_contains(cos_status_json(d), "in the clear")).toBeTrue();
+    expect(cos_secure(d, pass_opts(d))).toEqual(0);
+    expect(cos_seal_kind(d)).toEqual("passphrase");
+    expect(str_contains(cos_status_json(d), "\"sealed\": true, \"seal\": \"passphrase\", \"reminder\": \"\"")).toBeTrue();
+    expect(unsealed_on_disk(d, secret_names(), 0, "")).toEqual("");
+    List(Int) rs = filesystem.read_bytes(d + "/root");
+    expect(is_sealed(rs) && !contains_bytes(rs, root[0..8], 0)).toBeTrue();
+    // The public configuration stays as it was; no temporary file is left.
+    expect(hex_encode(filesystem.read_bytes(d + "/cosigner.cbor"))).toEqual(hex_encode(pub_cfg));
+    expect(str_contains(str_join(filesystem.list_dir(d), " "), "seal-tmp")).toBeFalse();
+    // Not running: the key is nowhere but sealed, so nothing opens.
+    expect(hex_encode(get_file(d + "/root"))).toEqual("");
+    // serve: the key in memory, every file opens; the key file is in tmpfs.
+    expect(cos_ready(d, pass_opts(d).pass_file, "")).toBeTrue();
+    expect(hex_encode(get_file(d + "/root"))).toEqual(hex_encode(root));
+    expect(unopened(d, secret_names(), 0, "")).toEqual("");
+    Str kf = str_trim(filesystem.read_all(d + "/" + seal_ptr_name()));
+    expect(in_memory_fs(kf, filesystem.read_all("/proc/self/mounts"))).toBeTrue();
+    // A new secret is written sealed for its name.
+    expect(put_secret_file(d + "/cg-3.cfg", [3, 3, 3])).toBeTrue();
+    expect(is_sealed(filesystem.read_bytes(d + "/cg-3.cfg"))).toBeTrue();
+    expect(hex_encode(get_file(d + "/cg-3.cfg"))).toEqual("030303");
+    // A second secure: already, nothing changes.
+    expect(cos_secure(d, pass_opts(d))).toEqual(0);
+    expect(hex_encode(get_file(d + "/cg-3.cfg"))).toEqual("030303");
+    _ = cos_unpoint(d);
+}
+
+@requires(filesystem, declassify, provision, environment, device)
+test "a sealed cosigner refuses a share planted in the clear or under another name, and its marker gone seals nothing more" {
+    Str d = clear_cosigner();
+    expect(cos_secure(d, pass_opts(d))).toEqual(0);
+    expect(cos_ready(d, pass_opts(d).pass_file, "")).toBeTrue();
+    // A plaintext share where the sealed one was (a downgrade): nothing.
+    _ = filesystem.write_secret(d + "/cg-2.cfg", content(1));
+    expect(hex_encode(get_file(d + "/cg-2.cfg"))).toEqual("");
+    // Epoch 1's sealed share put where kit-b-2 is: nothing.
+    _ = filesystem.write_secret(d + "/kit-b-2", filesystem.read_bytes(d + "/cg-1.cfg"));
+    expect(hex_encode(get_file(d + "/kit-b-2"))).toEqual("");
+    // The format marker taken away, and a plaintext share planted: the
+    // next start seals nothing from the clear.
+    _ = filesystem.write_all(d + "/seal/format", "");
+    _ = filesystem.write_secret(d + "/cg-9.cfg", [9, 9]);
+    expect(cos_ready(d, pass_opts(d).pass_file, "")).toBeTrue();
+    expect(hex_encode(filesystem.read_bytes(d + "/cg-9.cfg"))).toEqual("0909");
+    expect(hex_encode(get_file(d + "/cg-9.cfg"))).toEqual("");
+    expect(seal_format_at(d, cos_open_key(d, pass_opts(d).pass_file))).toEqual(3);
+    // The pointer, the mark and the marker all gone: still sealed (its root
+    // key is), nothing opens, nothing is written in the clear.
+    _ = cos_unpoint(d);
+    _ = filesystem.write_all(d + "/" + seal_mark_name(), "");
+    _ = filesystem.remove(d + "/" + seal_mark_name());
+    _ = filesystem.write_all(d + "/seal/format", "");
+    expect(hex_encode(get_file(d + "/cg-1.cfg"))).toEqual("");
+    expect(put_secret_file(d + "/cg-4.cfg", [4])).toBeFalse();
+    expect(filesystem.exists(d + "/cg-4.cfg")).toBeFalse();
+    // A wrong passphrase opens nothing, and serve does not start.
+    _ = filesystem.write_all(seal_dir_of(d) + "/wrong", "correct horse battery stapler");
+    expect(cos_ready(d, seal_dir_of(d) + "/wrong", "")).toBeFalse();
+    expect(hex_encode(get_file(d + "/cg-1.cfg"))).toEqual("");
+}
+
+@requires(filesystem, declassify, provision, environment, device)
+test "a sealed cosigner whose key file is gone does not run, and a sealing cut short finishes at the next start" {
+    Str d = clear_cosigner();
+    // Cut short: the key written and the marker at "1", one file sealed.
+    List(Int) k = key32(7);
+    _ = filesystem.create_dir(d + "/seal");
+    _ = filesystem.write_secret(box_key_file(d), box_key_seal_pass(k, "correct horse battery staple", 64, 1));
+    expect(seal_format_write(d, k, "1")).toBeTrue();
+    expect(seal_in_place(d, "cg-1.cfg", k, false)).toBeTrue();
+    expect(cos_ready(d, pass_opts(d).pass_file, "")).toBeTrue();
+    expect(seal_format_at(d, k)).toEqual(3);
+    expect(unsealed_on_disk(d, secret_names(), 0, "")).toEqual("");
+    expect(unopened(d, secret_names(), 0, "")).toEqual("");
+    // The sealed key taken away: the directory stays sealed and is refused.
+    _ = cos_unpoint(d);
+    _ = filesystem.write_all(box_key_file(d), "");
+    expect(cos_seal_kind(d)).toEqual("no-key");
+    expect(str_contains(cos_status_json(d), "\"sealed\": true, \"seal\": \"no-key\"")).toBeTrue();
+    expect(cos_ready(d, pass_opts(d).pass_file, "")).toBeFalse();
+    expect(cos_secure(d, pass_opts(d))).toEqual(1);
+    expect(put_secret_file(d + "/cg-4.cfg", [4])).toBeFalse();
+}
+
+@requires(filesystem, declassify, provision, environment, device)
+test "cosigner new with a passphrase never writes the root key in the clear" {
+    Str top = tmp_dir();
+    Str d = top + "/cos";
+    _ = filesystem.write_all(top + "/pass", "correct horse battery staple");
+    expect(cos_new(d, "127.0.0.1", 1, "", pass_opts(d))).toEqual(0);
+    expect(cos_seal_kind(d)).toEqual("passphrase");
+    expect(is_sealed(filesystem.read_bytes(d + "/root"))).toBeTrue();
+    // Not left pointing at a key in memory.
+    expect(filesystem.exists(d + "/" + seal_ptr_name())).toBeFalse();
+    expect(hex_encode(get_file(d + "/root"))).toEqual("");
+    expect(cos_ready(d, top + "/pass", "")).toBeTrue();
+    expect(get_file(d + "/root").len()).toEqual(32);
+    _ = cos_unpoint(d);
+}
+
+@requires(filesystem, declassify, provision, environment, device)
+test "a cosigner on a Home box is left to the box" {
+    Str h = tmp_dir();
+    _ = filesystem.write_all(h + "/home.txt", "5400\nbox.lan\n");
+    _ = filesystem.create_dir(h + "/people");
+    _ = filesystem.create_dir(h + "/people/alice");
+    Str d = h + "/people/alice/cos";
+    _ = filesystem.create_dir(d);
+    expect(str_len(cosigner_make(d, "127.0.0.1", 1, "")) > 0).toBeTrue();
+    expect(cos_seal_kind(d)).toEqual("home");
+    expect(cos_secure(d, pass_opts(d))).toEqual(1);
+    expect(cos_ready(d, "", "")).toBeTrue();
+    expect(filesystem.exists(box_key_file(d))).toBeFalse();
+    expect(filesystem.exists(d + "/" + seal_ptr_name())).toBeFalse();
+    expect(is_sealed(filesystem.read_bytes(d + "/root"))).toBeFalse();
+}
