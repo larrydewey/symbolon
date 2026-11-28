@@ -1,0 +1,173 @@
+// The order in which a PIN asks the TPM's two unlock keys, and how many
+// wrong tries the TPM's dictionary-attack lockout leaves (SPEC 9.1, D-9).
+//
+// Each profile has its own unlock key (an HMAC key in the TPM whose
+// authValue is the profile's stretched PIN); the configuration does not
+// say which is the real profile's. A try of the wrong key is a failed
+// authorization, which the TPM counts toward its lockout. Asking them in a
+// random order hid which key a PIN opens, but cost half a count per
+// unlock, so everyday use locked the TPM out.
+//
+// The order: a public 16-byte nonce N (dir/unlock-order, chosen when both
+// PINs are at hand: `device new`, `device security-update`) and the bit
+// HMAC-SHA-256(pin_stretch, "symbolon v1 unlock order" || N)[0] & 1, which
+// names the key the PIN asks first (0: tpm_unlock_a). N is chosen so that
+// each PIN names its own key, so neither PIN ever costs a count; a PIN
+// change keeps N and takes only a new PIN that names the profile's own key
+// (half of all PINs; the others are refused as "this PIN cannot be used",
+// under either PIN alike). The other key is still asked when the first
+// refuses, so a PIN set where the order was not kept (an earlier version
+// of the agent, a changed file) still opens, at a count; a wrong PIN costs
+// two, as before. Which key a PIN names says nothing about which
+// profile is real (that is random and recorded only in the profiles), so
+// neither the count, the timing nor the files tell the PINs apart. What N
+// does give a thief who holds the TPM: for any guess, which one key to try
+// it on, so each counted failure tests one guess against both profiles;
+// the TPM's limit on guesses (one count each) holds as before.
+//
+// The lockout (TPM 2.0 Part 1, "Dictionary Attack Protection"): the TPM
+// counts failed authorizations (TPM_PT_LOCKOUT_COUNTER), forgives one every
+// TPM_PT_LOCKOUT_INTERVAL seconds, and refuses every authorization while
+// the count is at TPM_PT_MAX_AUTH_FAIL. The agent reads the TPM's own
+// count before each try and does not try when a failure would bring the
+// TPM within da_margin() of its limit (except at a count of 0, so that a
+// TPM with a tiny limit still opens): it says "too many wrong PINs" and
+// how long to wait instead. The count is the TPM's, kept where no file
+// can reset it and counting every program's failures; nothing is written.
+
+import "sha256g.resid";
+import "crypto.resid";
+import "word.resid";
+import "cose.resid";
+import "dev/tpm_wire.resid";
+
+pub Str order_file(Str dir) { return dir + "/unlock-order"; }
+
+List(Int) label_bytes(Str s) { return utf8_run(s, 0, ListBuf()); }
+
+// "N CHECK\n" in hex: CHECK, the first 8 bytes of SHA-256 over a label and
+// N, so that a damaged file reads as none (the random order) rather than
+// as a wrong order.
+pub Str order_text(List(Int) n) { return hex_encode(n) + " " + hex_encode(order_check(n)) + "\n"; }
+
+List(Int) order_check(List(Int) n) { List(Int) h = sha256_bytes(label_bytes("symbolon v1 unlock order check").concat(n)); return h[..8]; }
+
+// N from the file's text, or [] when it is not one.
+pub List(Int) order_parse(Str t) {
+    List(Str) p = str_split(str_trim(t), " ");
+    if (p.len() != 2 || str_len(p[0]) != 32 || str_len(p[1]) != 16) { return []; }
+    List(Int) n = cose_hex_decode(p[0]);
+    return if (n.len() == 16 && hex_encode(n) == p[0] && hex_encode(order_check(n)) == p[1]) { n } else { [] };
+}
+
+// Whether the PIN stretched to `st` asks tpm_unlock_a first under N.
+@requires(declassify)
+pub Bool order_a_first(List(Secret(UInt(8))) st, List(Int) n) {
+    List(Secret(UInt(8))) h = hmac256g(st, secret_bytes(label_bytes("symbolon v1 unlock order").concat(n)));
+    List(UInt(8)) b = declassify(secret_join(h[..1]), "agent: which unlock key a PIN asks first (public by design, SPEC 9.1)");
+    return ((Int) b[0] & 1) == 0;
+}
+
+// A nonce under which the PIN stretched to `st` asks its key first (in
+// tpm_unlock_a when `real_on_a`) and, when `has`, the duress PIN stretched
+// to `dst` asks the other first. Each try fits with probability 1/4 (1/2
+// without a duress PIN); [] after 256 misses (2^-106), and the device then
+// keeps the random order.
+@requires(declassify)
+pub List(Int) order_for(List(Secret(UInt(8))) st, Bool real_on_a, List(Secret(UInt(8))) dst, Bool has) { return order_try(st, real_on_a, dst, has, 0); }
+
+@requires(declassify)
+List(Int) order_try(List(Secret(UInt(8))) st, Bool real_on_a, List(Secret(UInt(8))) dst, Bool has, Int i) {
+    if (i >= 256) { return []; }
+    List(Int) n = random_bytes(16);
+    if (order_a_first(st, n) == real_on_a && (!has || order_a_first(dst, n) != real_on_a)) { return n; }
+    return order_try(st, real_on_a, dst, has, i + 1);
+}
+
+// ─── The TPM's lockout ──────────────────────────────────────────
+
+// TPM_PT_LOCKOUT_COUNTER, TPM_PT_MAX_AUTH_FAIL, TPM_PT_LOCKOUT_INTERVAL
+// (TPM 2.0 Part 2, Table 24: PT_VAR + 14, 15, 16).
+pub Int tpm_pt_lockout_counter() { return 526; }   // 0x20E
+pub Int tpm_pt_max_auth_fail() { return 527; }     // 0x20F
+pub Int tpm_pt_lockout_interval() { return 528; }  // 0x210
+// TPM_RC_LOCKOUT: the TPM is in lockout and refuses the authorization.
+pub Int tpm_rc_lockout() { return 2337; }          // 0x921
+
+pub type DaState = { Bool known; Int counter; Int max; Int interval; };
+
+pub DaState da_unknown() { return DaState {.known = false, .counter = 0, .max = 0, .interval = 0}; }
+
+// The state from TPM2_GetCapability(TPM_PROPERTIES, 0x20E, 3).
+pub DaState da_of(List(TpmProperty) ps) {
+    Int c = prop(ps, tpm_pt_lockout_counter(), 0, 0 - 1);
+    Int m = prop(ps, tpm_pt_max_auth_fail(), 0, 0 - 1);
+    Int v = prop(ps, tpm_pt_lockout_interval(), 0, 0 - 1);
+    return if (c < 0 || m < 0 || v < 0) { da_unknown() } else { DaState {.known = true, .counter = c, .max = m, .interval = v} };
+}
+
+Int prop(List(TpmProperty) ps, Int p, Int i, Int none) {
+    if (i >= ps.len()) { return none; }
+    return if (ps[i].property == p) { ps[i].value } else { prop(ps, p, i + 1, none) };
+}
+
+// Failures the agent leaves between its own tries and the TPM's lockout
+// (for another program, or the next unlock), on a TPM that allows 4 or
+// more; with fewer it only keeps clear of the lockout itself.
+pub Int da_margin(Int max) { return if (max >= 4) { 1 } else { 0 }; }
+
+// The highest count at which the agent still tries: a failure then leaves
+// the count da_margin() + 1 short of the limit. A count of 0 always allows
+// a try, so that no TPM refuses for good (the count falls to 0 by itself).
+pub Int da_ceiling(Int max) { Int c = max - 2 - da_margin(max); return if (c > 0) { c } else { 0 }; }
+
+// "" when the agent may try; otherwise why not and how long to wait.
+// Unknown counts, and a TPM that forgives nothing by time (interval 0:
+// its lockout is off, or only its owner clears it), are not refused: a
+// refusal there would never end.
+pub Str da_refusal(DaState d) {
+    if (!d.known || d.interval <= 0 || d.counter <= da_ceiling(d.max)) { return ""; }
+    Int secs = (d.counter - da_ceiling(d.max)) * d.interval;
+    Int mins = (secs + 59) / 60;
+    return f"too many wrong PINs; wait {if (mins > 1) { mins } else { 1 }} minutes (this computer's security chip limits PIN tries)";
+}
+
+// ─── The tries ──────────────────────────────────────────────────
+
+// What the tries gave: the HMAC output (none: [], every try refused),
+// how many tries reached the TPM, and the refusal ("" when none).
+pub type Tried = { List(Secret(UInt(8))) out; Int tries; Str refused; };
+
+// The unlock keys asked in turn: first tpm_unlock_a when `a_first`, then,
+// when `both` and the first refused, the other. Before each try the TPM's
+// lockout state (`da`, given the tries made so far) is checked; a TPM in
+// lockout ends the tries with the same refusal.
+pub Tried try_keys(Bool a_first, Bool both, DaState closure(Int) da, Result(List(Secret(UInt(8))), TpmError) closure(Bool) hmac) {
+    Str r1 = da_refusal(da(0));
+    if (str_len(r1) > 0) { return tried_none(0, r1); }
+    Result(List(Secret(UInt(8))), TpmError) h1 = hmac(a_first);
+    Tried t1 = tried_of(h1, 1, da);
+    if (t1.out.len() > 0 || str_len(t1.refused) > 0 || !both) { return t1; }
+    Str r2 = da_refusal(da(1));
+    if (str_len(r2) > 0) { return tried_none(1, r2); }
+    Result(List(Secret(UInt(8))), TpmError) h2 = hmac(!a_first);
+    Tried t2 = tried_of(h2, 2, da);
+    return t2;
+}
+
+Tried tried_none(Int n, Str why) { List(Secret(UInt(8))) none = []; return Tried {.out = none, .tries = n, .refused = why}; }
+
+Tried tried_of(Result(List(Secret(UInt(8))), TpmError) h, Int n, DaState closure(Int) da) {
+    List(Secret(UInt(8))) none = [];
+    return match h {
+        Ok(x) => Tried {.out = x, .tries = n, .refused = ""},
+        Err(e) => Tried {.out = none, .tries = n, .refused = if (is_lockout(e)) { lockout_text(da(n)) } else { "" }}
+    };
+}
+
+Bool is_lockout(TpmError e) { return match e { TpmRc(rc) => rc == tpm_rc_lockout(), _ => false }; }
+
+Str lockout_text(DaState d) {
+    Str r = da_refusal(d);
+    return if (str_len(r) > 0) { r } else { "too many wrong PINs: this computer's security chip refuses PINs for now; try again later" };
+}

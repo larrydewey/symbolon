@@ -20,6 +20,7 @@ echo "src/net/net_test.resid (services): $(tests/net_e2e.sh 2>&1 | grep 'Failure
 echo "tests/cli_e2e.sh: $(tests/cli_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/cli_e2e.sh (TLS): $(TLS=1 tests/cli_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/tpm_e2e.sh: $(tests/tpm_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"
+echo "tests/tpm_da_e2e.sh: $(tests/tpm_da_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"
 echo "tests/home_e2e.sh: $(tests/home_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/share_e2e.sh: $(tests/share_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/org_e2e.sh: $(tests/org_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"

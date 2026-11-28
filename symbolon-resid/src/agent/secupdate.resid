@@ -296,9 +296,12 @@ Option(Party) party_in(List(Party) ps, List(Int) id, Int i) {
 //     longer moves with the PIN), which unlock key is the real one becomes
 //     random in the configuration, and both unlock keys move to a random
 //     pair of handles (place_unlock_keys), so the handles no longer say.
-// The old files are removed. Each step can run again.
+// The old files are removed. Each step can run again. Last, on a TPM, the
+// unlock order (order_update), which a device whose profiles are in format
+// 2 already (keys-v2 recorded) runs alone.
 @requires(filesystem, network, device, declassify, clock, provision, environment)
 Int keys_update(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped) {
+    if (keys_update_done(dir)) { Int o = order_then_done(dir, c0, u, dpin, dropped); return o; }
     Option(DeviceConfig) oc = load_config(dir);
     DeviceConfig c = oc else { c0 };
     if (!keys_v2(dir)) {
@@ -321,8 +324,41 @@ Int keys_update(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped) {
     _ = filesystem.remove(dir + "/security-keys.view");
     if (!security_update_done(dir)) { return dfail("cannot record the update"); }
     println("security update: each profile has its own sealed list of security keys");
+    Int o = order_then_done(dir, c3, u, dpin, dropped);
+    return o;
+}
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+Int order_then_done(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped) {
+    Option(DeviceConfig) oc = load_config(dir);
+    DeviceConfig c = oc else { c0 };
+    Result(Int, Str) r = order_update(dir, c, u, dpin, dropped);
+    if (match r { Err(_) => true, Ok(_) => false }) { return dfail(match r { Err(m) => m, Ok(_) => "" }); }
     println("security update: done");
     return 0;
+}
+
+// TPM (SPEC 9.1, D-9): the unlock order, under which each PIN asks its own
+// unlock key first, so that an unlock costs the TPM's lockout nothing. It
+// needs both PINs: the duress PIN is checked against the duress profile's
+// key, which the real profile's list names (no wrong-key try), and without
+// one (an empty line) the device must have none.
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Result(Int, Str) order_update(Str dir, DeviceConfig c, Unlocked u, Str dpin, Bool dropped) {
+    if (c.unprotected || on_keystore(c) || unlock_order(dir, c).len() == 16) { return Ok(0); }
+    Bool has = str_len(dpin) > 0;
+    if (!has && !dropped && u.real.duress_hpke_pub.len() == 65) { return Err("this device has a duress PIN: give it second (it is kept)"); }
+    Bool real_on_a = own_on_a(dir, c, u);
+    List(Secret(UInt(8))) dst = if (has) { stretch(c, pin_bytes(dpin)) } else { random_secret(32) };
+    if (has) {
+        List(Secret(UInt(8))) kd = unlock_key_at(c, dst, !real_on_a);
+        OwnList od = if (kd.len() == 32) { open_own(dir, kd) } else { no_own() };
+        KeyList dl = od.list;
+        if (od.which == "" || dl.peer_l.len() == 32) { return Err("that is not this device's duress PIN (an empty line if it has none); nothing changed"); }
+    }
+    if (!write_order(dir, c, u.st, real_on_a, dst, has)) { return Err("cannot write the unlock order"); }
+    println("security update: each PIN asks its own unlock key first");
+    return Ok(0);
 }
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)

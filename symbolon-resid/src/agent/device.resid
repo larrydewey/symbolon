@@ -6,7 +6,8 @@
 // list, fidokey.resid; which one is real is not recorded; blob_a, blob_b
 // and security-keys before format 2), slot (the duress update slot), share.enc (the CGGMP21
 // configuration under the profile's DEK), log/ (the identity log as fetched
-// and verified).
+// and verified), unlock-order (TPM mode: which unlock key each PIN asks
+// first, unlockorder.resid).
 //
 // PINs are read from standard input, one per line (they are not echoed
 // back, and only ever used through pin_stretch). TPM mode keeps the DK and
@@ -46,6 +47,7 @@ import "ecdsa.resid";
 import "crypto.resid";
 import "clock.resid";
 import "epochfiles.resid";
+import "unlockorder.resid";
 
 Int srk_handle() { return 0x81000110; }
 Int dk_handle() { return 0x81000111; }
@@ -181,20 +183,62 @@ pub List(Secret(UInt(8))) pin_bytes(Str p) { return secret_bytes(utf8(p)); }
 pub List(Secret(UInt(8))) stretch(DeviceConfig c, List(Secret(UInt(8))) pin) { return pin_stretch(pin, c.salt, c.argon_m_kib, c.argon_t); }
 
 // The unlock key a PIN gives on this device, or [] when the TPM refuses it.
-// TPM mode tries the two unlock keys in a random order, so a wrong-key try
-// (counted by the lockout) does not tell which PIN was entered.
+// TPM mode asks the key `a_first` names, then the other: the key the
+// device's unlock order names for the PIN (unlock_order), or, without the
+// order, one picked at random, so that a wrong-key try (counted by the
+// lockout) does not tell which PIN was entered.
 @requires(device, declassify, provision, network, environment)
 pub List(Secret(UInt(8))) unlock_key_for(DeviceConfig c, List(Secret(UInt(8))) st, Bool a_first) {
     if (c.unprotected) { return unlock_key(st, c.salt); }
     if (on_keystore(c)) { return ks_unlock_key(c, if (a_first) { "unlock_a" } else { "unlock_b" }, st); }
-    Int first = if (a_first) { c.tpm_unlock_a } else { c.tpm_unlock_b };
-    Int second = if (a_first) { c.tpm_unlock_b } else { c.tpm_unlock_a };
+    List(Secret(UInt(8))) h = tpm_unlock_hmac(c, st, a_first, true);
+    List(Secret(UInt(8))) none = [];
+    return if (h.len() == 0) { none } else { unlock_key(provisioned_key(h, "the TPM's HMAC of the stretched PIN under a TPM-held unlock key"), c.salt) };
+}
+
+// The TPM's unlock keys asked with the PIN stretched to `st` (try_keys,
+// unlockorder.resid): the key `a_first` names, then, when `both`, the
+// other. Before each try the TPM's own lockout count is read, and no try
+// is made that could bring the TPM within reach of its lockout: the
+// refusal ("too many wrong PINs; wait N minutes") goes to standard error,
+// and the answer is [] as for a wrong PIN.
+@requires(device, declassify)
+List(Secret(UInt(8))) tpm_unlock_hmac(DeviceConfig c, List(Secret(UInt(8))) st, Bool a_first, Bool both) {
     List(UInt(8)) salt = u8s(c.salt);
-    Result(List(Secret(UInt(8))), TpmError) h1 = tpm_hmac(first, st, salt);
-    return match h1 {
-        Ok(h) => unlock_key(provisioned_key(h, "the TPM's HMAC of the stretched PIN under a TPM-held unlock key"), c.salt),
-        Err(_) => match tpm_hmac(second, st, salt) { Ok(h) => unlock_key(provisioned_key(h, "the TPM's HMAC of the stretched PIN under a TPM-held unlock key"), c.salt), Err(_) => [] }
-    };
+    DaState closure(Int) da = lambda(tries) { tpm_da() };
+    Result(List(Secret(UInt(8))), TpmError) closure(Bool) hmac = lambda(on_a) { tpm_hmac(if (on_a) { c.tpm_unlock_a } else { c.tpm_unlock_b }, st, salt) };
+    Tried t = try_keys(a_first, both, da, hmac);
+    if (str_len(t.refused) > 0) { eprintln("device: " + t.refused); }
+    return t.out;
+}
+
+// The TPM's dictionary-attack state (its lockout count, limit and
+// interval); unknown when the TPM does not say.
+@requires(device)
+pub DaState tpm_da() {
+    Result(List(TpmProperty), TpmError) r = tpm_properties(tpm_pt_lockout_counter(), 3);
+    DaState out = match r { Ok(ps) => da_of(ps), Err(_) => da_unknown() };
+    return out;
+}
+
+// This TPM device's unlock order nonce N (unlockorder.resid, SPEC 9.1), or
+// [] when it has none (made before it, until `device security-update`; the
+// unprotected and Keystore profiles, which have no lockout to spare).
+@requires(filesystem)
+pub List(Int) unlock_order(Str dir, DeviceConfig c) {
+    if (c.unprotected || on_keystore(c)) { return []; }
+    return order_parse(filesystem.read_all(order_file(dir)));
+}
+
+// The unlock order written for a TPM device whose PIN (stretched to `st`)
+// opens the profile whose key is tpm_unlock_a when `real_on_a`, and whose
+// duress PIN (`dst`, when `has`) the other. Nothing for the other profiles,
+// nor when no nonce fits (the random order stays).
+@requires(filesystem, declassify)
+pub Bool write_order(Str dir, DeviceConfig c, List(Secret(UInt(8))) st, Bool real_on_a, List(Secret(UInt(8))) dst, Bool has) {
+    if (c.unprotected || on_keystore(c)) { return true; }
+    List(Int) n = order_for(st, real_on_a, dst, has);
+    return n.len() != 16 || filesystem.write_all(order_file(dir), order_text(n));
 }
 
 pub List(UInt(8)) u8s(List(Int) b) { return u8s_at(b, 0, ListBuf()); }
@@ -212,13 +256,9 @@ List(UInt(8)) u8s_at(List(Int) b, Int i, ListBuf(UInt(8)) acc) {
 pub List(Secret(UInt(8))) unlock_key_at(DeviceConfig c, List(Secret(UInt(8))) st, Bool on_a) {
     if (c.unprotected) { List(Secret(UInt(8))) k = unlock_key(st, c.salt); return k; }
     if (on_keystore(c)) { List(Secret(UInt(8))) k = ks_unlock_key(c, if (on_a) { "unlock_a" } else { "unlock_b" }, st); return k; }
-    Result(List(Secret(UInt(8))), TpmError) h = tpm_hmac(if (on_a) { c.tpm_unlock_a } else { c.tpm_unlock_b }, st, u8s(c.salt));
+    List(Secret(UInt(8))) h = tpm_unlock_hmac(c, st, on_a, false);
     List(Secret(UInt(8))) none = [];
-    List(Secret(UInt(8))) out = match h {
-        Ok(x) => unlock_key(provisioned_key(x, "the TPM's HMAC of the stretched PIN under a TPM-held unlock key"), c.salt),
-        Err(_) => none
-    };
-    return out;
+    return if (h.len() == 0) { none } else { unlock_key(provisioned_key(h, "the TPM's HMAC of the stretched PIN under a TPM-held unlock key"), c.salt) };
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
@@ -247,15 +287,19 @@ Unlocked ks_unlock_either(Str dir, DeviceConfig c, List(Secret(UInt(8))) st, Boo
 }
 
 // The unlock key a PIN gives and the profile file whose list it opens
-// (OwnList.which "" when none does: a wrong PIN). TPM mode asks the two
-// unlock keys in a random order (unlock_key_for); the Keystore, which
-// refuses no PIN, gives a key from each, and the one whose list opens is
-// the PIN's.
+// (OwnList.which "" when none does: a wrong PIN). TPM mode asks first the
+// key the device's unlock order names for the PIN (unlock_order), so that
+// a correct PIN costs the lockout nothing, then the other (a PIN set where
+// the order was not kept still opens); a device without the order asks
+// the two in a random order (unlock_key_for). The Keystore, which refuses
+// no PIN, gives a key from each, and the one whose list opens is the
+// PIN's.
 pub type Found = { List(Secret(UInt(8))) k; OwnList o; };
 
 @requires(filesystem, device, declassify, provision, network, environment)
 pub Found find_own(Str dir, DeviceConfig c, List(Secret(UInt(8))) st, Bool a_first) {
-    List(Secret(UInt(8))) k1 = if (on_keystore(c)) { unlock_key_at(c, st, a_first) } else { unlock_key_for(c, st, a_first) };
+    List(Int) n = unlock_order(dir, c);
+    List(Secret(UInt(8))) k1 = if (on_keystore(c)) { unlock_key_at(c, st, a_first) } else { unlock_key_for(c, st, if (n.len() == 16) { order_a_first(st, n) } else { a_first }) };
     OwnList o1 = if (k1.len() == 32) { open_own(dir, k1) } else { no_own() };
     if (o1.which != "" || !on_keystore(c)) { return Found {.k = k1, .o = o1}; }
     List(Secret(UInt(8))) k2 = unlock_key_at(c, st, !a_first);
@@ -421,7 +465,7 @@ Int finish_new(Str dir, DeviceConfig c0, List(Int) dk_pub, List(Secret(UInt(8)))
     // device without a duress PIN has both too, for keys no one holds.
     List(Int) dpub = duress_pub_of(if (has_duress) { dur.subkey } else { random_secret(32) }, if (has_duress) { dur.share } else { random_secret(32) });
     Bool ok = filesystem.write_bytes(dir + "/duress.pub", dpub) && write_profiles(dir, if (real_first) { "a" } else { "b" }, ka, kb, blob_real, blob_dur, real_on_a, has_duress)
-           && filesystem.write_bytes(dir + "/slot", slot) && save_config(dir, c) && security_update_done(dir);
+           && filesystem.write_bytes(dir + "/slot", slot) && write_order(dir, c, st, real_on_a, dst, has_duress) && save_config(dir, c) && security_update_done(dir);
     if (!ok) { return dfail("cannot write the profile"); }
     println(hex_encode(cbor_of_keys(PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub})));
     return 0;
@@ -475,7 +519,18 @@ pub Str security_update_file(Str dir) { return dir + "/security-update"; }
 
 @requires(filesystem)
 pub Bool security_update_due(Str dir) {
-    return filesystem.exists(dir + "/config.cbor") && !(filesystem.exists(security_update_file(dir)) && str_contains(filesystem.read_all(security_update_file(dir)), "keys-v2"));
+    return filesystem.exists(dir + "/config.cbor") && (!keys_update_done(dir) || order_due(dir));
+}
+
+@requires(filesystem)
+pub Bool keys_update_done(Str dir) { return filesystem.exists(security_update_file(dir)) && str_contains(filesystem.read_all(security_update_file(dir)), "keys-v2"); }
+
+// A TPM device without its unlock order (SPEC 9.1): made before it. The
+// update writes it, with both PINs at hand.
+@requires(filesystem)
+pub Bool order_due(Str dir) {
+    Option(DeviceConfig) oc = load_config(dir);
+    return match oc { None => false, Some(c) => !c.unprotected && !on_keystore(c) && unlock_order(dir, c).len() != 16 };
 }
 
 // Whether the first part (D-4: the transport keys) ran.
@@ -488,7 +543,11 @@ pub Bool transport_update_record(Str dir) { return filesystem.write_all(security
 @requires(filesystem)
 pub Bool security_update_done(Str dir) { return filesystem.write_all(security_update_file(dir), "transport-v2 duress-transport keys-v2\n"); }
 
+@requires(filesystem)
 pub Str security_update_reminder(Str dir) {
+    if (keys_update_done(dir)) {
+        return "Finish the security update: run `symbolon device security-update " + dir + "` (it asks for the PIN, then the duress PIN, or an empty line if this device has none). Until then an unlock can count as a wrong PIN against this computer's security chip, which locks itself for a while after too many.";
+    }
     return "Finish the security update: run `symbolon device security-update " + dir + "` (it asks for the PIN, then the duress PIN). Until then a duress PIN may give access to your shared folders, and this device's files show its security keys to anyone.";
 }
 
@@ -1200,6 +1259,17 @@ pub Int device_pin_with(Str dir, DeviceConfig c, Str pin, Str npin) {
 pub Int device_pin_unlocked(Str dir, DeviceConfig c, Unlocked u, Str npin) {
     if (u.kind != 1 && u.kind != 2) { return dfail("wrong PIN"); }
     List(Secret(UInt(8))) nst = stretch(c, pin_bytes(npin));
+    // A TPM device with its unlock order (SPEC 9.1) takes only a new PIN
+    // that asks this profile's own key first, under either PIN alike: the
+    // other profile's PIN asks the other key, so it is refused as half of
+    // all PINs are, which tells nothing, and no key is tried.
+    List(Int) n = unlock_order(dir, c);
+    if (n.len() == 16 && keys_v2(dir)) {
+        Bool own_a = own_on_a(dir, c, u);
+        if (order_a_first(nst, n) != own_a) { return dfail("this PIN cannot be used; choose another"); }
+        Int t = tpm_repin(dir, c, u, own_a, nst);
+        return t;
+    }
     Bool taken = pin_taken(dir, c, u, nst);
     if (u.kind == 1 && taken) { return dfail("this PIN cannot be used; choose another"); }
     Bool on_a = own_on_a(dir, c, u);

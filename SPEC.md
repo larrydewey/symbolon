@@ -823,6 +823,42 @@ it MUST NOT leave the device. A device without a TPM or secure element MAY
 run the **unprotected-device profile** (`unlock_key` from `pin_stretch`
 alone), which the interface MUST show.
 
+**Unlock order and the lockout (TPM profile).** The unlock keys are
+not noDA: a try with the wrong authValue, the other profile's key
+included, is a failed authorization the lockout counts. Each TPM device
+therefore has a public 16-byte nonce N (the file `unlock-order`, with an
+8-byte check, so that a damaged file reads as none), chosen when both
+PINs are at hand (`device new`, `device security-update`) so that the
+bit `HMAC-SHA-256(pin_stretch, "symbolon v1 unlock order" || N)[0] & 1`
+names each PIN's own unlock key (0: the configuration's first). A PIN
+asks that key first, and the other only when it refuses (so that a PIN
+set where the order was not kept, by an earlier agent or a changed file,
+still opens, at one count): a correct PIN costs the lockout nothing, a
+wrong one two counts. Which key a PIN names is not which profile is real (that
+is random and recorded only in the profiles), so neither the count, the
+timing nor the files tell the PINs apart, and nothing is written at an
+unlock. A PIN change, under either PIN, keeps N and takes only a new PIN
+that names the profile's own key (about half of all PINs; any other is
+refused with "this PIN cannot be used; choose another" and no key is
+tried, which refuses the other profile's PIN without naming it). N tells
+a thief who holds the TPM which one key to try each guess on, so one
+count tests a guess against both profiles, where the random order made
+one count test it against one: the TPM's limit of one count per guess
+holds. A device made before the order (no `unlock-order`) asks its two
+keys in a random order, the second after the first refuses, until
+`device security-update` writes it (Section 9.2).
+
+Before each try of an unlock key the agent reads the TPM's own count,
+limit and interval (TPM_PT_LOCKOUT_COUNTER, TPM_PT_MAX_AUTH_FAIL,
+TPM_PT_LOCKOUT_INTERVAL) and makes no try whose failure would leave the
+TPM fewer than two failures short of its lockout (one, on a TPM that
+allows fewer than four), unless the count is 0; it says "too many wrong
+PINs; wait N minutes" instead, N from the TPM's interval. The count is
+the TPM's: no file of the device's can reset it, it counts every
+program's failures, and the TPM forgives them by itself, so the refusal
+ends and cannot keep the principal out for good. A TPM that forgives
+nothing by time (interval 0) is not refused.
+
 On Android the hardware is the Keystore, which the app reaches and the
 agent (a separate process) does not; the app serves it to the agent on
 loopback behind a per-start token (the **Keystore profile**). Two
@@ -902,10 +938,15 @@ PIN, then the duress PIN or an empty line), which under the PIN only:
    replaced by a new key under a random authValue), so that from the end
    of the update the handles do not say which is real. The old profile
    files and `security-keys` are removed. A device that ran steps 1-3 before (its `security-update`
-   file without `keys-v2`) runs this step alone.
+   file without `keys-v2`) runs this step alone;
+5. in the TPM profile, writes the unlock order (Section 9.1), the duress
+   PIN checked on the duress profile's unlock key, which the real
+   profile's list names (no wrong-key try). A device that ran steps 1-4
+   before (`keys-v2` recorded, no `unlock-order`) runs this step alone.
 
 The reminder depends only on whether the device directory holds the file
-`security-update` (written by `device new` and at the end of the update),
+`security-update` (written by `device new` and at the end of the update)
+and, in the TPM profile, a valid `unlock-order`,
 never on the PIN entered, so it reads the same under the PIN, the duress
 PIN or none: it tells a coercer only that the device predates the update,
 which every such device shows, with or without a duress PIN. Under the
@@ -1658,7 +1699,10 @@ same, and what they change lasts, for the duress profile only.
   taken (it would open two profiles): the change is acted (the same work,
   both profile files written as a change writes them, in TPM mode its
   unlock key moved with its authValue as it was, and "PIN changed"), and
-  the duress PIN stays what it was.
+  the duress PIN stays what it was. On a TPM device with its unlock order
+  (Section 9.1) the real PIN names the other unlock key, so there it is
+  refused as every PIN that names the other key is, under either PIN,
+  which tells nothing; the act is for the other profiles.
 - The files have one shape: two profile files of one size, no other key
   file, with or without a duress PIN, keys or changes. The configuration
   holds the same fields whichever profile is real, and a PIN change under
