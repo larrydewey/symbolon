@@ -110,6 +110,16 @@ Bool write_list(Str dir, Unlocked u, OwnList o, KeyList nl, Option(KeyList) next
     return ok;
 }
 
+// write_list with the blob sealed under W `w` (a fresh one at the first
+// key, key_add_commit).
+@requires(filesystem, declassify)
+Bool write_list_under(Str dir, Unlocked u, OwnList o, KeyList nl, Option(KeyList) next, List(Secret(UInt(8))) w) {
+    List(Int) blob = read_blob(dir, o.which, u.wrap);
+    if (blob.len() != blob_len() || w.len() != 32) { return false; }
+    Bool ok = write_change(dir, o, nl, u.ukey, w, blob, next);
+    return ok;
+}
+
 // The duress profile's list with key `name` (credential `cred_id`) sealing
 // its W (`dw`, the real list's peer_w) in place of any of that name or
 // credential.
@@ -172,7 +182,17 @@ pub Int key_add_pin(Str dir, Str name, Str pin) {
 pub Int key_add_commit(Str dir, DeviceConfig c, Unlocked u, Str name, List(Int) cred_id, List(Int) cred_point, List(Secret(UInt(8))) out) {
     OwnList o = own_list(dir, u);
     if (o.which == "" || u.wrap.len() != 32) { return dfail("wrong PIN, or no enrolled key present"); }
-    List(SecKey) ks = keys_without_name(o.list.keys, name, 0, ListBuf()).concat([key_entry(name, cred_id, cred_point, out, u.wrap)]);
+    // The first key of the real profile: until now its list held W, so the
+    // PIN alone gave it, and a copy of the file taken before this gives W
+    // too. The profile's blob is sealed again under a fresh W, held only
+    // under the key, so that a W from such a copy opens nothing written
+    // from now on. (The duress profile's W stays: the real profile holds
+    // it to seal it under the keys it adds there, and the duress profile
+    // could not tell it a new one. The files are written the same either
+    // way, so this says nothing about which PIN made the change.)
+    Bool fresh = u.kind == 1 && o.list.keys.len() == 0;
+    List(Secret(UInt(8))) w = if (fresh) { random_secret(32) } else { u.wrap };
+    List(SecKey) ks = keys_without_name(o.list.keys, name, 0, ListBuf()).concat([key_entry(name, cred_id, cred_point, out, w)]);
     // One limit for either profile's list (keys_fit), so whether a key fits
     // says nothing about which PIN was entered.
     if (!keys_fit(ks)) { return dfail(f"no more keys fit: at most {max_keys()} (fewer with long credential ids); remove one first"); }
@@ -184,7 +204,7 @@ pub Int key_add_commit(Str dir, DeviceConfig c, Unlocked u, Str name, List(Int) 
     // real one's keys.
     Option(KeyList) pl = duress_list(dir, o);
     Option(KeyList) next = match pl { None => None, Some(dl) => Some(duress_add(dl, name, cred_id, cred_point, out, ol.peer_w)) };
-    if (!write_list(dir, u, o, list_with_keys(ol, ks, u.wrap), next)) { return dfail("cannot write " + profile_file(dir, o.which)); }
+    if (!write_list_under(dir, u, o, list_with_keys(ol, ks, w), next, w)) { return dfail("cannot write " + profile_file(dir, o.which)); }
     println("security key " + name + " added; this device now opens only with it (or another enrolled key) present");
     return 0;
 }
