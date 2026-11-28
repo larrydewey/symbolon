@@ -7,6 +7,8 @@
 # opens.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+# The tests' Argon2id parameters (--fast-kdf) are refused without this.
+export SYMBOLON_TEST_FAST_KDF=1
 BIN="${BIN:-$PWD/target/symbolon}"
 D="${DELAY_MS:-40}"
 W="$(mktemp -d)"
@@ -62,18 +64,18 @@ for i in 1 2 3; do
 done
 wait_port "$RP" || fail "relay did not start"; sleep 0.5
 COS=$(run 60 "$BIN" cosigner new "$W/cos" 127.0.0.1 "$RP" "${CA[@]}") || fail "cosigner new"
-DEV=$(printf '2468\n1357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RPX" --unprotected --fast-kdf "${CA[@]}") || fail "device new"
+DEV=$(printf '24682468\n13571357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RPX" --unprotected --fast-kdf "${CA[@]}") || fail "device new"
 run 60 "$BIN" cosigner pair "$W/cos" "$DEV" || fail "cosigner pair"
 runc 3600 "$BIN" cosigner serve "$W/cos" "$W/cosigner.primes" > "$W/cosigner.log" 2>&1 & PIDS+=($!)
 echo "inception..."
-printf '2468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
-printf '2468\nhunter2\n' | run 300 "$BIN" device vault put "$W/dev" mail > /dev/null 2>&1 || fail "put"
+printf '24682468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
+printf '24682468\nhunter2\n' | run 300 "$BIN" device vault put "$W/dev" mail > /dev/null 2>&1 || fail "put"
 total() { for f in "$W"/count.*; do cat "$f"; echo; done | awk "{s += \$1} END {print s + 0}"; }
 measure() {
   echo "$1" > "$W/delay"
   for k in 1 2 3; do
     c0=$(total); t0=$(date +%s.%N)
-    out=$(printf '2468\n' | run 300 "$BIN" device vault get "$W/dev" mail 2>&1)
+    out=$(printf '24682468\n' | run 300 "$BIN" device vault get "$W/dev" mail 2>&1)
     t1=$(date +%s.%N); c1=$(total)
     [ "$out" = hunter2 ] || fail "vault get: $out"
     printf '  delay %3s ms each way: %5.2f s, %s connections\n' "$1" "$(echo "$t1 - $t0" | bc)" "$((c1 - c0))"

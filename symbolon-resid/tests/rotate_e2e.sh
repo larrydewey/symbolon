@@ -9,6 +9,8 @@
 # failed sign-in it cost is rationed. Needs chromium on PATH.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# The tests' Argon2id parameters (--fast-kdf) are refused without this.
+export SYMBOLON_TEST_FAST_KDF=1
 BIN="${BIN:-$PWD/target/symbolon}"
 [ -x "$BIN" ] || { echo "build target/symbolon first"; exit 2; }
 command -v chromium >/dev/null || { echo "SKIP rotate_e2e: no chromium"; exit 0; }
@@ -52,22 +54,22 @@ done
 wait_port "$RP" || fail "relay did not start"
 
 COS=$(run 60 "$BIN" cosigner new "$W/cos" 127.0.0.1 "$RP") || fail "cosigner new"
-DEV=$(printf '2468\n1357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new"
+DEV=$(printf '24682468\n13571357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new"
 run 60 "$BIN" cosigner pair "$W/cos" "$DEV" || fail "cosigner pair"
 runc 3600 "$BIN" cosigner serve "$W/cos" "$W/cosigner.primes" > "$W/cosigner.log" 2>&1 & PIDS+=($!)
 echo "inception (key generation with three parties; a minute or two)..."
-printf '2468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
+printf '24682468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
 
 SP=$(port); SITE="http://127.0.0.1:$SP"
 mkdir -p "$W/site"; echo alice > "$W/site/user"; echo 'Initial-pass-1' > "$W/site/password"
 python3 tests/rotate/site.py "$W/site" "$SP" > "$W/site.log" 2>&1 & PIDS+=($!)
 wait_port "$SP" || fail "site did not start"
 python3 tests/rotate/fixtures.py "$W" "$SITE" || fail "fixtures"
-printf '2468\nInitial-pass-1\n' | run 300 "$BIN" device vault login "$W/dev" mail "$SITE" alice > "$W/login.log" 2>&1 || fail "vault login: $(cat "$W/login.log")"
-[ "$(printf '2468\n' | run 300 "$BIN" device vault list "$W/dev" --kinds 2>&1)" = "login mail" ] || fail "vault list --kinds"
+printf '24682468\nInitial-pass-1\n' | run 300 "$BIN" device vault login "$W/dev" mail "$SITE" alice > "$W/login.log" 2>&1 || fail "vault login: $(cat "$W/login.log")"
+[ "$(printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" --kinds 2>&1)" = "login mail" ] || fail "vault list --kinds"
 site_pw() { cat "$W/site/password"; }
-vault_pw() { printf '2468\n' | run 300 "$BIN" device vault get "$W/dev" mail 2>&1; }
-rotate() { printf '2468\n' | runb 600 "$BIN" device rotate "$W/dev" mail "$W/bundle-$1.cbor" "$W/repo.cbor" > "$W/rot-$1.log" 2>&1; }
+vault_pw() { printf '24682468\n' | run 300 "$BIN" device vault get "$W/dev" mail 2>&1; }
+rotate() { printf '24682468\n' | runb 600 "$BIN" device rotate "$W/dev" mail "$W/bundle-$1.cbor" "$W/repo.cbor" > "$W/rot-$1.log" 2>&1; }
 
 rotate one-sig && fail "a recipe with one signature ran"
 grep -q "threshold" "$W/rot-one-sig.log" || fail "one signature: $(cat "$W/rot-one-sig.log")"
@@ -85,14 +87,14 @@ echo "rotated: the site now accepts only the vault's new password"
 
 # The same in a shared folder (SPEC 19): the login moved into one, rotated
 # there, and moved back.
-SID=$(printf '2468\n' | run 300 "$BIN" device share new "$W/dev" Home) || fail "share new"
-printf '2468\n' | run 300 "$BIN" device vault move "$W/dev" mail "$SID" > "$W/mv1.log" 2>&1 || fail "move into the folder: $(cat "$W/mv1.log")"
-printf '2468\n' | runb 600 "$BIN" device rotate "$W/dev" mail "$W/bundle-good.cbor" "$W/repo.cbor" --share "$SID" > "$W/rot-share.log" 2>&1 || fail "rotate in the folder: $(tail -5 "$W/rot-share.log")"
+SID=$(printf '24682468\n' | run 300 "$BIN" device share new "$W/dev" Home) || fail "share new"
+printf '24682468\n' | run 300 "$BIN" device vault move "$W/dev" mail "$SID" > "$W/mv1.log" 2>&1 || fail "move into the folder: $(cat "$W/mv1.log")"
+printf '24682468\n' | runb 600 "$BIN" device rotate "$W/dev" mail "$W/bundle-good.cbor" "$W/repo.cbor" --share "$SID" > "$W/rot-share.log" 2>&1 || fail "rotate in the folder: $(tail -5 "$W/rot-share.log")"
 grep -q "^rotated" "$W/rot-share.log" || fail "rotate in the folder: $(cat "$W/rot-share.log")"
 PS=$(site_pw)
-SHOWN=$(printf '2468\n' | run 300 "$BIN" device vault show "$W/dev" mail --share "$SID" 2>&1 | sed -n 's/^current //p' | xxd -r -p)
+SHOWN=$(printf '24682468\n' | run 300 "$BIN" device vault show "$W/dev" mail --share "$SID" 2>&1 | sed -n 's/^current //p' | xxd -r -p)
 [ "$PS" != "$P1" ] && [ "$SHOWN" = "$PS" ] || fail "the folder ($SHOWN) and the site ($PS) disagree"
-printf '2468\n' | run 300 "$BIN" device vault move "$W/dev" mail own --share "$SID" > "$W/mv2.log" 2>&1 || fail "move back: $(cat "$W/mv2.log")"
+printf '24682468\n' | run 300 "$BIN" device vault move "$W/dev" mail own --share "$SID" > "$W/mv2.log" 2>&1 || fail "move back: $(cat "$W/mv2.log")"
 [ "$(vault_pw)" = "$PS" ] || fail "after moving back the vault has $(vault_pw)"
 P1=$PS
 echo "rotated in a shared folder: moved in, changed at the site, moved back"

@@ -8,6 +8,8 @@
 # another relying party are refused.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# The tests' Argon2id parameters (--fast-kdf) are refused without this.
+export SYMBOLON_TEST_FAST_KDF=1
 BIN="${BIN:-$PWD/target/symbolon}"
 [ -x "$BIN" ] || { echo "build target/symbolon first"; exit 2; }
 W="$(mktemp -d)"
@@ -75,12 +77,17 @@ elif [ ! -w /dev/tpmrm0 ]; then
   grep -q 'in the clear' "$W/cosnew.err" || fail "no warning for a cosigner in the clear"
   run 30 "$BIN" cosigner status "$W/cos" | grep -q '"sealed": false' || fail "cosigner status: sealed?"
 fi
-DEV=$(printf '2468\n1357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new"
+# The tests' Argon2id parameters and short PINs are refused (D-7).
+printf '24682468\n\n' | env -u SYMBOLON_TEST_FAST_KDF "$BIN" device new "$W/devfast" 127.0.0.1 "$RP" --unprotected --fast-kdf > "$W/fast.log" 2>&1 && fail "--fast-kdf was taken without SYMBOLON_TEST_FAST_KDF=1"
+grep -q "for tests only" "$W/fast.log" && [ ! -e "$W/devfast/config.cbor" ] || fail "--fast-kdf refusal: $(cat "$W/fast.log")"
+printf '1234567\n\n' | run 120 "$BIN" device new "$W/devshort" 127.0.0.1 "$RP" --unprotected --fast-kdf > "$W/short.log" 2>&1 && fail "a 7-character PIN was taken"
+grep -q "at least 8 characters" "$W/short.log" || fail "short PIN refusal: $(cat "$W/short.log")"
+DEV=$(printf '24682468\n13571357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new"
 run 60 "$BIN" cosigner pair "$W/cos" "$DEV" || fail "cosigner pair"
 runc 3600 "$BIN" cosigner serve "$W/cos" "$W/cosigner.primes" "${COSSERVE[@]}" > "$W/cosigner.log" 2>&1 & PIDS+=($!)
 
 echo "inception (key generation with three parties; a minute or two)..."
-printf '2468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
+printf '24682468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
 grep -q '^log ' "$W/init.log" || fail "no log id printed"
 grep -q 'RECOVERY KIT' "$W/init.log" || fail "no kit printed"
 if [ -n "${SEAL:-}" ]; then
@@ -93,12 +100,12 @@ grep -q 'head sequence 0 epoch 1 parties 3 threshold 2' "$W/status.log" || fail 
 C0=$(sed -n 's/^protected on //p' "$W/status.log")
 [ -n "$C0" ] || fail "the inception has no vault OPRF key: $(cat "$W/status.log")"
 
-printf '2468\n' | run 300 "$BIN" device register "$W/dev" login.example.com > "$W/reg.log" 2>&1 || fail "register"
+printf '24682468\n' | run 300 "$BIN" device register "$W/dev" login.example.com > "$W/reg.log" 2>&1 || fail "register"
 CID=$(awk '/^credential-id/ {print $2}' "$W/reg.log"); PUB=$(awk '/^public-key/ {print $2}' "$W/reg.log")
 [ ${#CID} -eq 64 ] && [ ${#PUB} -eq 130 ] || fail "register output"
 MSG=$(python3 -c 'import hashlib; print(hashlib.sha256(b"authenticatorData||clientDataHash").hexdigest())')
 
-printf '2468\n' | run 600 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > "$W/sign.log" 2>&1 || fail "sign"
+printf '24682468\n' | run 600 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > "$W/sign.log" 2>&1 || fail "sign"
 SIG=$(tail -1 "$W/sign.log")
 python3 - "$PUB" "$MSG" "$SIG" <<'EOF' || fail "signature does not verify in OpenSSL"
 import sys
@@ -113,11 +120,11 @@ EOF
 # them, checked with python-fido2: attestation "none", the RP ID hash,
 # truthful flags, the credential's COSE key, and an ES256 signature over
 # authenticatorData || clientDataHash.
-printf '2468\n' | run 300 "$BIN" device webauthn register "$W/dev" webauthn.example.com --uv > "$W/wareg.log" 2>&1 || fail "webauthn register: $(cat "$W/wareg.log")"
+printf '24682468\n' | run 300 "$BIN" device webauthn register "$W/dev" webauthn.example.com --uv > "$W/wareg.log" 2>&1 || fail "webauthn register: $(cat "$W/wareg.log")"
 WCID=$(awk '/^credential-id/ {print $2}' "$W/wareg.log")
 CDH=$(printf '%s' '{"type":"webauthn.get","challenge":"abc","origin":"https://webauthn.example.com"}' | sha256sum | cut -d' ' -f1)
-printf '2468\n' | run 600 "$BIN" device webauthn assert "$W/dev" webauthn.example.com "$WCID" "$CDH" --uv > "$W/waget.log" 2>&1 || fail "webauthn assert: $(tail -2 "$W/waget.log")"
-printf '2468\n' | run 600 "$BIN" device webauthn assert "$W/dev" evil.example.net "$WCID" "$CDH" > "$W/waevil.log" 2>&1 && fail "a WebAuthn assertion for another RP"
+printf '24682468\n' | run 600 "$BIN" device webauthn assert "$W/dev" webauthn.example.com "$WCID" "$CDH" --uv > "$W/waget.log" 2>&1 || fail "webauthn assert: $(tail -2 "$W/waget.log")"
+printf '24682468\n' | run 600 "$BIN" device webauthn assert "$W/dev" evil.example.net "$WCID" "$CDH" > "$W/waevil.log" 2>&1 && fail "a WebAuthn assertion for another RP"
 python3 - "$W/wareg.log" "$W/waget.log" "$CDH" <<'PY' || fail "WebAuthn responses do not verify (python-fido2)"
 import hashlib, sys
 from fido2.webauthn import AttestationObject, AuthenticatorData
@@ -146,10 +153,10 @@ PY
 # duress PIN; one outside it cannot; while the duress window is open the
 # cosigner refuses authority requests (an enrollment) as if unreachable;
 # the window ends by witness time.
-printf '2468\n' | run 300 "$BIN" device register "$W/dev" login2.example.com --duress > "$W/reg2.log" 2>&1 || fail "register --duress"
+printf '24682468\n' | run 300 "$BIN" device register "$W/dev" login2.example.com --duress > "$W/reg2.log" 2>&1 || fail "register --duress"
 CID2=$(awk '/^credential-id/ {print $2}' "$W/reg2.log"); PUB2=$(awk '/^public-key/ {print $2}' "$W/reg2.log")
 MSGD=$(python3 -c 'import hashlib; print(hashlib.sha256(b"under duress").hexdigest())')
-printf '1357\n' | run 600 "$BIN" device sign "$W/dev" login2.example.com "$CID2" "$MSGD" > "$W/dsign.log" 2>&1 || fail "duress sign: $(tail -2 "$W/dsign.log")"
+printf '13571357\n' | run 600 "$BIN" device sign "$W/dev" login2.example.com "$CID2" "$MSGD" > "$W/dsign.log" 2>&1 || fail "duress sign: $(tail -2 "$W/dsign.log")"
 python3 - "$PUB2" "$MSGD" "$(tail -1 "$W/dsign.log")" <<'PY' || fail "the duress signature does not verify"
 import sys
 from cryptography.hazmat.primitives import hashes
@@ -157,10 +164,10 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 pub, msg, sig = (bytes.fromhex(x) for x in sys.argv[1:4])
 ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), pub).verify(utils.encode_dss_signature(int.from_bytes(sig[:32], 'big'), int.from_bytes(sig[32:], 'big')), msg, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
 PY
-printf '1357\n' | run 300 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > "$W/dsign2.log" 2>&1 && fail "the duress profile signed outside its subset"
+printf '13571357\n' | run 300 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > "$W/dsign2.log" 2>&1 && fail "the duress profile signed outside its subset"
 grep -q 'not for this relying party' "$W/dsign2.log" || fail "outside the subset: $(cat "$W/dsign2.log")"
-DEVX=$(printf '4444\n\n' | run 120 "$BIN" device new "$W/devx" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new (throwaway)"
-printf '2468\n' | run 600 "$BIN" device enroll "$W/dev" "$DEVX" "$W/devrs.primes" > "$W/denroll.log" 2>&1 && fail "an enrollment ran during duress"
+DEVX=$(printf '44444444\n\n' | run 120 "$BIN" device new "$W/devx" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new (throwaway)"
+printf '24682468\n' | run 600 "$BIN" device enroll "$W/dev" "$DEVX" "$W/devrs.primes" > "$W/denroll.log" 2>&1 && fail "an enrollment ran during duress"
 grep -q 'unreachable' "$W/denroll.log" || fail "enrollment during duress: $(tail -2 "$W/denroll.log")"
 for i in 1 2 3; do
   pkill -f -- "witness (serve|child) $W/w$i " 2>/dev/null
@@ -171,7 +178,7 @@ done
 echo "duress: the subset signs (OpenSSL), nothing else does, authority refused as an outage, window ended by witness time"
 printf '9999\n' | run 300 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > "$W/badpin.log" 2>&1 && fail "a wrong PIN signed"
 grep -q 'wrong PIN' "$W/badpin.log" || fail "wrong PIN: $(cat "$W/badpin.log")"
-printf '2468\n' | run 300 "$BIN" device sign "$W/dev" evil.example.net "$CID" "$MSG" > "$W/otherrp.log" 2>&1 && fail "another RP's request signed"
+printf '24682468\n' | run 300 "$BIN" device sign "$W/dev" evil.example.net "$CID" "$MSG" > "$W/otherrp.log" 2>&1 && fail "another RP's request signed"
 grep -q 'not for this relying party' "$W/otherrp.log" || fail "other RP: $(cat "$W/otherrp.log")"
 # The vault (SPEC 18): put, get, overwrite, list; tampering and rollback at
 # the relay are refused.
@@ -183,16 +190,16 @@ LOG=$(awk '/^log / {print $2}' "$W/init.log")
 RURL="$([ -n "${TLS:-}" ] && echo https || echo http)://127.0.0.1:$RP/blob/vault-$LOG"
 getb() { curl -sS ${TLS:+--cacert "$W/ca.pem"} -o "$1" "$RURL"; }
 putb() { cp "$1" "$W/relay/blob/vault-$LOG"; }
-printf '2468\nhunter2\n' | run 300 "$BIN" device vault put "$W/dev" mail > "$W/v1.log" 2>&1 || fail "vault put"
+printf '24682468\nhunter2\n' | run 300 "$BIN" device vault put "$W/dev" mail > "$W/v1.log" 2>&1 || fail "vault put"
 getb "$W/vault.v1"
-printf '2468\nc0rrect-horse\n' | run 300 "$BIN" device vault put "$W/dev" mail > "$W/v2.log" 2>&1 || fail "vault overwrite"
-printf '2468\ns3cret\n' | run 300 "$BIN" device vault put "$W/dev" bank > "$W/v3.log" 2>&1 || fail "vault put 2"
+printf '24682468\nc0rrect-horse\n' | run 300 "$BIN" device vault put "$W/dev" mail > "$W/v2.log" 2>&1 || fail "vault overwrite"
+printf '24682468\ns3cret\n' | run 300 "$BIN" device vault put "$W/dev" bank > "$W/v3.log" 2>&1 || fail "vault put 2"
 grep -q 'vault version 3, 2 items' "$W/v3.log" || fail "vault versions: $(cat "$W/v3.log")"
 # Through the relay, a state not above the stored version is refused (R3D-2).
 [ "$(curl -sS ${TLS:+--cacert "$W/ca.pem"} -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(cut -d' ' -f1 "$W/dev/relay.token")" -X PUT --data-binary @"$W/vault.v1" "$RURL")" = 409 ] || fail "the relay took an older vault state"
-[ "$(printf '2468\n' | run 300 "$BIN" device vault get "$W/dev" mail 2>&1)" = "c0rrect-horse" ] || fail "vault get"
-[ "$(printf '2468\n' | run 300 "$BIN" device vault list "$W/dev" 2>&1 | sort | tr '\n' ' ')" = "bank mail " ] || fail "vault list"
-[ "$(printf '2468\n' | run 300 "$BIN" device vault list "$W/dev" --kinds 2>&1 | sort | tr '\n' ' ')" = "secret bank secret mail " ] || fail "vault list --kinds"
+[ "$(printf '24682468\n' | run 300 "$BIN" device vault get "$W/dev" mail 2>&1)" = "c0rrect-horse" ] || fail "vault get"
+[ "$(printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" 2>&1 | sort | tr '\n' ' ')" = "bank mail " ] || fail "vault list"
+[ "$(printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" --kinds 2>&1 | sort | tr '\n' ' ')" = "secret bank secret mail " ] || fail "vault list --kinds"
 if [ -z "${RELAY_STORE:-}" ]; then
 getb "$W/vault.good"
 cp "$W/vault.good" "$W/vault.bad"
@@ -203,11 +210,11 @@ PY
 putb "$W/vault.bad"
 # A state that does not verify is never accepted: reading falls back to
 # this device's copy and says why; changing refuses.
-printf '2468\n' | run 300 "$BIN" device vault get "$W/dev" mail > "$W/vt.log" 2> "$W/vt.err" || fail "the local copy after tampering: $(cat "$W/vt.err")"
+printf '24682468\n' | run 300 "$BIN" device vault get "$W/dev" mail > "$W/vt.log" 2> "$W/vt.err" || fail "the local copy after tampering: $(cat "$W/vt.err")"
 [ "$(cat "$W/vt.log")" = "c0rrect-horse" ] && grep -q 'local copy:' "$W/vt.err" || fail "a tampered vault was read: $(cat "$W/vt.log" "$W/vt.err")"
-printf '2468\nx\n' | run 300 "$BIN" device vault put "$W/dev" other > "$W/vtp.log" 2>&1 && fail "a change was made over a tampered vault"
+printf '24682468\nx\n' | run 300 "$BIN" device vault put "$W/dev" other > "$W/vtp.log" 2>&1 && fail "a change was made over a tampered vault"
 putb "$W/vault.v1"
-printf '2468\n' | run 300 "$BIN" device vault get "$W/dev" mail > "$W/vr.log" 2>&1 || fail "the local copy after rollback"
+printf '24682468\n' | run 300 "$BIN" device vault get "$W/dev" mail > "$W/vr.log" 2>&1 || fail "the local copy after rollback"
 grep -q 'local copy: .*backwards' "$W/vr.log" && grep -q '^c0rrect-horse$' "$W/vr.log" || fail "rollback: $(cat "$W/vr.log")"
 putb "$W/vault.good"
 echo "vault: put/get/list, tampering and rollback refused (reads use the device's verified copy)"
@@ -216,16 +223,16 @@ echo "vault: put/get/list (tampering and rollback need the file store: RELAY_STO
 fi
 # Typed items (SPEC 18.2): set, list --long, show, delete; bad input refused.
 hx() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
-printf '2468\nnumber %s\nexpiry %s\ncvv %s\n' "$(hx 4111111111111111)" "$(hx 12/30)" "$(hx 123)" | run 300 "$BIN" device vault set "$W/dev" "my visa" card > "$W/card.log" 2>&1 || fail "vault set card: $(cat "$W/card.log")"
-printf '2468\n' | run 300 "$BIN" device vault list "$W/dev" --long > "$W/long.log" 2>&1 || fail "vault list --long"
+printf '24682468\nnumber %s\nexpiry %s\ncvv %s\n' "$(hx 4111111111111111)" "$(hx 12/30)" "$(hx 123)" | run 300 "$BIN" device vault set "$W/dev" "my visa" card > "$W/card.log" 2>&1 || fail "vault set card: $(cat "$W/card.log")"
+printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" --long > "$W/long.log" 2>&1 || fail "vault list --long"
 grep -qx "card $(hx 'my visa') $(hx 1111) -" "$W/long.log" && grep -qx "secret $(hx bank) - -" "$W/long.log" || fail "vault list --long: $(cat "$W/long.log")"
-printf '2468\n' | run 300 "$BIN" device vault show "$W/dev" "my visa" > "$W/show.log" 2>&1 || fail "vault show"
+printf '24682468\n' | run 300 "$BIN" device vault show "$W/dev" "my visa" > "$W/show.log" 2>&1 || fail "vault show"
 grep -qx "type $(hx card)" "$W/show.log" && grep -qx "number $(hx 4111111111111111)" "$W/show.log" && grep -qx "cvv $(hx 123)" "$W/show.log" || fail "vault show: $(cat "$W/show.log")"
 # One-time codes (SPEC 18.7): the agent's code for a login's otpauth key
 # matches one computed apart from it; only the code leaves, never the key.
 OTP='otpauth://totp/Ex:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Ex'
-printf '2468\norigin %s\nusername %s\ncurrent %s\ntotp %s\n' "$(hx https://ex.example)" "$(hx alice)" "$(hx pw-1)" "$(hx "$OTP")" | run 300 "$BIN" device vault set "$W/dev" ex login > "$W/otpset.log" 2>&1 || fail "vault set login with totp: $(cat "$W/otpset.log")"
-printf '2468\n' | run 300 "$BIN" device vault code "$W/dev" ex > "$W/code.log" 2>&1 || fail "vault code: $(cat "$W/code.log")"
+printf '24682468\norigin %s\nusername %s\ncurrent %s\ntotp %s\n' "$(hx https://ex.example)" "$(hx alice)" "$(hx pw-1)" "$(hx "$OTP")" | run 300 "$BIN" device vault set "$W/dev" ex login > "$W/otpset.log" 2>&1 || fail "vault set login with totp: $(cat "$W/otpset.log")"
+printf '24682468\n' | run 300 "$BIN" device vault code "$W/dev" ex > "$W/code.log" 2>&1 || fail "vault code: $(cat "$W/code.log")"
 # The agent ran first: its step is Python's, or the one before it.
 WANT=$(python3 -I -c 'import hmac,hashlib,struct,time,base64
 k=base64.b32decode("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"); n=int(time.time())//30
@@ -237,36 +244,36 @@ GOT=$(awk '{print $2}' "$W/code.log")
 case " $WANT " in *" $GOT "*) ;; *) fail "vault code: got $GOT, want one of $WANT ($(cat "$W/code.log"))" ;; esac
 grep -q '^code [0-9]\{6\} 30 [0-9]*$' "$W/code.log" || fail "vault code output: $(cat "$W/code.log")"
 grep -qi "GEZDGNBV" "$W/code.log" && fail "vault code printed the key"
-printf '2468\n' | run 300 "$BIN" device vault code "$W/dev" "my visa" > "$W/nocode.log" 2>&1 && fail "a card gave a code"
+printf '24682468\n' | run 300 "$BIN" device vault code "$W/dev" "my visa" > "$W/nocode.log" 2>&1 && fail "a card gave a code"
 grep -q "no one-time code key" "$W/nocode.log" || fail "no key: $(cat "$W/nocode.log")"
 # For a fill, show gives only what a fill uses, the code instead of its key.
-printf '2468\n' | SYMBOLON_FILL='fill login https://ex.example https://ex.example current-password,one-time-code,username' \
+printf '24682468\n' | SYMBOLON_FILL='fill login https://ex.example https://ex.example current-password,one-time-code,username' \
     run 300 "$BIN" device vault show "$W/dev" ex > "$W/fillshow.log" 2>&1 || fail "vault show for a fill: $(cat "$W/fillshow.log")"
 grep -q "^current $(hx pw-1)$" "$W/fillshow.log" && grep -q "^username $(hx alice)$" "$W/fillshow.log" || fail "fill show: $(cat "$W/fillshow.log")"
 grep -q '^otp \(3[0-9]\)\{6\}$' "$W/fillshow.log" || fail "fill show gave no code: $(cat "$W/fillshow.log")"
 grep -q '^totp ' "$W/fillshow.log" && fail "fill show gave the one-time code key"
-printf '2468\n' | run 300 "$BIN" device vault show "$W/dev" ex | grep -q '^totp ' || fail "plain show lost the key (the editor needs it)"
+printf '24682468\n' | run 300 "$BIN" device vault show "$W/dev" ex | grep -q '^totp ' || fail "plain show lost the key (the editor needs it)"
 # A login's linked apps (SPEC 22.6 item 8) are a fifth column of list --long,
 # and a fill's show does not give them.
-printf '2468\norigin %s\nusername %s\ncurrent %s\napps %s\n' "$(hx https://ex.example)" "$(hx alice)" "$(hx pw-1)" "$(hx "com.example.app abab")" | run 300 "$BIN" device vault set "$W/dev" ex login > /dev/null 2>&1 || fail "vault set with apps"
-printf '2468\n' | run 300 "$BIN" device vault list "$W/dev" --long | grep -q "^login $(hx ex) $(hx https://ex.example) - $(hx "com.example.app abab")$" || fail "list --long without the apps column"
-printf '2468\n' | run 300 "$BIN" device vault list "$W/dev" --long | awk -v ex="$(hx ex)" 'NF != 4 && $2 != ex {bad = 1} END {exit bad}' || fail "an item with no apps grew a column"
-printf '2468\n' | run 300 "$BIN" device vault delete "$W/dev" ex > "$W/otpdel.log" 2>&1 || fail "vault delete ex: $(cat "$W/otpdel.log")"
+printf '24682468\norigin %s\nusername %s\ncurrent %s\napps %s\n' "$(hx https://ex.example)" "$(hx alice)" "$(hx pw-1)" "$(hx "com.example.app abab")" | run 300 "$BIN" device vault set "$W/dev" ex login > /dev/null 2>&1 || fail "vault set with apps"
+printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" --long | grep -q "^login $(hx ex) $(hx https://ex.example) - $(hx "com.example.app abab")$" || fail "list --long without the apps column"
+printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" --long | awk -v ex="$(hx ex)" 'NF != 4 && $2 != ex {bad = 1} END {exit bad}' || fail "an item with no apps grew a column"
+printf '24682468\n' | run 300 "$BIN" device vault delete "$W/dev" ex > "$W/otpdel.log" 2>&1 || fail "vault delete ex: $(cat "$W/otpdel.log")"
 echo "one-time code: $GOT, as computed apart; a card has none"
-printf '2468\nexpiry %s\n' "$(hx 12/30)" | run 300 "$BIN" device vault set "$W/dev" nonum card > "$W/bad1.log" 2>&1 && fail "a card without a number was stored"
-printf '2468\nBad-Name %s\n' "$(hx x)" | run 300 "$BIN" device vault set "$W/dev" bad note > "$W/bad2.log" 2>&1 && fail "a bad field name was stored"
-printf '2468\ntext zz\n' | run 300 "$BIN" device vault set "$W/dev" bad note > "$W/bad3.log" 2>&1 && fail "a non-hex value was stored"
-printf '2468\ntext %s\n' "$(hx hi)" | run 300 "$BIN" device vault set "$W/dev" bad spaceship > "$W/bad4.log" 2>&1 && fail "an unknown type was stored"
-printf '2468\n' | run 300 "$BIN" device vault delete "$W/dev" "my visa" > "$W/del.log" 2>&1 || fail "vault delete: $(cat "$W/del.log")"
-[ "$(printf '2468\n' | run 300 "$BIN" device vault list "$W/dev" 2>&1 | sort | tr '\n' ' ')" = "bank mail " ] || fail "vault list after delete"
-printf '2468\n' | run 300 "$BIN" device vault delete "$W/dev" "my visa" > "$W/del2.log" 2>&1 && fail "deleted a missing item"
+printf '24682468\nexpiry %s\n' "$(hx 12/30)" | run 300 "$BIN" device vault set "$W/dev" nonum card > "$W/bad1.log" 2>&1 && fail "a card without a number was stored"
+printf '24682468\nBad-Name %s\n' "$(hx x)" | run 300 "$BIN" device vault set "$W/dev" bad note > "$W/bad2.log" 2>&1 && fail "a bad field name was stored"
+printf '24682468\ntext zz\n' | run 300 "$BIN" device vault set "$W/dev" bad note > "$W/bad3.log" 2>&1 && fail "a non-hex value was stored"
+printf '24682468\ntext %s\n' "$(hx hi)" | run 300 "$BIN" device vault set "$W/dev" bad spaceship > "$W/bad4.log" 2>&1 && fail "an unknown type was stored"
+printf '24682468\n' | run 300 "$BIN" device vault delete "$W/dev" "my visa" > "$W/del.log" 2>&1 || fail "vault delete: $(cat "$W/del.log")"
+[ "$(printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" 2>&1 | sort | tr '\n' ' ')" = "bank mail " ] || fail "vault list after delete"
+printf '24682468\n' | run 300 "$BIN" device vault delete "$W/dev" "my visa" > "$W/del2.log" 2>&1 && fail "deleted a missing item"
 echo "vault: typed items set, listed, shown and deleted; bad input refused"
 # Importing (SPEC 18.9): a Bitwarden JSON export and a LastPass CSV, each
 # as one new vault version; fields mapped, folders kept, clashing names
 # numbered; a password-protected export and a stranger's CSV refused.
 FX=tests/fixtures/import
 field() { # field NAME FIELD: the field's text, from `vault show`
-    printf '2468\n' | run 300 "$BIN" device vault show "$W/dev" "$1" 2>/dev/null | python3 -c "
+    printf '24682468\n' | run 300 "$BIN" device vault show "$W/dev" "$1" 2>/dev/null | python3 -c "
 import sys
 for l in sys.stdin:
     p = l.split()
@@ -275,14 +282,14 @@ for l in sys.stdin:
 run 60 "$BIN" device vault import "$W/dev" $FX/bitwarden.json --dry-run > "$W/imd.log" 2>&1 || fail "import dry run: $(cat "$W/imd.log")"
 grep -qx "total 10" "$W/imd.log" && grep -qx "item login $(hx 'GitHub (2)') -" "$W/imd.log" && grep -qx "item card $(hx 'Visa 💳') $(hx Banking)" "$W/imd.log" \
   && grep -qx "item passkey $(hx 'GitHub passkey (octo)') -" "$W/imd.log" && grep -q "^skip $(hx 'github.com passkey (octo-ed)') " "$W/imd.log" || fail "import dry run: $(cat "$W/imd.log")"
-printf '2468\n' | run 600 "$BIN" device vault import "$W/dev" $FX/bitwarden.json > "$W/imp.log" 2>&1 || fail "import bitwarden: $(cat "$W/imp.log")"
+printf '24682468\n' | run 600 "$BIN" device vault import "$W/dev" $FX/bitwarden.json > "$W/imp.log" 2>&1 || fail "import bitwarden: $(cat "$W/imp.log")"
 grep -qx "total 10" "$W/imp.log" && grep -qx "warn $(hx '1 passkey came across as Synced passkeys: each signs on this device alone, without your cosigner. Make a Symbolon passkey at each of those sites, then delete the imported one')" "$W/imp.log" || fail "import bitwarden: $(cat "$W/imp.log")"
 CA_NAME='Crédit Agricole – compte'
 [ "$(field "$CA_NAME" origin)" = "https://www.credit-agricole.fr" ] && [ "$(field "$CA_NAME" current)" = 'S3crét "quoted" pass' ] \
   && [ "$(field "$CA_NAME" folder)" = Banking ] && [ "$(field "$CA_NAME" totp)" = "otpauth://totp/CA:marie?secret=JBSWY3DPEHPK3PXP" ] \
   && [ "$(field "$CA_NAME" custom_0)" = "$(printf 'Security question\0371\037Blue')" ] \
   && [ "$(field "$CA_NAME" custom_3)" = "$(printf 'Website\0370\037https://www.credit-agricole.fr/particulier/acceder.html')" ] \
-  && [ "$(field "$CA_NAME" custom_4)" = "$(printf 'Website\0370\037androidapp://fr.ca.app')" ] || fail "imported login: $(printf '2468\n' | "$BIN" device vault show "$W/dev" "$CA_NAME" 2>&1)"
+  && [ "$(field "$CA_NAME" custom_4)" = "$(printf 'Website\0370\037androidapp://fr.ca.app')" ] || fail "imported login: $(printf '24682468\n' | "$BIN" device vault show "$W/dev" "$CA_NAME" 2>&1)"
 [ "$(field 'Visa 💳' number)" = 4111111111111111 ] && [ "$(field 'Visa 💳' expiry)" = 03/29 ] && [ "$(field 'Visa 💳' cvv)" = 123 ] || fail "imported card"
 [ "$(field Me full_name)" = "Dr Marie Curie" ] && [ "$(field Me address)" = "$(printf '1 Rue de la Paix\nParis 75002\nFR')" ] && [ "$(field Me document)" = X1234567 ] || fail "imported identity"
 [ "$(field 'Laptop key' type)" = secret ] && [ "$(field portal.acme.example folder)" = "Work/Clients" ] && [ "$(field 'GitHub (2)' current)" = pw2 ] || fail "imported key, folder or renamed login"
@@ -294,11 +301,11 @@ SPK='GitHub passkey (octo)'
 SPUB=046903267335530bebdbccf480b132e7809cbc768812a515ab374e4ea66f504fa2400bc42e4a819d1fc27c7d0e79b9cfee56457c98a6412e7dd976382799589c5e
 SCID=3f2a9c1e7b4d4e8a9c0f1d2e3f4a5b6c
 [ "$(field "$SPK" type)" = passkey ] && [ "$(field "$SPK" profile)" = synced ] && [ "$(field "$SPK" migrate)" = 1 ] && [ "$(field "$SPK" public_key)" = $SPUB ] \
-  && [ "$(field "$SPK" credential_id)" = $SCID ] && [ -n "$(field "$SPK" imported)" ] || fail "imported passkey: $(printf '2468\n' | "$BIN" device vault show "$W/dev" "$SPK" 2>&1)"
-printf '2468\n' | run 300 "$BIN" device webauthn synced "$W/dev" > "$W/synced.log" 2>&1 || fail "webauthn synced: $(cat "$W/synced.log")"
+  && [ "$(field "$SPK" credential_id)" = $SCID ] && [ -n "$(field "$SPK" imported)" ] || fail "imported passkey: $(printf '24682468\n' | "$BIN" device vault show "$W/dev" "$SPK" 2>&1)"
+printf '24682468\n' | run 300 "$BIN" device webauthn synced "$W/dev" > "$W/synced.log" 2>&1 || fail "webauthn synced: $(cat "$W/synced.log")"
 grep -qx "passkey $SCID $(hx github.com) $(hx octo-user-handle) $(hx octo) $(hx 'The Octocat') $SPUB -" "$W/synced.log" || fail "webauthn synced: $(cat "$W/synced.log")"
 SCDH=$(printf '%s' '{"type":"webauthn.get","challenge":"xyz","origin":"https://github.com"}' | sha256sum | cut -d' ' -f1)
-printf '2468\n' | run 300 "$BIN" device webauthn assert "$W/dev" github.com $SCID "$SCDH" --uv > "$W/sget.log" 2>&1 || fail "synced assert: $(cat "$W/sget.log")"
+printf '24682468\n' | run 300 "$BIN" device webauthn assert "$W/dev" github.com $SCID "$SCDH" --uv > "$W/sget.log" 2>&1 || fail "synced assert: $(cat "$W/sget.log")"
 python3 - "$W/sget.log" "$SCDH" "$SPUB" <<'PY' || fail "synced assertion does not verify (python-fido2): $(cat "$W/sget.log")"
 import hashlib, sys
 from fido2.webauthn import AuthenticatorData
@@ -312,44 +319,44 @@ assert ad.rp_id_hash == hashlib.sha256(b"github.com").digest() and ad.flags & F.
 ES256.from_cryptography_key(ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), bytes.fromhex(sys.argv[3]))).verify(bytes(ad) + bytes.fromhex(sys.argv[2]), bytes.fromhex(f("signature-der")))
 print("Synced passkey: assertion verifies under the imported key (python-fido2)")
 PY
-printf '2468\n' | run 300 "$BIN" device webauthn assert "$W/dev" evil.example.net $SCID "$SCDH" > "$W/sevil.log" 2>&1 && fail "a Synced passkey signed for another RP"
+printf '24682468\n' | run 300 "$BIN" device webauthn assert "$W/dev" evil.example.net $SCID "$SCDH" > "$W/sevil.log" 2>&1 && fail "a Synced passkey signed for another RP"
 grep -q "A-12" "$W/sevil.log" || fail "synced assert for another RP: $(cat "$W/sevil.log")"
-printf '1357\n' | run 600 "$BIN" device webauthn assert "$W/dev" github.com $SCID "$SCDH" > "$W/sdur.log" 2>&1 && fail "a Synced passkey signed under the duress PIN"
+printf '13571357\n' | run 600 "$BIN" device webauthn assert "$W/dev" github.com $SCID "$SCDH" > "$W/sdur.log" 2>&1 && fail "a Synced passkey signed under the duress PIN"
 # Migrating it (SPEC 22.3 step 4, 26.5): not retired while nothing replaces
 # it; a Symbolon passkey registered at the same site replaces it (not one
 # for another site); the imported one still signs and says what replaced
 # it; the new one signs with the cosigner; then the imported one is retired.
-printf '2468\n' | run 300 "$BIN" device webauthn retire "$W/dev" $SCID > "$W/sret0.log" 2>&1 && fail "retired an imported passkey nothing replaced"
+printf '24682468\n' | run 300 "$BIN" device webauthn retire "$W/dev" $SCID > "$W/sret0.log" 2>&1 && fail "retired an imported passkey nothing replaced"
 grep -q "nothing replaces" "$W/sret0.log" || fail "retire before replacing: $(cat "$W/sret0.log")"
-printf '2468\n' | run 300 "$BIN" device webauthn register "$W/dev" gitlab.com --replaces $SCID > "$W/srep0.log" 2>&1 && fail "replaced a passkey of another site"
+printf '24682468\n' | run 300 "$BIN" device webauthn register "$W/dev" gitlab.com --replaces $SCID > "$W/srep0.log" 2>&1 && fail "replaced a passkey of another site"
 grep -q "not gitlab.com" "$W/srep0.log" && ! grep -q "^credential-id" "$W/srep0.log" || fail "replace for another site: $(cat "$W/srep0.log")"
-printf '2468\n' | run 300 "$BIN" device webauthn register "$W/dev" github.com --uv --replaces $SCID > "$W/srep.log" 2>&1 || fail "register --replaces: $(cat "$W/srep.log")"
+printf '24682468\n' | run 300 "$BIN" device webauthn register "$W/dev" github.com --uv --replaces $SCID > "$W/srep.log" 2>&1 || fail "register --replaces: $(cat "$W/srep.log")"
 NCID=$(awk '/^credential-id/ {print $2}' "$W/srep.log")
 [ ${#NCID} -eq 64 ] && grep -qx "replaces-recorded $NCID" "$W/srep.log" || fail "register --replaces: $(cat "$W/srep.log")"
 [ "$(field "$SPK" replaced_by)" = "$NCID" ] && [ "$(field "$SPK" migrate)" = registered ] || fail "replacement not recorded"
-printf '2468\n' | run 300 "$BIN" device webauthn synced "$W/dev" 2>&1 | grep -q "^passkey $SCID .* $NCID$" || fail "synced list does not show the replacement"
-printf '2468\n' | run 300 "$BIN" device webauthn assert "$W/dev" github.com $SCID "$SCDH" > "$W/sget2.log" 2>&1 || fail "the replaced passkey no longer signs: $(cat "$W/sget2.log")"
+printf '24682468\n' | run 300 "$BIN" device webauthn synced "$W/dev" 2>&1 | grep -q "^passkey $SCID .* $NCID$" || fail "synced list does not show the replacement"
+printf '24682468\n' | run 300 "$BIN" device webauthn assert "$W/dev" github.com $SCID "$SCDH" > "$W/sget2.log" 2>&1 || fail "the replaced passkey no longer signs: $(cat "$W/sget2.log")"
 grep -qx "replaced-by $NCID" "$W/sget2.log" || fail "assert does not say what replaced it: $(cat "$W/sget2.log")"
-printf '2468\n' | run 600 "$BIN" device webauthn assert "$W/dev" github.com $NCID "$SCDH" --uv > "$W/nget.log" 2>&1 || fail "the new passkey does not sign: $(tail -2 "$W/nget.log")"
+printf '24682468\n' | run 600 "$BIN" device webauthn assert "$W/dev" github.com $NCID "$SCDH" --uv > "$W/nget.log" 2>&1 || fail "the new passkey does not sign: $(tail -2 "$W/nget.log")"
 grep -q "^signature-der " "$W/nget.log" && ! grep -q "^profile synced" "$W/nget.log" || fail "the new passkey: $(cat "$W/nget.log")"
-printf '2468\n' | run 300 "$BIN" device webauthn retire "$W/dev" $SCID > "$W/sret.log" 2>&1 || fail "retire: $(cat "$W/sret.log")"
+printf '24682468\n' | run 300 "$BIN" device webauthn retire "$W/dev" $SCID > "$W/sret.log" 2>&1 || fail "retire: $(cat "$W/sret.log")"
 grep -qx "retired $(hx github.com)" "$W/sret.log" && grep -q "^note " "$W/sret.log" || fail "retire: $(cat "$W/sret.log")"
-[ -z "$(printf '2468\n' | run 300 "$BIN" device webauthn synced "$W/dev" 2>/dev/null)" ] || fail "a retired passkey is still listed"
-printf '2468\n' | run 300 "$BIN" device webauthn assert "$W/dev" github.com $SCID "$SCDH" > /dev/null 2>&1 && fail "a retired passkey signed"
+[ -z "$(printf '24682468\n' | run 300 "$BIN" device webauthn synced "$W/dev" 2>/dev/null)" ] || fail "a retired passkey is still listed"
+printf '24682468\n' | run 300 "$BIN" device webauthn assert "$W/dev" github.com $SCID "$SCDH" > /dev/null 2>&1 && fail "a retired passkey signed"
 echo "Synced passkey: replaced by a Symbolon passkey at its site, then retired"
-printf '2468\n' | run 600 "$BIN" device vault import "$W/dev" $FX/lastpass.csv > "$W/iml.log" 2>&1 || fail "import lastpass: $(cat "$W/iml.log")"
+printf '24682468\n' | run 600 "$BIN" device vault import "$W/dev" $FX/lastpass.csv > "$W/iml.log" 2>&1 || fail "import lastpass: $(cat "$W/iml.log")"
 grep -qx "total 8" "$W/iml.log" || fail "import lastpass: $(cat "$W/iml.log")"
 [ "$(field Mastercard expiry)" = 01/28 ] && [ "$(field Mastercard notes)" = "$(printf 'Line one\nLine two')" ] && [ "$(field Mastercard folder)" = Finance/Cards ] \
   && [ "$(field Checking routing)" = 021000021 ] && [ "$(field 'Home address' phone)" = 5551234567 ] && [ "$(field 'Home Wi-Fi' ssid)" = HomeNet ] || fail "imported LastPass notes"
-printf '2468\n' | run 600 "$BIN" device vault import "$W/dev" $FX/1password.csv > /dev/null 2>&1 || fail "import 1password"
-printf '2468\n' | run 600 "$BIN" device vault import "$W/dev" $FX/1password.csv > /dev/null 2>&1 || fail "import 1password again"
+printf '24682468\n' | run 600 "$BIN" device vault import "$W/dev" $FX/1password.csv > /dev/null 2>&1 || fail "import 1password"
+printf '24682468\n' | run 600 "$BIN" device vault import "$W/dev" $FX/1password.csv > /dev/null 2>&1 || fail "import 1password again"
 [ "$(field 'Dropbox (2)' current)" = oppw ] || fail "a second import did not number the clashing name"
 # 1Password through its CLI: the app hands `op item get --reveal` output
 # over standard input as one line, then the PIN.
 OPJ=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))))' $FX/1password-op.json)
 printf '%s\n' "$OPJ" | run 60 "$BIN" device vault import "$W/dev" - --format 1password-op --dry-run > "$W/imo.log" 2>&1 || fail "1password-op dry run: $(cat "$W/imo.log")"
 grep -qx "total 6" "$W/imo.log" && grep -qx "item card $(hx 'Travel card') $(hx Shared)" "$W/imo.log" && grep -qx "item secret $(hx 'Build key') $(hx Personal)" "$W/imo.log" || fail "1password-op dry run: $(cat "$W/imo.log")"
-printf '%s\n2468\n' "$OPJ" | run 600 "$BIN" device vault import "$W/dev" - --format 1password-op > "$W/imo2.log" 2>&1 || fail "import 1password-op: $(cat "$W/imo2.log")"
+printf '%s\n24682468\n' "$OPJ" | run 600 "$BIN" device vault import "$W/dev" - --format 1password-op > "$W/imo2.log" 2>&1 || fail "import 1password-op: $(cat "$W/imo2.log")"
 [ "$(field 'Example login' current)" = op-pass-1 ] && [ "$(field 'Example login' origin)" = https://login.example.com ] && [ "$(field 'Example login' totp)" = "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP" ] \
   && [ "$(field 'Example login' custom_0)" = "$(printf 'Security: answer\0371\037blue')" ] && [ "$(field 'Travel card' expiry)" = 04/30 ] && [ "$(field 'Travel card' cvv)" = 321 ] \
   && [ "$(field 'Door code' text)" = '1234#' ] && [ "$(field 'Me (2)' full_name)" = "Jo Example" ] && [ "$(field 'Wi-Fi key' secret)" = w1f1-pass ] || fail "imported 1password-op items"
@@ -358,35 +365,35 @@ CXJ=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))
 printf '%s\n' "$CXJ" | run 60 "$BIN" device vault import "$W/dev" - --format cxf --dry-run > "$W/imx.log" 2>&1 || fail "cxf dry run: $(cat "$W/imx.log")"
 grep -qx "total 6" "$W/imx.log" && grep -qx "item login $(hx Payroll) $(hx Work)" "$W/imx.log" && grep -qx "item secret $(hx 'Build box') $(hx Work/Servers)" "$W/imx.log" \
   && grep -qx "item passkey $(hx 'webauthn.example passkey (jo)') -" "$W/imx.log" || fail "cxf dry run: $(cat "$W/imx.log")"
-printf '%s\n2468\n' "$CXJ" | run 600 "$BIN" device vault import "$W/dev" - --format cxf > "$W/imx2.log" 2>&1 || fail "import cxf: $(cat "$W/imx2.log")"
+printf '%s\n24682468\n' "$CXJ" | run 600 "$BIN" device vault import "$W/dev" - --format cxf > "$W/imx2.log" 2>&1 || fail "import cxf: $(cat "$W/imx2.log")"
 [ "$(field Payroll current)" = cx-pass-1 ] && [ "$(field Payroll totp)" = JBSWY3DPEHPK3PXP ] && [ "$(field Payroll notes)" = "payroll note" ] \
   && [ "$(field Payroll custom_1)" = "$(printf 'PIN\0371\0379876')" ] && [ "$(field Visa expiry)" = 04/30 ] && [ "$(field 'Home Wi-Fi (2)' ssid)" = HomeNet ] \
   && [ "$(field 'webauthn.example passkey (jo)' public_key)" = "$(cat $FX/cxf.pub)" ] && [ "$(field 'webauthn.example passkey (jo)' source)" = credential-exchange ] \
   && field 'Build box' secret | grep -q "BEGIN PRIVATE KEY" || fail "imported cxf items"
-printf '2468\n' | run 300 "$BIN" device vault list "$W/dev" --long > "$W/imlong.log" 2>&1
+printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" --long > "$W/imlong.log" 2>&1
 grep -qx "card $(hx Mastercard) $(hx 4444) $(hx Finance/Cards)" "$W/imlong.log" || fail "list --long folder: $(cat "$W/imlong.log")"
 run 60 "$BIN" device vault import "$W/dev" $FX/bitwarden_encrypted.json --dry-run > "$W/ime.log" 2>&1 && fail "a password-protected export was read"
 grep -q "password-protected" "$W/ime.log" || fail "encrypted export: $(cat "$W/ime.log")"
 run 60 "$BIN" device vault import "$W/dev" $FX/notapm.csv --dry-run > /dev/null 2>&1 && fail "a CSV that is not an export was read"
 for f in bitwarden.csv chrome.csv firefox.csv keepassxc.csv; do run 60 "$BIN" device vault import "$W/dev" $FX/$f --dry-run > "$W/im1.log" 2>&1 || fail "dry run $f: $(cat "$W/im1.log")"; done
 # What came in is deleted again, so the steps below see the vault as before.
-printf '2468\n' | run 300 "$BIN" device vault list "$W/dev" 2>/dev/null | grep -vx 'bank\|mail' | while IFS= read -r n; do printf '2468\n' | run 300 "$BIN" device vault delete "$W/dev" "$n" > /dev/null 2>&1 || fail "delete $n"; done
-[ "$(printf '2468\n' | run 300 "$BIN" device vault list "$W/dev" 2>&1 | sort | tr '\n' ' ')" = "bank mail " ] || fail "vault list after the imports were removed"
+printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" 2>/dev/null | grep -vx 'bank\|mail' | while IFS= read -r n; do printf '24682468\n' | run 300 "$BIN" device vault delete "$W/dev" "$n" > /dev/null 2>&1 || fail "delete $n"; done
+[ "$(printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" 2>&1 | sort | tr '\n' ' ')" = "bank mail " ] || fail "vault list after the imports were removed"
 echo "vault: Bitwarden, LastPass and 1Password exports (and 1Password CLI output) imported with folders; bad exports refused"
 # Enrollment (SPEC 11.1, 11.3): a second device joins; the quorum
 # re-shares to epoch 2; both devices sign for the same credential; the new
 # one reads the vault.
-DEV2=$(printf '1111\n\n' | run 120 "$BIN" device new "$W/dev2" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new (second)"
-printf '1111\n' | run 1800 "$BIN" device join "$W/dev2" "$DEV" "$W/dev2.primes" > "$W/join.log" 2>&1 & JP=$!
+DEV2=$(printf '11111111\n\n' | run 120 "$BIN" device new "$W/dev2" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new (second)"
+printf '11111111\n' | run 1800 "$BIN" device join "$W/dev2" "$DEV" "$W/dev2.primes" > "$W/join.log" 2>&1 & JP=$!
 echo "enrollment (re-share with fresh Paillier keys; a minute or two)..."
-printf '2468\n' | run 1800 "$BIN" device enroll "$W/dev" "$DEV2" "$W/devrs.primes" > "$W/enroll.log" 2>&1 || fail "enroll"
+printf '24682468\n' | run 1800 "$BIN" device enroll "$W/dev" "$DEV2" "$W/devrs.primes" > "$W/enroll.log" 2>&1 || fail "enroll"
 wait $JP || fail "join"
 run 120 "$BIN" device status "$W/dev2" > "$W/status2.log" 2>&1 || fail "status (second)"
 grep -q 'epoch 2 parties 4 threshold 2' "$W/status2.log" || fail "status after enrollment: $(cat "$W/status2.log")"
 grep -q "protected on $C0" "$W/status2.log" || fail "the enrollment changed or dropped the vault OPRF key: $(cat "$W/status2.log")"
 MSG2=$(python3 -c 'import hashlib; print(hashlib.sha256(b"second device").hexdigest())')
-printf '1111\n' | run 600 "$BIN" device sign "$W/dev2" login.example.com "$CID" "$MSG2" > "$W/sign2.log" 2>&1 || fail "sign from the enrolled device"
-printf '2468\n' | run 600 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > "$W/sign3.log" 2>&1 || fail "sign at epoch 2"
+printf '11111111\n' | run 600 "$BIN" device sign "$W/dev2" login.example.com "$CID" "$MSG2" > "$W/sign2.log" 2>&1 || fail "sign from the enrolled device"
+printf '24682468\n' | run 600 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > "$W/sign3.log" 2>&1 || fail "sign at epoch 2"
 for pair in "$MSG2 $(tail -1 "$W/sign2.log")" "$MSG $(tail -1 "$W/sign3.log")"; do
 python3 - "$PUB" $pair <<'PY' || fail "epoch-2 signature does not verify"
 import sys
@@ -396,7 +403,7 @@ pub, msg, sig = (bytes.fromhex(x) for x in sys.argv[1:4])
 ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), pub).verify(utils.encode_dss_signature(int.from_bytes(sig[:32], 'big'), int.from_bytes(sig[32:], 'big')), msg, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
 PY
 done
-[ "$(printf '1111\n' | run 300 "$BIN" device vault get "$W/dev2" mail 2>&1)" = "c0rrect-horse" ] || fail "vault from the enrolled device"
+[ "$(printf '11111111\n' | run 300 "$BIN" device vault get "$W/dev2" mail 2>&1)" = "c0rrect-horse" ] || fail "vault from the enrolled device"
 echo "enrollment: epoch 2, both devices sign under the same credential key (OpenSSL), the new one reads the vault"
 PLAIN=$(sed -n 's/^RECOVERY KIT (write it down; it is shown once): //p' "$W/init.log")
 # The kit was made without a passphrase (init read only the PIN). `device
@@ -428,7 +435,7 @@ for i in 1 2 3; do
 done
 KP='lantern orchard pebble'
 echo "kit replacement (rotate-recovery: delayed with two devices)..."
-printf '2468\n%s\n%s\n' "$KP" "$KP" | run 1800 "$BIN" device kit renew "$W/dev" "$W/devrs.primes" > "$W/renew.log" 2>&1 || fail "kit renew: $(tail -3 "$W/renew.log")"
+printf '24682468\n%s\n%s\n' "$KP" "$KP" | run 1800 "$BIN" device kit renew "$W/dev" "$W/devrs.primes" > "$W/renew.log" 2>&1 || fail "kit renew: $(tail -3 "$W/renew.log")"
 KIT=$(sed -n 's/^NEW RECOVERY KIT (write it down; it is shown once): //p' "$W/renew.log")
 [ "${#KIT}" = 136 ] && [ "${KIT:0:2}" = 01 ] || fail "the new kit is not a protected sheet: $KIT"
 grep -q '^kit replacement pending' "$W/renew.log" || fail "one device of two replaced the kit at once: $(cat "$W/renew.log")"
@@ -438,26 +445,26 @@ KID=$(sed -n 's/^new kit id \([0-9a-f]\{16\}\) .*/\1/p' "$W/renew.log")
 [ "${#KID}" = 16 ] || fail "kit renew did not print the new kit's id: $(cat "$W/renew.log")"
 grep -Eq "^[0-9]+ [0-9a-f]{64} [0-9]+ confirmable rotate-recovery: a new kit, id $KID; signed by .* \\(one device alone" "$W/pending.log" || fail "device pending: $(cat "$W/pending.log")"
 RSEQ=$(awk 'NR == 1 {print $1}' "$W/pending.log")
-printf '2468\ny\n' | run 600 "$BIN" device confirm "$W/dev" "$RSEQ" > "$W/confirm-self.log" 2>&1 && fail "the device that signed the kit replacement confirmed it itself"
+printf '24682468\ny\n' | run 600 "$BIN" device confirm "$W/dev" "$RSEQ" > "$W/confirm-self.log" 2>&1 && fail "the device that signed the kit replacement confirmed it itself"
 grep -q 'another device of the household must confirm it' "$W/confirm-self.log" || fail "self-confirm: $(cat "$W/confirm-self.log")"
-printf '1111\nn\n' | run 600 "$BIN" device confirm "$W/dev2" "$RSEQ" > "$W/confirm-no.log" 2>&1 && fail "confirmed without a yes"
+printf '11111111\nn\n' | run 600 "$BIN" device confirm "$W/dev2" "$RSEQ" > "$W/confirm-no.log" 2>&1 && fail "confirmed without a yes"
 run 120 "$BIN" device status "$W/dev2" | grep -q 'pending 1' || fail "a confirm without a yes changed the log"
-printf '1111\ny\n' | run 600 "$BIN" device confirm "$W/dev2" "$RSEQ" > "$W/confirm.log" 2>&1 || fail "device confirm: $(cat "$W/confirm.log")"
+printf '11111111\ny\n' | run 600 "$BIN" device confirm "$W/dev2" "$RSEQ" > "$W/confirm.log" 2>&1 || fail "device confirm: $(cat "$W/confirm.log")"
 grep -q "confirmed event $RSEQ: in force now; pending now 0" "$W/confirm.log" || fail "device confirm: $(cat "$W/confirm.log")"
 run 120 "$BIN" device status "$W/dev" | grep -q 'epoch 2 parties 4 threshold 2 pending 0' || fail "status after the confirm"
 [ "$(run 120 "$BIN" device pending "$W/dev")" = "nothing is pending" ] || fail "device pending after the confirm"
 echo "kit replacement: pending, confirmed by the second device, in force at once (no delay)"
-printf '1111\n' | run 1800 "$BIN" device join "$W/dev2" "$DEV" "$W/dev2.primes" > "$W/kjoin.log" 2>&1 & KJ=$!
+printf '11111111\n' | run 1800 "$BIN" device join "$W/dev2" "$DEV" "$W/dev2.primes" > "$W/kjoin.log" 2>&1 & KJ=$!
 echo "kit replacement re-share (both devices; a minute or two)..."
-printf '2468\n' | run 1800 "$BIN" device kit renew "$W/dev" "$W/devrs.primes" > "$W/renew2.log" 2>&1 || fail "kit renew (after the confirm): $(tail -3 "$W/renew2.log")"
+printf '24682468\n' | run 1800 "$BIN" device kit renew "$W/dev" "$W/devrs.primes" > "$W/renew2.log" 2>&1 || fail "kit renew (after the confirm): $(tail -3 "$W/renew2.log")"
 wait $KJ || fail "the second device in the kit's re-share: $(tail -3 "$W/kjoin.log")"
 grep -q '^kit replaced' "$W/renew2.log" || fail "kit renew: $(cat "$W/renew2.log")"
 [ "$(run 60 "$BIN" device kit status "$W/dev" | head -1)" = "kit: protected by a passphrase" ] || fail "kit status (protected)"
 run 120 "$BIN" device status "$W/dev2" | grep -q 'epoch 3 parties 4 threshold 2 pending 0' || fail "status after the kit replacement"
 MSGK=$(python3 -c 'import hashlib; print(hashlib.sha256(b"after the kit replacement").hexdigest())')
-printf '1111\n' | run 600 "$BIN" device sign "$W/dev2" login.example.com "$CID" "$MSGK" > "$W/signk.log" 2>&1 || fail "sign at epoch 3: $(tail -2 "$W/signk.log")"
+printf '11111111\n' | run 600 "$BIN" device sign "$W/dev2" login.example.com "$CID" "$MSGK" > "$W/signk.log" 2>&1 || fail "sign at epoch 3: $(tail -2 "$W/signk.log")"
 echo "kit: replaced by a new one under a passphrase (epoch 3, both devices re-shared)"
-DEV3=$(printf '3333\n\n' | run 120 "$BIN" device new "$W/dev3" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new (recovering)"
+DEV3=$(printf '33333333\n\n' | run 120 "$BIN" device new "$W/dev3" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new (recovering)"
 # The old sheet is dead: the log refuses its recover.
 printf '\n' | run 600 "$BIN" device recover "$W/dev3" "$PLAIN" "$LOG" > "$W/recover-old.log" 2>&1 && fail "the replaced kit started a recovery"
 # A protected kit with the wrong passphrase: refused before anything is sent.
@@ -471,14 +478,14 @@ printf '%s\n\n' "$KP" | run 600 "$BIN" device recover "$W/dev3" "$KIT" "$LOG" > 
 grep -q 'recovery pending: 1' "$W/recover.log" || fail "recover: $(cat "$W/recover.log")"
 grep -q 'NEW RECOVERY KIT' "$W/recover.log" || fail "no new kit"
 run 120 "$BIN" device status "$W/dev" | grep -q 'pending 1' || fail "status does not show the pending recovery"
-printf '3333\n' | run 300 "$BIN" device recover-release "$W/dev3" > "$W/rel1.log" 2>&1 && fail "the kit half was released before the delay"
+printf '33333333\n' | run 300 "$BIN" device recover-release "$W/dev3" > "$W/rel1.log" 2>&1 && fail "the kit half was released before the delay"
 # Since S-5 (the cosigner's peers come only from the quorum) the cosigner
 # does not answer a party whose recovery is pending: the release fails
 # with no answer rather than an explicit refusal.
 grep -Eq 'refused|no answer from the cosigner' "$W/rel1.log" || fail "release: $(cat "$W/rel1.log")"
-printf '2468\n' | run 300 "$BIN" device veto "$W/dev" > "$W/veto.log" 2>&1 || fail "veto: $(cat "$W/veto.log")"
+printf '24682468\n' | run 300 "$BIN" device veto "$W/dev" > "$W/veto.log" 2>&1 || fail "veto: $(cat "$W/veto.log")"
 grep -q 'pending now 0' "$W/veto.log" || fail "veto: $(cat "$W/veto.log")"
-printf '3333\n' | run 300 "$BIN" device recover-release "$W/dev3" > "$W/rel2.log" 2>&1 && fail "the kit half was released after a veto"
+printf '33333333\n' | run 300 "$BIN" device recover-release "$W/dev3" > "$W/rel2.log" 2>&1 && fail "the kit half was released after a veto"
 echo "recovery: pending, release refused before the delay, vetoed, still refused"
 # The recovery again, past the delay: the witnesses restart with clocks
 # moved forward (the witness majority is trusted for time); the recovered
@@ -492,12 +499,12 @@ for i in 1 2 3; do
   wait_port "${WPORT[$i]}" || fail "witness $i did not restart"
 done
 echo "recovery finish (release, kit share, re-share; a minute or two)..."
-printf '3333\n%s\n' "$KP" | run 1800 "$BIN" device recover-finish "$W/dev3" "$KIT" "$W/dev3.primes" > "$W/finish.log" 2>&1 || fail "recover-finish: $(tail -3 "$W/finish.log")"
+printf '33333333\n%s\n' "$KP" | run 1800 "$BIN" device recover-finish "$W/dev3" "$KIT" "$W/dev3.primes" > "$W/finish.log" 2>&1 || fail "recover-finish: $(tail -3 "$W/finish.log")"
 run 120 "$BIN" device status "$W/dev3" > "$W/status3.log" 2>&1 || fail "status (recovered)"
 grep -q 'parties 3 threshold 2' "$W/status3.log" || fail "status after recovery: $(cat "$W/status3.log")"
 grep -q "protected on $C0" "$W/status3.log" || fail "the recovery changed or dropped the vault OPRF key: $(cat "$W/status3.log")"
 MSG3=$(python3 -c 'import hashlib; print(hashlib.sha256(b"recovered device").hexdigest())')
-printf '3333\n' | run 600 "$BIN" device sign "$W/dev3" login.example.com "$CID" "$MSG3" > "$W/sign4.log" 2>&1 || fail "sign from the recovered device: $(tail -2 "$W/sign4.log")"
+printf '33333333\n' | run 600 "$BIN" device sign "$W/dev3" login.example.com "$CID" "$MSG3" > "$W/sign4.log" 2>&1 || fail "sign from the recovered device: $(tail -2 "$W/sign4.log")"
 python3 - "$PUB" "$MSG3" "$(tail -1 "$W/sign4.log")" <<'PY' || fail "the recovered device's signature does not verify"
 import sys
 from cryptography.hazmat.primitives import hashes
@@ -505,22 +512,22 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 pub, msg, sig = (bytes.fromhex(x) for x in sys.argv[1:4])
 ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), pub).verify(utils.encode_dss_signature(int.from_bytes(sig[:32], 'big'), int.from_bytes(sig[32:], 'big')), msg, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
 PY
-[ "$(printf '3333\n' | run 300 "$BIN" device vault get "$W/dev3" mail 2>&1)" = "c0rrect-horse" ] || fail "vault from the recovered device"
+[ "$(printf '33333333\n' | run 300 "$BIN" device vault get "$W/dev3" mail 2>&1)" = "c0rrect-horse" ] || fail "vault from the recovered device"
 echo "recovery finished: the recovered device signs under the same credential key (OpenSSL) and reads the vault"
 grep -q "(TLS)" "$W/relay.log" || [ -z "${TLS:-}" ] || fail "the relay did not serve TLS"
 # A new PIN on the unprotected profile.
-printf '3333\n31415\n' | run 300 "$BIN" device pin "$W/dev3" > "$W/pin.log" 2>&1 || fail "PIN change: $(cat "$W/pin.log")"
-[ "$(printf '31415\n' | run 300 "$BIN" device vault get "$W/dev3" mail 2>&1)" = "c0rrect-horse" ] || fail "vault under the new PIN"
-printf '3333\n' | run 300 "$BIN" device vault get "$W/dev3" mail > /dev/null 2>&1 && fail "the old PIN still opens"
-printf '31415\n3333\n' | run 300 "$BIN" device pin "$W/dev3" > /dev/null 2>&1 || fail "PIN change back"
+printf '33333333\n31415926\n' | run 300 "$BIN" device pin "$W/dev3" > "$W/pin.log" 2>&1 || fail "PIN change: $(cat "$W/pin.log")"
+[ "$(printf '31415926\n' | run 300 "$BIN" device vault get "$W/dev3" mail 2>&1)" = "c0rrect-horse" ] || fail "vault under the new PIN"
+printf '33333333\n' | run 300 "$BIN" device vault get "$W/dev3" mail > /dev/null 2>&1 && fail "the old PIN still opens"
+printf '31415926\n33333333\n' | run 300 "$BIN" device pin "$W/dev3" > /dev/null 2>&1 || fail "PIN change back"
 echo "PIN change: the profile opens under the new PIN only"
 # Offline (SPEC 18.8): with the relay gone, the vault reads from the
 # device's copy; changes are refused.
 pkill -f -- "relay (serve|child) $W/relay" 2>/dev/null; sleep 1
-printf '3333\n' | run 300 "$BIN" device vault get "$W/dev3" mail > "$W/off.log" 2> "$W/off.err" || fail "offline read: $(cat "$W/off.err")"
+printf '33333333\n' | run 300 "$BIN" device vault get "$W/dev3" mail > "$W/off.log" 2> "$W/off.err" || fail "offline read: $(cat "$W/off.err")"
 [ "$(cat "$W/off.log")" = "c0rrect-horse" ] && grep -q 'local copy:' "$W/off.err" || fail "offline read: $(cat "$W/off.log" "$W/off.err")"
-printf '3333\n' | run 300 "$BIN" device vault list "$W/dev3" --long > "$W/offl.log" 2>&1 || fail "offline list"
-printf '3333\nx\n' | run 300 "$BIN" device vault put "$W/dev3" other > "$W/offp.log" 2>&1 && fail "an offline change was made"
+printf '33333333\n' | run 300 "$BIN" device vault list "$W/dev3" --long > "$W/offl.log" 2>&1 || fail "offline list"
+printf '33333333\nx\n' | run 300 "$BIN" device vault put "$W/dev3" other > "$W/offp.log" 2>&1 && fail "an offline change was made"
 echo "offline: the vault reads from the device's verified copy; changes wait for the relay"
 if [ -n "${SEAL:-}" ]; then
   for f in "$W"/cos/root "$W"/cos/cg-*.cfg "$W"/cos/kit-b-* "$W"/cos/kit-half* "$W"/cos/kv-* "$W"/cos/state.cbor; do [ -e "$f" ] || continue; head -c 8 "$f" | grep -q SYMBSEA2 || fail "$f is not sealed"; done

@@ -12,6 +12,8 @@
 # first attempt not confirmed is retried, using the device it made.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# The tests' Argon2id parameters (--fast-kdf) are refused without this.
+export SYMBOLON_TEST_FAST_KDF=1
 BIN="${BIN:-$PWD/target/symbolon}"
 [ -x "$BIN" ] || { echo "build target/symbolon first"; exit 2; }
 W="$(mktemp -d)"
@@ -64,17 +66,17 @@ done
 wait_port "$RP" || fail "relay did not start"
 
 COS=$(run 60 "$BIN" cosigner new "$W/cos" 127.0.0.1 "$RP" "${CA[@]}") || fail "cosigner new"
-DEV=$(printf '2468\n1357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new"
+DEV=$(printf '24682468\n13571357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf "${CA[@]}") || fail "device new"
 run 60 "$BIN" cosigner pair "$W/cos" "$DEV" || fail "cosigner pair"
 runc 3600 "$BIN" cosigner serve "$W/cos" "$W/cosigner.primes" > "$W/cosigner.log" 2>&1 & PIDS+=($!)
 
 echo "inception (key generation with three parties; a minute or two)..."
-printf '2468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
+printf '24682468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
 grep -q '^log ' "$W/init.log" || fail "no log id printed"
-printf '2468\nshared-secret-1\n' | run 300 "$BIN" device vault put "$W/dev" mail > "$W/put.log" 2>&1 || fail "vault put: $(cat "$W/put.log")"
+printf '24682468\nshared-secret-1\n' | run 300 "$BIN" device vault put "$W/dev" mail > "$W/put.log" 2>&1 || fail "vault put: $(cat "$W/put.log")"
 
 # The new device shows its code.
-printf '1111\n\n' | run 1800 "$BIN" device link-new "$W/dev2" --host 127.0.0.1 --unprotected --fast-kdf --primes "$W/dev2.primes" > "$W/linknew.log" 2>&1 & LN=$!
+printf '11111111\n\n' | run 1800 "$BIN" device link-new "$W/dev2" --host 127.0.0.1 --unprotected --fast-kdf --primes "$W/dev2.primes" > "$W/linknew.log" 2>&1 & LN=$!
 for _ in $(seq 100); do grep -q '^link ' "$W/linknew.log" && break; sleep 0.1; done
 LINK=$(sed -n 's/^link //p' "$W/linknew.log")
 case "$LINK" in symbolon://link\?a=127.0.0.1\&p=*\&s=*) ;; *) fail "no code printed: $(cat "$W/linknew.log")" ;; esac
@@ -90,7 +92,7 @@ s.settimeout(15); print(repr(s.recv(100)))
 PY
 # A link-add with the right address but another code's key.
 BAD=$(printf '%s' "$LINK" | sed 's/&s=.*/\&s=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/')
-printf '%s\n2468\ny\n' "$BAD" | run 300 "$BIN" device link-add "$W/dev" > "$W/badadd.log" 2>&1 && fail "link-add with another code's key succeeded"
+printf '%s\n24682468\ny\n' "$BAD" | run 300 "$BIN" device link-add "$W/dev" > "$W/badadd.log" 2>&1 && fail "link-add with another code's key succeeded"
 grep -q "did not answer with this code's key" "$W/badadd.log" || fail "bad key: $(cat "$W/badadd.log")"
 # A wrong PIN on the existing device stops before anything is sent.
 printf '%s\n9999\ny\n' "$LINK" | run 300 "$BIN" device link-add "$W/dev" > "$W/badpin.log" 2>&1 && fail "link-add with a wrong PIN succeeded"
@@ -100,7 +102,7 @@ grep -q "wrong PIN" "$W/badpin.log" || fail "wrong PIN: $(cat "$W/badpin.log")"
 run 30 "$BIN" device link-add "$W/dev" "$LINK" < /dev/null > "$W/argv.log" 2>&1 && fail "link-add took the link on the command line"
 grep -q "on standard input" "$W/argv.log" || fail "link on argv: $(cat "$W/argv.log")"
 PUB=$(printf '%s' "$LINK" | sed 's/a=127.0.0.1/a=8.8.8.8/')
-printf '%s\n2468\ny\n' "$PUB" | run 30 "$BIN" device link-add "$W/dev" > "$W/pub.log" 2>&1 && fail "link-add took a link to a public address"
+printf '%s\n24682468\ny\n' "$PUB" | run 30 "$BIN" device link-add "$W/dev" > "$W/pub.log" 2>&1 && fail "link-add took a link to a public address"
 grep -q "outside the local network" "$W/pub.log" || fail "public link: $(cat "$W/pub.log")"
 [ "$(grep -c 'without this code' "$W/linknew.log")" -ge 2 ] || fail "the new device did not refuse the strangers: $(cat "$W/linknew.log")"
 kill -0 $LN 2>/dev/null || fail "the new device stopped waiting: $(cat "$W/linknew.log")"
@@ -110,7 +112,7 @@ echo "refused: a stranger's offer, another code's key, a wrong PIN, a link on th
 # fingerprint and the person answers no; the new one has made itself,
 # answered, and waits to join until it too is stopped. A retry must use
 # that device again, with its PIN.
-printf '%s\n2468\nn\n' "$LINK" | run 300 "$BIN" device link-add "$W/dev" > "$W/cut.log" 2>&1 && fail "link-add went on without the fingerprint confirmed"
+printf '%s\n24682468\nn\n' "$LINK" | run 300 "$BIN" device link-add "$W/dev" > "$W/cut.log" 2>&1 && fail "link-add went on without the fingerprint confirmed"
 grep -q "not confirmed" "$W/cut.log" || fail "an unconfirmed fingerprint: $(cat "$W/cut.log")"
 for _ in $(seq 300); do grep -q "joining the identity" "$W/linknew.log" && break; sleep 0.1; done
 grep -q "joining the identity" "$W/linknew.log" || fail "the first attempt did not get as far as joining: $(cat "$W/linknew.log")"
@@ -118,22 +120,22 @@ FP1=$(sed -n 's/^fingerprint //p' "$W/linknew.log"); FP2=$(sed -n 's/^fingerprin
 [ -n "$FP1" ] && [ "$FP1" = "$FP2" ] || fail "the two devices show different fingerprints: '$FP1' '$FP2'"
 pkill -f -- "[l]ink-new $W/dev2 " ; wait $LN 2>/dev/null
 [ -s "$W/dev2/config.cbor" ] || fail "the first attempt left no device"
-printf '2222\n\n' | run 120 "$BIN" device link-new "$W/dev2" --host 127.0.0.1 --unprotected --fast-kdf > "$W/retrypin.log" 2>&1 && fail "a retry with another PIN started"
+printf '22222222\n\n' | run 120 "$BIN" device link-new "$W/dev2" --host 127.0.0.1 --unprotected --fast-kdf > "$W/retrypin.log" 2>&1 && fail "a retry with another PIN started"
 grep -q "made by an earlier try: use the PIN chosen then" "$W/retrypin.log" || fail "retry with another PIN: $(cat "$W/retrypin.log")"
-printf '1111\n\n' | run 1800 "$BIN" device link-new "$W/dev2" --host 127.0.0.1 --unprotected --fast-kdf --primes "$W/dev2.primes" > "$W/linknew.log" 2>&1 & LN=$!
+printf '11111111\n\n' | run 1800 "$BIN" device link-new "$W/dev2" --host 127.0.0.1 --unprotected --fast-kdf --primes "$W/dev2.primes" > "$W/linknew.log" 2>&1 & LN=$!
 for _ in $(seq 100); do grep -q '^link ' "$W/linknew.log" && break; sleep 0.1; done
 LINK=$(sed -n 's/^link //p' "$W/linknew.log")
 [ -n "$LINK" ] || fail "no code on the retry: $(cat "$W/linknew.log")"
 echo "a first attempt not confirmed (both devices showed one fingerprint) after the new device made itself; the retry shows a new code (another PIN refused)"
 
 echo "linking (re-share with fresh Paillier keys; a few minutes)..."
-printf '%s\n2468\ny\n' "$LINK" | run 1800 "$BIN" device link-add "$W/dev" --primes "$W/devrs.primes" > "$W/linkadd.log" 2>&1 || fail "link-add: $(tail -5 "$W/linkadd.log")"
+printf '%s\n24682468\ny\n' "$LINK" | run 1800 "$BIN" device link-add "$W/dev" --primes "$W/devrs.primes" > "$W/linkadd.log" 2>&1 || fail "link-add: $(tail -5 "$W/linkadd.log")"
 wait $LN || fail "link-new: $(tail -5 "$W/linknew.log")"
 [ "$(sed -n 's/^fingerprint //p' "$W/linkadd.log")" = "$(sed -n 's/^fingerprint //p' "$W/linknew.log")" ] || fail "the fingerprints differ"
 grep -q "using this device, made by an earlier try, against 127.0.0.1:$RP" "$W/linknew.log" || fail "the retry did not use the device the first attempt made: $(cat "$W/linknew.log")"
 grep -q "BEGIN CERTIFICATE" "$W/dev2/config.cbor" 2>/dev/null || python3 -I -c "import sys; sys.exit(0 if b'BEGIN CERTIFICATE' in open(sys.argv[1],'rb').read() else 1)" "$W/dev2/config.cbor" || fail "the new device did not take the relay's CA"
 run 120 "$BIN" device status "$W/dev2" > "$W/status2.log" 2>&1 || fail "status (second): $(cat "$W/status2.log")"
 grep -q 'epoch 2 parties 4 threshold 2' "$W/status2.log" || fail "status after linking: $(cat "$W/status2.log")"
-[ "$(printf '1111\n' | run 300 "$BIN" device vault get "$W/dev2" mail 2>&1)" = shared-secret-1 ] || fail "the new device cannot read the vault"
+[ "$(printf '11111111\n' | run 300 "$BIN" device vault get "$W/dev2" mail 2>&1)" = shared-secret-1 ] || fail "the new device cannot read the vault"
 echo "linked: the new device took the relay and its CA from the code's exchange, joined (epoch 2, 4 parties) and reads the vault"
 echo "PASS link_e2e"

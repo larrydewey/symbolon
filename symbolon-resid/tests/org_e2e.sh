@@ -9,6 +9,8 @@
 # verifies and shows a tampered event.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# The tests' Argon2id parameters (--fast-kdf) are refused without this.
+export SYMBOLON_TEST_FAST_KDF=1
 BIN="${BIN:-$PWD/target/symbolon}"
 [ -x "$BIN" ] || { echo "build target/symbolon first"; exit 2; }
 # The box's two witnesses outside it listen on this machine's own address
@@ -69,19 +71,19 @@ import json, sys
 j = json.load(open(sys.argv[1]))
 print(j["relay_host"], j["relay_port"], j["cosigner_keys"], *j["witnesses"], j["pair_token"])' "$W/$who.setup.json") || fail "setup $who: $(cat "$W/$who.setup.json")"
     local dev
-    dev=$(printf '2468\n%s\n' "$dpin" | run 120 "$BIN" device new "$W/$who" "$RH" "$RPORT" --unprotected --fast-kdf --ca "$W/box/tls/ca.pem") || fail "device new $who"
+    dev=$(printf '24682468\n%s\n' "$dpin" | run 120 "$BIN" device new "$W/$who" "$RH" "$RPORT" --unprotected --fast-kdf --ca "$W/box/tls/ca.pem") || fail "device new $who"
     curl -sS --cacert "$W/box/tls/ca.pem" -X POST --data "$dev" "$URL/pair?c=$code&t=$TOK" | grep -q '"paired": true' || fail "pair $who"
     # The box starts the person's cosigner once a device has paired.
     for _ in $(seq 60); do pgrep -f "cosigner serve-for $W/box/people/$who/cos" > /dev/null && break; sleep 1; done
-    printf '2468\n' | run 1800 "$BIN" device init "$W/$who" "$COSK" "$W1" "$W2" "$W3" "$W/$who.device.primes" "$W/$who.kit.primes" > "$W/$who.init.log" 2>&1 || fail "device init $who: $(tail -3 "$W/$who.init.log")"
+    printf '24682468\n' | run 1800 "$BIN" device init "$W/$who" "$COSK" "$W1" "$W2" "$W3" "$W/$who.device.primes" "$W/$who.kit.primes" > "$W/$who.init.log" 2>&1 || fail "device init $who: $(tail -3 "$W/$who.init.log")"
 }
 echo "three inceptions against the box (key generation; a few minutes)..."
 person alice "$LA"
 person bob "$LB"
 person carol "$LC"
 A="$W/alice"; B="$W/bob"; C="$W/carol"
-pin() { printf '2468\n' | run 300 "$BIN" "$@"; }
-dpin() { printf '1357\n' | run 300 "$BIN" "$@"; }
+pin() { printf '24682468\n' | run 300 "$BIN" "$@"; }
+dpin() { printf '13571357\n' | run 300 "$BIN" "$@"; }
 
 
 ALOG=$(run 60 "$BIN" device share me "$A" | cut -d' ' -f1)
@@ -118,7 +120,7 @@ echo "roles: members cannot add people; administrators manage people and groups,
 FID=$(pin device org folder new "$B" Eng-secrets "$GID") || fail "folder new"
 pin device share list "$C" > "$W/clist.log" 2>&1 || fail "carol's list: $(cat "$W/clist.log")"
 grep -qx "$FID $(hx Eng-secrets) member 3" "$W/clist.log" || fail "carol's list: $(cat "$W/clist.log")"
-printf '2468\ntext %s\n' "$(hx 'deploy key')" | run 300 "$BIN" device vault set "$C" Deploy note --share "$FID" > "$W/set.log" 2>&1 || fail "carol writes: $(cat "$W/set.log")"
+printf '24682468\ntext %s\n' "$(hx 'deploy key')" | run 300 "$BIN" device vault set "$C" Deploy note --share "$FID" > "$W/set.log" 2>&1 || fail "carol writes: $(cat "$W/set.log")"
 pin device vault show "$A" Deploy --share "$FID" > "$W/ashow.log" 2>&1 || fail "alice reads: $(cat "$W/ashow.log")"
 grep -qx "text $(hx 'deploy key')" "$W/ashow.log" || fail "alice reads: $(cat "$W/ashow.log")"
 pin device share add "$C" "$FID" "$ALOG" X > "$W/gadd.log" 2>&1 && fail "someone added a person to a group folder by hand"
@@ -199,7 +201,7 @@ pin device org join "$C" "$ORG" "$FOUNDER" 0123456789abcdef0123456789abcdef > "$
 pin device org sync "$A" > "$W/isync0.log" 2>&1 || fail "sync after a wrong code: $(cat "$W/isync0.log")"
 grep -q "^joined" "$W/isync0.log" && fail "a wrong code let carol in"
 # The code on standard input ("-"), as the app gives it: not on the command line.
-printf '%s\n2468\n' "$ICODE" | run 300 "$BIN" device org join "$C" "$ORG" "$FOUNDER" - > "$W/ijoin.log" 2>&1 || fail "carol answers the invite: $(cat "$W/ijoin.log")"
+printf '%s\n24682468\n' "$ICODE" | run 300 "$BIN" device org join "$C" "$ORG" "$FOUNDER" - > "$W/ijoin.log" 2>&1 || fail "carol answers the invite: $(cat "$W/ijoin.log")"
 grep -qx "$ORG $(hx Acme) pending" "$W/ijoin.log" || fail "carol answers the invite: $(cat "$W/ijoin.log")"
 pin device org join "$B" "$ORG" "$FOUNDER" "$ICODE" > "$W/ijoin2.log" 2>&1
 pin device org sync "$A" > "$W/isync.log" 2>&1 || fail "sync with an answered invite: $(cat "$W/isync.log")"
@@ -263,7 +265,7 @@ grep -q "short-delay" "$W/recshort.log" || fail "short delay: $(cat "$W/recshort
 pin device org recovery on "$A" 2 3600 "$ALOG,$BLOG" --short-delay > "$W/recon.log" 2>&1 || fail "recovery on: $(cat "$W/recon.log")"
 run 120 "$BIN" device org show "$B" | grep -qx "recovery on 2/2 delay 3600" || fail "recovery on: $(run 120 "$BIN" device org show "$B")"
 WID=$(pin device share new "$B" Work) || fail "bob's work folder"
-printf '2468\ntext %s\n' "$(hx 'q3 plan')" | run 300 "$BIN" device vault set "$B" Plan note --share "$WID" > /dev/null 2>&1 || fail "bob writes his work folder"
+printf '24682468\ntext %s\n' "$(hx 'q3 plan')" | run 300 "$BIN" device vault set "$B" Plan note --share "$WID" > /dev/null 2>&1 || fail "bob writes his work folder"
 pin device org escrow "$B" "$WID" | grep -qx "escrowed $WID 1" || fail "escrow"
 pin device org recover request "$A" "$WID" > "$W/req.log" 2>&1 || fail "request: $(cat "$W/req.log")"
 run 120 "$BIN" device org show "$B" | grep -q "^recovery-request $WID $ALOG " || fail "bob was not told of the request"
@@ -384,7 +386,7 @@ login() {   # DIR ORIGIN -> status of the login
 # The fingerprint the console shows (SHA-256 of the public key, 16 hex digits).
 CFPR=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(bytes.fromhex(sys.argv[1])).hexdigest()[:16])' "$WPUB")
 pin device org console-key "$A" "$CCODE" 0000000000000000 > "$W/ckeybad.log" 2>&1 && fail "a passkey was approved under another fingerprint"
-printf '2468\nn\n' | run 300 "$BIN" device org console-key "$A" "$CCODE" > "$W/ckeyno.log" 2>&1 && fail "a passkey was approved without a yes"
+printf '24682468\nn\n' | run 300 "$BIN" device org console-key "$A" "$CCODE" > "$W/ckeyno.log" 2>&1 && fail "a passkey was approved without a yes"
 pin device org console-key "$A" "$CCODE" "$CFPR" > "$W/ckey.log" 2>&1 || fail "console-key: $(cat "$W/ckey.log")"
 [ "$(login "$A" "https://evil.example")" = 403 ] || fail "an assertion for another origin signed in"
 [ "$(login "$A" "$RELAY")" = 200 ] || fail "console login: $(cat "$W/clogin.json")"
@@ -413,15 +415,15 @@ echo "attestation: only TPM devices attest; requiring it never shuts out the own
 
 # Password rules and the minimum PIN length.
 pin device org policy "$A" password_rules min=12,digit > /dev/null 2>&1 || fail "password rules"
-printf '2468\nsecret %s\n' "$(hx short1)" | run 300 "$BIN" device vault set "$B" Weak secret --share "$FID" > "$W/weak.log" 2>&1 && fail "a password against the rules was saved"
+printf '24682468\nsecret %s\n' "$(hx short1)" | run 300 "$BIN" device vault set "$B" Weak secret --share "$FID" > "$W/weak.log" 2>&1 && fail "a password against the rules was saved"
 grep -q "password rules ask for at least 12 characters" "$W/weak.log" || fail "rules: $(cat "$W/weak.log")"
-printf '2468\nsecret %s\n' "$(hx long-enough-pass-42)" | run 300 "$BIN" device vault set "$B" Strong secret --share "$FID" > "$W/strong.log" 2>&1 || fail "a good password: $(cat "$W/strong.log")"
-pin device org policy "$A" min_pin_len 5 > /dev/null 2>&1 || fail "min_pin_len"
+printf '24682468\nsecret %s\n' "$(hx long-enough-pass-42)" | run 300 "$BIN" device vault set "$B" Strong secret --share "$FID" > "$W/strong.log" 2>&1 || fail "a good password: $(cat "$W/strong.log")"
+pin device org policy "$A" min_pin_len 10 > /dev/null 2>&1 || fail "min_pin_len"
 run 120 "$BIN" device org show "$B" > /dev/null 2>&1
 pin device org sync "$B" > "$W/shortpin.log" 2>&1 && fail "a PIN shorter than the policy was used"
 grep -q "device pin" "$W/shortpin.log" || fail "short PIN: $(cat "$W/shortpin.log")"
-printf '2468\n24680\n' | run 300 "$BIN" device pin "$B" > "$W/bpin.log" 2>&1 || fail "bob's new PIN: $(cat "$W/bpin.log")"
-printf '24680\n' | run 300 "$BIN" device org sync "$B" > "$W/bsync.log" 2>&1 || fail "sync with the new PIN: $(cat "$W/bsync.log")"
-printf '2468\n123\n' | run 300 "$BIN" device pin "$A" > /dev/null 2>&1 && fail "a PIN shorter than 4 was set"
+printf '24682468\n2468024680\n' | run 300 "$BIN" device pin "$B" > "$W/bpin.log" 2>&1 || fail "bob's new PIN: $(cat "$W/bpin.log")"
+printf '2468024680\n' | run 300 "$BIN" device org sync "$B" > "$W/bsync.log" 2>&1 || fail "sync with the new PIN: $(cat "$W/bsync.log")"
+printf '24682468\n1234567\n' | run 300 "$BIN" device pin "$A" > /dev/null 2>&1 && fail "a PIN shorter than 8 was set"
 echo "policy: weak passwords stay out of shared folders; a short PIN is refused until it is changed (device pin)"
 echo "PASS org_e2e"

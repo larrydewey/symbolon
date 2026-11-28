@@ -14,6 +14,8 @@
 # down, alice reads the folder from her device's copy.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# The tests' Argon2id parameters (--fast-kdf) are refused without this.
+export SYMBOLON_TEST_FAST_KDF=1
 BIN="${BIN:-$PWD/target/symbolon}"
 [ -x "$BIN" ] || { echo "build target/symbolon first"; exit 2; }
 # The box's two witnesses outside it listen on this machine's own address
@@ -73,18 +75,18 @@ import json, sys
 j = json.load(open(sys.argv[1]))
 print(j["relay_host"], j["relay_port"], j["cosigner_keys"], *j["witnesses"], j["pair_token"])' "$W/$who.setup.json") || fail "setup $who: $(cat "$W/$who.setup.json")"
     local dev
-    dev=$(printf '2468\n%s\n' "$dpin" | run 120 "$BIN" device new "$W/$who" "$RH" "$RPORT" --unprotected --fast-kdf --ca "$W/box/tls/ca.pem") || fail "device new $who"
+    dev=$(printf '24682468\n%s\n' "$dpin" | run 120 "$BIN" device new "$W/$who" "$RH" "$RPORT" --unprotected --fast-kdf --ca "$W/box/tls/ca.pem") || fail "device new $who"
     curl -sS --cacert "$W/box/tls/ca.pem" -X POST --data "$dev" "$URL/pair?c=$code&t=$TOK" | grep -q '"paired": true' || fail "pair $who"
     # The box starts the person's cosigner once a device has paired.
     for _ in $(seq 60); do pgrep -f "cosigner serve-for $W/box/people/$who/cos" > /dev/null && break; sleep 1; done
-    printf '2468\n' | run 1800 "$BIN" device init "$W/$who" "$COSK" "$W1" "$W2" "$W3" "$W/$who.device.primes" "$W/$who.kit.primes" > "$W/$who.init.log" 2>&1 || fail "device init $who: $(tail -3 "$W/$who.init.log")"
+    printf '24682468\n' | run 1800 "$BIN" device init "$W/$who" "$COSK" "$W1" "$W2" "$W3" "$W/$who.device.primes" "$W/$who.kit.primes" > "$W/$who.init.log" 2>&1 || fail "device init $who: $(tail -3 "$W/$who.init.log")"
 }
 echo "two inceptions against the box (key generation; a few minutes)..."
 person alice "$LA"
-person bob "$LB" 1357
+person bob "$LB" 13571357
 A="$W/alice"; B="$W/bob"
-pin() { printf '2468\n' | run 300 "$BIN" "$@"; }
-dpin() { printf '1357\n' | run 300 "$BIN" "$@"; }
+pin() { printf '24682468\n' | run 300 "$BIN" "$@"; }
+dpin() { printf '13571357\n' | run 300 "$BIN" "$@"; }
 
 # Cards, and finding each other.
 read -r ALOG AFP < <(pin device share card "$A" Alice) || fail "alice card"
@@ -104,7 +106,7 @@ echo "cards: people find each other; fingerprints match each device's own; an al
 # A folder.
 ID=$(pin device share new "$A" Family) || fail "share new"
 [[ "$ID" =~ ^[0-9a-f]{32}$ ]] || fail "share id $ID"
-printf '2468\ntext %s\n' "$(hx 'the code is 4711')" | run 300 "$BIN" device vault set "$A" "Garage" note --share "$ID" > "$W/set1.log" 2>&1 || fail "set in folder: $(cat "$W/set1.log")"
+printf '24682468\ntext %s\n' "$(hx 'the code is 4711')" | run 300 "$BIN" device vault set "$A" "Garage" note --share "$ID" > "$W/set1.log" 2>&1 || fail "set in folder: $(cat "$W/set1.log")"
 pin device share list "$A" > "$W/list1.log" 2>&1 || fail "list: $(cat "$W/list1.log")"
 grep -qx "$ID $(hx Family) owner 1" "$W/list1.log" || fail "alice's list: $(cat "$W/list1.log")"
 pin device share list "$B" > "$W/list2.log" 2>&1 || fail "bob's list: $(cat "$W/list2.log")"
@@ -118,7 +120,7 @@ pin device share list "$B" > "$W/list3.log" 2>&1 || fail "bob's list: $(cat "$W/
 grep -qx "$ID $(hx Family) member 2" "$W/list3.log" || fail "bob's list: $(cat "$W/list3.log")"
 pin device vault show "$B" Garage --share "$ID" > "$W/show.log" 2>&1 || fail "bob show: $(cat "$W/show.log")"
 grep -qx "text $(hx 'the code is 4711')" "$W/show.log" || fail "bob reads: $(cat "$W/show.log")"
-printf '2468\norigin %s\nusername %s\ncurrent %s\n' "$(hx https://tv.example)" "$(hx family)" "$(hx s3cret)" | run 300 "$BIN" device vault set "$B" "TV" login --share "$ID" > "$W/set2.log" 2>&1 || fail "bob writes: $(cat "$W/set2.log")"
+printf '24682468\norigin %s\nusername %s\ncurrent %s\n' "$(hx https://tv.example)" "$(hx family)" "$(hx s3cret)" | run 300 "$BIN" device vault set "$B" "TV" login --share "$ID" > "$W/set2.log" 2>&1 || fail "bob writes: $(cat "$W/set2.log")"
 pin device vault list "$A" --long --share "$ID" > "$W/long.log" 2>&1 || fail "alice list: $(cat "$W/long.log")"
 grep -q "^note $(hx Garage) " "$W/long.log" && grep -q "^login $(hx TV) $(hx https://tv.example) " "$W/long.log" || fail "alice's view: $(cat "$W/long.log")"
 pin device share members "$B" "$ID" > "$W/members.log" 2>&1 || fail "members: $(cat "$W/members.log")"
@@ -128,7 +130,7 @@ grep -q "only the folder's owner" "$W/badadd.log" || fail "bob's add: $(cat "$W/
 echo "members: bob added from his verified log; both read and write; members and fingerprints; bob cannot add"
 
 # Moving items: alice's own item into the folder, bob takes it into his own vault.
-printf '2468\nsecret %s\n' "$(hx r0uter)" | run 300 "$BIN" device vault set "$A" Router secret > "$W/router.log" 2>&1 || fail "router: $(cat "$W/router.log")"
+printf '24682468\nsecret %s\n' "$(hx r0uter)" | run 300 "$BIN" device vault set "$A" Router secret > "$W/router.log" 2>&1 || fail "router: $(cat "$W/router.log")"
 pin device vault move "$A" Router "$ID" > "$W/move1.log" 2>&1 || fail "move in: $(cat "$W/move1.log")"
 pin device vault list "$A" > "$W/own2.log" 2>&1
 grep -qx Router "$W/own2.log" && fail "the moved item stayed in alice's vault"
@@ -157,7 +159,7 @@ dpin device share list "$B" > "$W/dlist.log" 2>&1 || fail "bob's duress list: $(
 dpin device vault show "$B" Garage --share "$ID" > "$W/dshow.log" 2>&1 || fail "bob reads under duress: $(cat "$W/dshow.log")"
 grep -qx "text $(hx 'the code is 4711')" "$W/dshow.log" || fail "under duress: $(cat "$W/dshow.log")"
 dpin device vault list "$B" --share "$ID2" > "$W/dwork.log" 2>&1 && fail "bob read Work under duress"
-printf '1357\ntext %s\n' "$(hx x)" | run 300 "$BIN" device vault set "$B" Note note --share "$ID" > "$W/dset.log" 2>&1 && fail "bob changed the folder under duress"
+printf '13571357\ntext %s\n' "$(hx x)" | run 300 "$BIN" device vault set "$B" Note note --share "$ID" > "$W/dset.log" 2>&1 && fail "bob changed the folder under duress"
 grep -qE "relay refused|cannot reach the relay" "$W/dset.log" || fail "a change under duress: $(cat "$W/dset.log")"
 echo "duress: bob reads the folder he chose under his duress PIN, not the other one, and changes nothing"
 
@@ -179,7 +181,7 @@ pin device vault list "$B" --share "$ID" > "$W/tamper.log" 2>&1 || fail "bob's c
 grep -q "local copy: .*signature does not verify" "$W/tamper.log" || fail "tampered roster: $(cat "$W/tamper.log")"
 cp "$W/roster.v2" "$BLOB/roster-$ID"
 cp "$BLOB/coll-$ID" "$W/coll.saved"
-printf '2468\nsecret %s\n' "$(hx x)" | run 300 "$BIN" device vault set "$A" own secret > "$W/ownset.log" 2>&1 || fail "alice's own item: $(cat "$W/ownset.log")"
+printf '24682468\nsecret %s\n' "$(hx x)" | run 300 "$BIN" device vault set "$A" own secret > "$W/ownset.log" 2>&1 || fail "alice's own item: $(cat "$W/ownset.log")"
 rs copy "$BLOB/vault-$ALOG" "$BLOB/coll-$ID" || fail "alice has no vault blob"
 pin device vault list "$B" --share "$ID" > "$W/swap.log" 2>&1 || fail "bob's copy: $(cat "$W/swap.log")"
 grep -q "local copy: .*another vault" "$W/swap.log" || fail "swapped items: $(cat "$W/swap.log")"
@@ -218,7 +220,7 @@ pin device vault show "$A" TV --share "$ID" > "$W/off.log" 2>"$W/off.err" || fai
 grep -qx "current $(hx s3cret)" "$W/off.log" && grep -q "local copy:" "$W/off.err" || fail "offline read: $(cat "$W/off.log" "$W/off.err")"
 pin device share list "$A" > "$W/offlist.log" 2>"$W/offlist.err" || fail "offline list: $(cat "$W/offlist.err")"
 grep -qx "$ID $(hx Family) owner 1" "$W/offlist.log" && grep -q "local copy:" "$W/offlist.err" || fail "offline list: $(cat "$W/offlist.log" "$W/offlist.err")"
-printf '2468\ntext %s\n' "$(hx x)" | run 300 "$BIN" device vault set "$A" Off note --share "$ID" > "$W/offset.log" 2>&1 && fail "a change offline"
+printf '24682468\ntext %s\n' "$(hx x)" | run 300 "$BIN" device vault set "$A" Off note --share "$ID" > "$W/offset.log" 2>&1 && fail "a change offline"
 ( setsid "$BIN" home serve "$W/box" --passphrase-file "$W/pass" > "$W/serve2.log" 2>&1 & )
 for p in 0 1 2; do wait_port $((BASE + p)) || fail "port $((BASE + p)) did not open again"; done
 for _ in $(seq 60); do pgrep -f "cosigner serve-for $W/box/people/alice/cos" > /dev/null && break; sleep 1; done

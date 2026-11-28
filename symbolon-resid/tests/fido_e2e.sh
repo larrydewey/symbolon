@@ -11,6 +11,8 @@
 #   removing the last key returns the device to the PIN alone.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# The tests' Argon2id parameters (--fast-kdf) are refused without this.
+export SYMBOLON_TEST_FAST_KDF=1
 BIN="${BIN:-$PWD/target/symbolon}"
 [ -x "$BIN" ] || { echo "build target/symbolon first"; exit 2; }
 python3 -I -c "import fido2, cryptography" 2>/dev/null || { echo "SKIP fido_e2e: python-fido2 or cryptography missing"; exit 0; }
@@ -54,11 +56,11 @@ done
 wait_port "$RP" || fail "relay did not start"
 
 COS=$(run 60 "$BIN" cosigner new "$W/cos" 127.0.0.1 "$RP") || fail "cosigner new"
-DEV=$(printf '2468\n1357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new"
+DEV=$(printf '24682468\n13571357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new"
 run 60 "$BIN" cosigner pair "$W/cos" "$DEV" || fail "cosigner pair"
 runc 3600 "$BIN" cosigner serve "$W/cos" "$W/cosigner.primes" > "$W/cosigner.log" 2>&1 & PIDS+=($!)
 echo "inception (key generation with three parties; a minute or two)..."
-printf '2468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
+printf '24682468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
 
 
 # --- the authenticator --------------------------------------------------
@@ -68,13 +70,13 @@ export SYMBOLON_FIDO_SOCKET="$W/fido/ctap.sock"
 python3 -I tests/fido/authenticator.py "$SYMBOLON_FIDO_SOCKET" "$W/fido" > "$W/fido.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 50); do [ -S "$SYMBOLON_FIDO_SOCKET" ] && break; sleep 0.1; done
 present() { printf '%s\n' "$@" > "$W/fido/present"; }
-put() { printf '2468\n%s\n' "$2" | run 300 "$BIN" device vault put "$W/dev" "$1" > "$W/put.log" 2>&1; }
-get() { printf '2468\n' | run 300 "$BIN" device vault get "$W/dev" "$1" 2> "$W/get.err"; }
+put() { printf '24682468\n%s\n' "$2" | run 300 "$BIN" device vault put "$W/dev" "$1" > "$W/put.log" 2>&1; }
+get() { printf '24682468\n' | run 300 "$BIN" device vault get "$W/dev" "$1" 2> "$W/get.err"; }
 
 put before secret-0 || fail "vault put before any key: $(cat "$W/put.log")"
-printf '2468\n' | run 300 "$BIN" device key add "$W/dev" main > "$W/add.log" 2>&1 || fail "key add: $(cat "$W/add.log") $(tail -3 "$W/fido/log")"
-[ "$(printf '2468\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep -v "^fills ")" = "$(printf main | od -v -An -tx1 | tr -d ' \n')" ] || fail "key list"
-[ "$(printf '1357\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep -v "^fills ")" = "$(printf main | od -v -An -tx1 | tr -d ' \n')" ] || fail "key list under the duress PIN"
+printf '24682468\n' | run 300 "$BIN" device key add "$W/dev" main > "$W/add.log" 2>&1 || fail "key add: $(cat "$W/add.log") $(tail -3 "$W/fido/log")"
+[ "$(printf '24682468\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep -v "^fills ")" = "$(printf main | od -v -An -tx1 | tr -d ' \n')" ] || fail "key list"
+[ "$(printf '13571357\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep -v "^fills ")" = "$(printf main | od -v -An -tx1 | tr -d ' \n')" ] || fail "key list under the duress PIN"
 run 30 "$BIN" device key list "$W/dev" > /dev/null 2>&1 && fail "the key list was shown without the PIN"
 [ "$(stat -c %s "$W/dev/profile_a")" = 20737 ] && [ "$(stat -c %s "$W/dev/profile_b")" = 20737 ] && [ ! -e "$W/dev/security-keys" ] || fail "the profile files are not of format 2"
 grep -q main "$W/dev/profile_a" "$W/dev/profile_b" && fail "a key's name is readable in the profile files"
@@ -96,14 +98,14 @@ echo badsig > "$W/fido/mode"
 get before > /dev/null && fail "opened with a wrong assertion signature"
 grep -q "signature does not verify" "$W/get.err" || fail "badsig: $(cat "$W/get.err")"
 echo ok > "$W/fido/mode"
-printf '1111\n' | run 300 "$BIN" device vault get "$W/dev" before > /dev/null 2>&1 && fail "opened with a wrong PIN and the key"
+printf '11111111\n' | run 300 "$BIN" device vault get "$W/dev" before > /dev/null 2>&1 && fail "opened with a wrong PIN and the key"
 echo "refused: another key, no key, no touch, a wrong signature, a wrong PIN"
 
 # Fills (SPEC 22.7): opening for a fill, the key signs over the request
 # (SYMBOLON_FILL) instead of a random challenge, and the fill record keeps
 # the assertion, which checks out against the key's public key.
 REQ='fill login https://mail.example https://mail.example current-password,username'
-printf '2468\n' | SYMBOLON_FILL="$REQ" run 300 "$BIN" device vault list "$W/dev" > "$W/fill.log" 2>&1 || fail "a fill's vault list: $(cat "$W/fill.log")"
+printf '24682468\n' | SYMBOLON_FILL="$REQ" run 300 "$BIN" device vault list "$W/dev" > "$W/fill.log" 2>&1 || fail "a fill's vault list: $(cat "$W/fill.log")"
 [ "$(grep -c '^fill ' "$W/dev/fill-record")" = 1 ] || fail "no fill record: $(cat "$W/dev/fill-record" 2>&1)"
 python3 -I - "$W/dev/fill-record" "$W/fido/main.json" "$REQ" <<'PY' || fail "the fill record does not check out"
 import sys, hashlib
@@ -126,8 +128,8 @@ get before > /dev/null || fail "plain get: $(cat "$W/get.err")"
 echo "a fill: the key signed over the request, and the record checks out against the key"
 
 present main backup; echo backup > "$W/fido/target"
-printf '2468\n' | run 300 "$BIN" device key add "$W/dev" backup > "$W/add2.log" 2>&1 || fail "add backup: $(cat "$W/add2.log")"
-printf '2468\n' | run 300 "$BIN" device key remove "$W/dev" main > "$W/rm.log" 2>&1 || fail "remove main: $(cat "$W/rm.log")"
+printf '24682468\n' | run 300 "$BIN" device key add "$W/dev" backup > "$W/add2.log" 2>&1 || fail "add backup: $(cat "$W/add2.log")"
+printf '24682468\n' | run 300 "$BIN" device key remove "$W/dev" main > "$W/rm.log" 2>&1 || fail "remove main: $(cat "$W/rm.log")"
 present backup
 [ "$(get after)" = secret-1 ] || fail "the backup key alone: $(cat "$W/get.err")"
 present main
@@ -135,27 +137,27 @@ get after > /dev/null && fail "the removed key still opens it"
 echo "a backup key added and the first removed: only the backup opens it"
 
 present backup
-printf '2468\n' | run 300 "$BIN" device key remove "$W/dev" backup > "$W/rm2.log" 2>&1 || fail "remove the last key: $(cat "$W/rm2.log")"
-[ -z "$(printf '2468\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep -v "^fills ")" ] || fail "the list is not empty after the last key"
+printf '24682468\n' | run 300 "$BIN" device key remove "$W/dev" backup > "$W/rm2.log" 2>&1 || fail "remove the last key: $(cat "$W/rm2.log")"
+[ -z "$(printf '24682468\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep -v "^fills ")" ] || fail "the list is not empty after the last key"
 present
 [ "$(get after)" = secret-1 ] || fail "PIN alone after removing every key: $(cat "$W/get.err")"
 echo "the last key removed: the PIN alone opens the device again"
 # "keys" (SPEC 22.7 item 2): with no key enrolled, a fill is refused before
 # the PIN is asked; a plain opening still works; "any" lets fills through.
-printf '2468\n' | run 300 "$BIN" device key fills "$W/dev" keys > "$W/pol.log" 2>&1 || fail "key fills keys: $(cat "$W/pol.log")"
+printf '24682468\n' | run 300 "$BIN" device key fills "$W/dev" keys > "$W/pol.log" 2>&1 || fail "key fills keys: $(cat "$W/pol.log")"
 grep -q "fills nothing until one is" "$W/pol.log" || fail "policy message: $(cat "$W/pol.log")"
-printf '2468\n' | SYMBOLON_FILL="$REQ" run 300 "$BIN" device vault list "$W/dev" > "$W/pfill.log" 2>&1 && fail "a fill without a key went through under keys"
+printf '24682468\n' | SYMBOLON_FILL="$REQ" run 300 "$BIN" device vault list "$W/dev" > "$W/pfill.log" 2>&1 && fail "a fill without a key went through under keys"
 grep -q "fills only with a security key" "$W/pfill.log" || fail "policy refusal: $(cat "$W/pfill.log")"
 [ "$(get after)" = secret-1 ] || fail "a plain opening under keys: $(cat "$W/get.err")"
-printf '1111\n' | run 300 "$BIN" device key fills "$W/dev" any > /dev/null 2>&1 && fail "the policy changed with a wrong PIN"
-printf '2468\n' | run 300 "$BIN" device key fills "$W/dev" any > /dev/null 2>&1 || fail "key fills any"
-printf '2468\n' | SYMBOLON_FILL="$REQ" run 300 "$BIN" device vault list "$W/dev" > /dev/null 2>&1 || fail "a fill under any"
+printf '11111111\n' | run 300 "$BIN" device key fills "$W/dev" any > /dev/null 2>&1 && fail "the policy changed with a wrong PIN"
+printf '24682468\n' | run 300 "$BIN" device key fills "$W/dev" any > /dev/null 2>&1 || fail "key fills any"
+printf '24682468\n' | SYMBOLON_FILL="$REQ" run 300 "$BIN" device vault list "$W/dev" > /dev/null 2>&1 || fail "a fill under any"
 # Under the duress PIN the change is acted: its list shows it, the file
 # (the real profile's policy) stays byte for byte.
 POL=$(od -An -tx1 "$W/dev/fill-policy")
-printf '1357\n' | run 300 "$BIN" device key fills "$W/dev" keys > /dev/null 2>&1 || fail "key fills keys under the duress PIN"
+printf '13571357\n' | run 300 "$BIN" device key fills "$W/dev" keys > /dev/null 2>&1 || fail "key fills keys under the duress PIN"
 [ "$(od -An -tx1 "$W/dev/fill-policy")" = "$POL" ] || fail "the duress PIN changed the device's fill policy"
-[ "$(printf '1357\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep '^fills ')" = "fills keys" ] || fail "the duress change does not show"
-[ "$(printf '2468\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep '^fills ')" = "fills any" ] || fail "the real profile's policy changed"
+[ "$(printf '13571357\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep '^fills ')" = "fills keys" ] || fail "the duress change does not show"
+[ "$(printf '24682468\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep '^fills ')" = "fills any" ] || fail "the real profile's policy changed"
 echo "fills need a key when set so (refused with none enrolled); a wrong PIN changes nothing; a duress change shows there only"
 echo "PASS fido_e2e"

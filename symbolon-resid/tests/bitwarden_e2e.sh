@@ -12,6 +12,8 @@
 # Skipped (not failed) without Docker or the vaultwarden/server image.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# The tests' Argon2id parameters (--fast-kdf) are refused without this.
+export SYMBOLON_TEST_FAST_KDF=1
 BIN="${BIN:-$PWD/target/symbolon}"
 [ -x "$BIN" ] || { echo "build target/symbolon first"; exit 2; }
 command -v docker > /dev/null && docker image inspect vaultwarden/server:latest > /dev/null 2>&1 || { echo "SKIP bitwarden_e2e: no Docker or no vaultwarden/server image (docker pull vaultwarden/server)"; exit 0; }
@@ -65,11 +67,11 @@ for i in 1 2 3; do
 done
 wait_port "$RP" || fail "relay did not start"
 COS=$(run 60 "$BIN" cosigner new "$W/cos" 127.0.0.1 "$RP") || fail "cosigner new"
-DEV=$(printf '2468\n1357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new"
+DEV=$(printf '24682468\n13571357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new"
 run 60 "$BIN" cosigner pair "$W/cos" "$DEV" || fail "cosigner pair"
 runc 3600 "$BIN" cosigner serve "$W/cos" "$W/cosigner.primes" >> "$W/cosigner.log" 2>&1 & PIDS+=($!)
 echo "inception (a minute or two)..."
-printf '2468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
+printf '24682468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
 
 conv() { run 900 python3 tests/bw_converse.py "$W/want.json" "$1" "$2" -- "$BIN" device vault signin-bitwarden "$W/dev" "$URL" "${@:3}"; }
 
@@ -87,9 +89,9 @@ grep -q '^warn .*did not' "$W/alice-dry.log" && fail "alice: something did not d
 echo "alice: preview of 8 items (folder, collection, item key, passkey; the trash left behind)"
 
 # ── Alice: import ──────────────────────────────────────────────────────
-conv alice 2468 > "$W/alice.log" 2>&1 || fail "alice import: $(cat "$W/alice.log")"
+conv alice 24682468 > "$W/alice.log" 2>&1 || fail "alice import: $(cat "$W/alice.log")"
 grep -q '^vault version' "$W/alice.log" || fail "alice import published nothing: $(cat "$W/alice.log")"
-show() { printf '2468\n' | run 300 "$BIN" device vault show "$W/dev" "$1" 2>&1; }
+show() { printf '24682468\n' | run 300 "$BIN" device vault show "$W/dev" "$1" 2>&1; }
 field() { show "$1" | awk -v f="$2" '$1 == f {print $2}'; }
 [ "$(field bank current)" = "$(hx s3cret-bank)" ] || fail "bank's password: $(show bank)"
 [ "$(field bank username)" = "$(hx alice)" ] || fail "bank's username: $(show bank)"

@@ -19,6 +19,8 @@
 #   refresh from the vault, and deleting the CA.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# The tests' Argon2id parameters (--fast-kdf) are refused without this.
+export SYMBOLON_TEST_FAST_KDF=1
 BIN="${BIN:-$PWD/target/symbolon}"
 [ -x "$BIN" ] || { echo "build target/symbolon first"; exit 2; }
 command -v sshd >/dev/null && command -v ssh-keygen >/dev/null || { echo "SKIP ssh_e2e: no OpenSSH"; exit 0; }
@@ -62,32 +64,32 @@ done
 wait_port "$RP" || fail "relay did not start"
 
 COS=$(run 60 "$BIN" cosigner new "$W/cos" 127.0.0.1 "$RP") || fail "cosigner new"
-DEV=$(printf '2468\n1357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new"
+DEV=$(printf '24682468\n13571357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new"
 run 60 "$BIN" cosigner pair "$W/cos" "$DEV" || fail "cosigner pair"
 runc 3600 "$BIN" cosigner serve "$W/cos" "$W/cosigner.primes" > "$W/cosigner.log" 2>&1 & PIDS+=($!)
 echo "inception (key generation with three parties; a minute or two)..."
-printf '2468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
+printf '24682468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
 
 
 # --- keys --------------------------------------------------------------
 ssh-keygen -q -t ed25519 -N '' -C ed@test -f "$W/k_ed" || fail "ssh-keygen ed25519"
 ssh-keygen -q -t ecdsa -b 256 -N '' -C p256@test -f "$W/k_p256" || fail "ssh-keygen ecdsa"
-printf '2468\n' | run 300 "$BIN" device ssh import "$W/dev" ed "$W/k_ed" > "$W/imp_ed.log" 2>&1 || fail "import ed25519: $(cat "$W/imp_ed.log")"
-printf '2468\n' | run 300 "$BIN" device ssh import "$W/dev" p256 "$W/k_p256" > "$W/imp_p256.log" 2>&1 || fail "import ecdsa: $(cat "$W/imp_p256.log")"
+printf '24682468\n' | run 300 "$BIN" device ssh import "$W/dev" ed "$W/k_ed" > "$W/imp_ed.log" 2>&1 || fail "import ed25519: $(cat "$W/imp_ed.log")"
+printf '24682468\n' | run 300 "$BIN" device ssh import "$W/dev" p256 "$W/k_p256" > "$W/imp_p256.log" 2>&1 || fail "import ecdsa: $(cat "$W/imp_p256.log")"
 ssh-keygen -q -t rsa -b 3072 -N '' -C rsa@test -f "$W/k_rsa" || fail "ssh-keygen rsa"
-printf '2468\n' | run 300 "$BIN" device ssh import "$W/dev" rsa "$W/k_rsa" > "$W/imp_rsa.log" 2>&1 || fail "import rsa: $(cat "$W/imp_rsa.log")"
-printf '2468\n' | run 300 "$BIN" device ssh new "$W/dev" quorum > "$W/new.log" 2>&1 || fail "ssh new: $(cat "$W/new.log")"
+printf '24682468\n' | run 300 "$BIN" device ssh import "$W/dev" rsa "$W/k_rsa" > "$W/imp_rsa.log" 2>&1 || fail "import rsa: $(cat "$W/imp_rsa.log")"
+printf '24682468\n' | run 300 "$BIN" device ssh new "$W/dev" quorum > "$W/new.log" 2>&1 || fail "ssh new: $(cat "$W/new.log")"
 grep "^ecdsa-sha2-nistp256 " "$W/new.log" > "$W/k_quorum.pub"
 grep -q '^ecdsa-sha2-nistp256 ' "$W/k_quorum.pub" || fail "threshold key line: $(cat "$W/new.log")"
 ssh-keygen -q -t ed25519 -N '' -f "$W/k_other"
 cut -d' ' -f1,2 "$W/k_ed.pub" > "$W/want_ed"
-printf '2468\n' | run 60 "$BIN" device ssh import "$W/dev" enc "$W/nonexistent" > /dev/null 2>&1 && fail "imported a missing file"
+printf '24682468\n' | run 60 "$BIN" device ssh import "$W/dev" enc "$W/nonexistent" > /dev/null 2>&1 && fail "imported a missing file"
 ssh-keygen -q -t ecdsa -b 384 -N 'secret phrase' -C enc@test -f "$W/k_enc"
-printf '2468\n' | run 60 "$BIN" device ssh import "$W/dev" enc "$W/k_enc" > "$W/imp_enc.log" 2>&1 && fail "imported a passphrase key without the passphrase"
+printf '24682468\n' | run 60 "$BIN" device ssh import "$W/dev" enc "$W/k_enc" > "$W/imp_enc.log" 2>&1 && fail "imported a passphrase key without the passphrase"
 grep -q "passphrase" "$W/imp_enc.log" || fail "passphrase message: $(cat "$W/imp_enc.log")"
-printf '2468\nwrong phrase\n' | run 300 "$BIN" device ssh import "$W/dev" enc "$W/k_enc" > "$W/imp_enc.log" 2>&1 && fail "imported with a wrong passphrase"
+printf '24682468\nwrong phrase\n' | run 300 "$BIN" device ssh import "$W/dev" enc "$W/k_enc" > "$W/imp_enc.log" 2>&1 && fail "imported with a wrong passphrase"
 grep -q "wrong passphrase" "$W/imp_enc.log" || fail "wrong passphrase message: $(cat "$W/imp_enc.log")"
-printf '2468\nsecret phrase\n' | run 300 "$BIN" device ssh import "$W/dev" enc "$W/k_enc" > "$W/imp_enc.log" 2>&1 || fail "import with the passphrase: $(cat "$W/imp_enc.log")"
+printf '24682468\nsecret phrase\n' | run 300 "$BIN" device ssh import "$W/dev" enc "$W/k_enc" > "$W/imp_enc.log" 2>&1 || fail "import with the passphrase: $(cat "$W/imp_enc.log")"
 echo "keys: ed25519 and ECDSA imported, an ECDSA P-384 key opened with its passphrase (bcrypt, aes256-ctr), an RSA-3072 key, a threshold key made"
 
 # --- agent -------------------------------------------------------------
@@ -156,7 +158,7 @@ echo "sshd: logged in with each key; the window was shown the user and the serve
 
 # --- the certificate authority (SPEC 16.1.2) ------------------------------
 ME=$(id -un)
-printf '2468\n' | run 300 "$BIN" device ssh ca-new "$W/dev" myca > "$W/ca.log" 2>&1 || fail "ca-new: $(cat "$W/ca.log")"
+printf '24682468\n' | run 300 "$BIN" device ssh ca-new "$W/dev" myca > "$W/ca.log" 2>&1 || fail "ca-new: $(cat "$W/ca.log")"
 grep "^ecdsa-sha2-nistp256 " "$W/ca.log" > "$W/ca.pub"
 grep -q '^ecdsa-sha2-nistp256 ' "$W/ca.pub" || fail "CA line: $(cat "$W/ca.log")"
 CAB=$(cut -d' ' -f2 "$W/ca.pub")
@@ -167,20 +169,20 @@ run 30 "$BIN" device ssh list "$W/dev" > "$W/keys" || fail "device ssh list"
 grep -qF "$CAB" "$W/keys" && fail "the CA is listed with the keys"
 [ "$(wc -l < "$W/keys")" -eq 5 ] || fail "device ssh list changed: $(cat "$W/keys")"
 ssh-add -L | grep -qF "$CAB" && fail "the agent offers the CA"
-printf '2468\n' | run 60 "$BIN" device ssh ca-new "$W/dev" quorum > /dev/null 2>&1 && fail "a CA took a key's name"
-printf '2468\n' | run 60 "$BIN" device ssh new "$W/dev" myca > /dev/null 2>&1 && fail "a key took the CA's name"
-printf '2468\n64617461\n' | run 300 "$BIN" device ssh sign "$W/dev" myca > "$W/casign.log" 2>&1 && fail "the CA signed data"
+printf '24682468\n' | run 60 "$BIN" device ssh ca-new "$W/dev" quorum > /dev/null 2>&1 && fail "a CA took a key's name"
+printf '24682468\n' | run 60 "$BIN" device ssh new "$W/dev" myca > /dev/null 2>&1 && fail "a key took the CA's name"
+printf '24682468\n64617461\n' | run 300 "$BIN" device ssh sign "$W/dev" myca > "$W/casign.log" 2>&1 && fail "the CA signed data"
 grep -q "signs only certificates" "$W/casign.log" || fail "the CA's refusal: $(cat "$W/casign.log")"
 for bad in "" "--principal a,b" "--principal $ME --days 400" "--principal $ME --days 0" "--bogus x" "--principal"; do
-    printf '2468\n' | run 60 "$BIN" device ssh certify "$W/dev" quorum myca $bad > "$W/bad.log" 2>&1 && fail "certified with '$bad'"
+    printf '24682468\n' | run 60 "$BIN" device ssh certify "$W/dev" quorum myca $bad > "$W/bad.log" 2>&1 && fail "certified with '$bad'"
 done
-printf '2468\n' | run 300 "$BIN" device ssh certify "$W/dev" myca myca --principal "$ME" > /dev/null 2>&1 && fail "certified the CA itself"
-printf '2468\n' | run 300 "$BIN" device ssh certify "$W/dev" quorum p256 --principal "$ME" > "$W/bad.log" 2>&1 && fail "a key acted as a CA"
+printf '24682468\n' | run 300 "$BIN" device ssh certify "$W/dev" myca myca --principal "$ME" > /dev/null 2>&1 && fail "certified the CA itself"
+printf '24682468\n' | run 300 "$BIN" device ssh certify "$W/dev" quorum p256 --principal "$ME" > "$W/bad.log" 2>&1 && fail "a key acted as a CA"
 grep -q "not a certificate authority" "$W/bad.log" || fail "a key as CA: $(cat "$W/bad.log")"
 echo "CA: made by the quorum, listed apart, not offered by the agent, signs no data; bad options refused"
 
 for k in quorum ed rsa; do
-    printf '2468\n' | run 600 "$BIN" device ssh certify "$W/dev" "$k" myca --principal "$ME" --principal deploy --days 7 > "$W/cert_$k.log" 2>&1 || fail "certify $k: $(cat "$W/cert_$k.log")"
+    printf '24682468\n' | run 600 "$BIN" device ssh certify "$W/dev" "$k" myca --principal "$ME" --principal deploy --days 7 > "$W/cert_$k.log" 2>&1 || fail "certify $k: $(cat "$W/cert_$k.log")"
     grep -- '-cert-v01@openssh.com ' "$W/cert_$k.log" | tail -1 > "$W/k_$k-cert.pub"
     ssh-keygen -L -f "$W/k_$k-cert.pub" > "$W/cert_$k.txt" 2>&1 || fail "ssh-keygen -L does not read the $k certificate: $(cat "$W/cert_$k.txt") $(cat "$W/cert_$k.log")"
     grep -q "cert-v01@openssh.com user certificate" "$W/cert_$k.txt" || fail "$k: not a user certificate: $(cat "$W/cert_$k.txt")"
@@ -265,13 +267,13 @@ cp "$W/ssh-certs.saved" "$W/dev/ssh-certs"
 echo "expired: not offered"
 
 # Renewal by hand, with what the vault remembers.
-printf '2468\n' | run 600 "$BIN" device ssh renew "$W/dev" ed > "$W/renew.log" 2>&1 || fail "renew: $(cat "$W/renew.log")"
+printf '24682468\n' | run 600 "$BIN" device ssh renew "$W/dev" ed > "$W/renew.log" 2>&1 || fail "renew: $(cat "$W/renew.log")"
 grep -- '-cert-v01@openssh.com ' "$W/renew.log" | tail -1 > "$W/k_ed-cert2.pub"
 [ "$(cut -d' ' -f2 "$W/k_ed-cert2.pub")" != "$(cut -d' ' -f2 "$W/k_ed-cert.pub")" ] || fail "renew gave the same certificate"
 ssh-keygen -L -f "$W/k_ed-cert2.pub" > "$W/cert_ed2.txt" 2>&1 && grep -qE '^[[:space:]]+deploy$' "$W/cert_ed2.txt" && grep -q "Signing CA: ECDSA $CAFP" "$W/cert_ed2.txt" || fail "the renewed certificate: $(cat "$W/cert_ed2.txt")"
 ssh-add -L > "$W/listed3"
 grep -qF "$(cut -d' ' -f2 "$W/k_ed-cert2.pub")" "$W/listed3" && ! grep -qF "$(cut -d' ' -f2 "$W/k_ed-cert.pub")" "$W/listed3" || fail "the agent does not offer the renewed certificate"
-printf '2468\n' | run 300 "$BIN" device ssh renew "$W/dev" p256 > "$W/renew.log" 2>&1 && fail "renewed a key with no certificate"
+printf '24682468\n' | run 300 "$BIN" device ssh renew "$W/dev" p256 > "$W/renew.log" 2>&1 && fail "renewed a key with no certificate"
 grep -q "no certificate to renew" "$W/renew.log" || fail "renew without a certificate: $(cat "$W/renew.log")"
 echo "renew: a new certificate with the same CA and principals, offered in place of the old"
 
@@ -287,13 +289,13 @@ echo "after a signature: the key's certificate is back in this device's list fro
 for f in ssh-keys ssh-cas; do sort "$W/dev/$f" > "$W/$f.before"; done
 sort "$W/ssh-certs.saved" > "$W/ssh-certs.before"
 rm -f "$W/dev/ssh-keys" "$W/dev/ssh-cas" "$W/dev/ssh-certs"
-printf '2468\n' | run 600 "$BIN" device ssh refresh "$W/dev" > "$W/refresh.log" 2>&1 || fail "refresh: $(cat "$W/refresh.log")"
+printf '24682468\n' | run 600 "$BIN" device ssh refresh "$W/dev" > "$W/refresh.log" 2>&1 || fail "refresh: $(cat "$W/refresh.log")"
 grep -q "5 keys, 1 certificate authorities, 3 certificates" "$W/refresh.log" || fail "refresh: $(cat "$W/refresh.log")"
 for f in ssh-keys ssh-cas ssh-certs; do sort "$W/dev/$f" | cmp -s - "$W/$f.before" || fail "refresh rebuilt $f differently: $(diff <(sort "$W/dev/$f") "$W/$f.before")"; done
 echo "refresh: the keys, the CA and the certificates rebuilt from the vault"
 
 # Deleting the CA drops its certificates here.
-printf '2468\n' | run 300 "$BIN" device ssh delete "$W/dev" myca > "$W/delca.log" 2>&1 || fail "delete the CA: $(cat "$W/delca.log")"
+printf '24682468\n' | run 300 "$BIN" device ssh delete "$W/dev" myca > "$W/delca.log" 2>&1 || fail "delete the CA: $(cat "$W/delca.log")"
 [ -z "$(run 30 "$BIN" device ssh cas "$W/dev")" ] && [ -z "$(run 30 "$BIN" device ssh certs "$W/dev")" ] || fail "the CA or its certificates are still listed"
 [ "$(ssh-add -L | wc -l)" -eq 5 ] || fail "after the CA was deleted: $(ssh-add -L)"
 OUT=$(run 600 ssh -F none -p "$SSHD_PORT" -i "$W/k_ed.pub" -o IdentitiesOnly=yes -o IdentityAgent="$SOCK" -o UserKnownHostsFile="$W/known_hosts" -o BatchMode=yes "$ME@127.0.0.1" echo plain 2> "$W/ssh_plain2.log")

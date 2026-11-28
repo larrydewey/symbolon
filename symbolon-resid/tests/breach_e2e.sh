@@ -12,6 +12,8 @@
 # with the system's roots (only 5-digit prefixes of these test passwords go).
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# The tests' Argon2id parameters (--fast-kdf) are refused without this.
+export SYMBOLON_TEST_FAST_KDF=1
 BIN="${BIN:-$PWD/target/symbolon}"
 [ -x "$BIN" ] || { echo "build target/symbolon first"; exit 2; }
 command -v openssl >/dev/null || { echo "SKIP breach_e2e: no openssl"; exit 0; }
@@ -48,13 +50,13 @@ for i in 1 2 3; do
 done
 wait_port "$RP" || fail "relay did not start"
 COS=$(run 60 "$BIN" cosigner new "$W/cos" 127.0.0.1 "$RP") || fail "cosigner new"
-DEV=$(printf '2468\n1357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new"
+DEV=$(printf '24682468\n13571357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new"
 run 60 "$BIN" cosigner pair "$W/cos" "$DEV" || fail "cosigner pair"
 runc 3600 "$BIN" cosigner serve "$W/cos" "$W/cosigner.primes" > "$W/cosigner.log" 2>&1 & PIDS+=($!)
 echo "inception (key generation with three parties; a minute or two)..."
-printf '2468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
+printf '24682468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
 
-login() { printf '2468\n%s\n' "$3" | run 300 "$BIN" device vault login "$W/dev" "$1" "$2" ada > "$W/login-$1.log" 2>&1 || fail "vault login $1: $(cat "$W/login-$1.log")"; }
+login() { printf '24682468\n%s\n' "$3" | run 300 "$BIN" device vault login "$W/dev" "$1" "$2" ada > "$W/login-$1.log" 2>&1 || fail "vault login $1: $(cat "$W/login-$1.log")"; }
 login mail https://mail.example password
 login bank https://bank.example 'Tr0ub4dor&3'
 login shop https://shop.example 'kX9!vR2#qL7@wN4$'
@@ -70,7 +72,7 @@ BP=$(port)
 python3 -I tests/breach/range.py "$BP" "$W/srv.pem" "$W/srv.key" "$W/queries.log" password 'Tr0ub4dor&3' > "$W/range.log" 2>&1 & PIDS+=($!)
 wait_port "$BP" || fail "range service did not start"
 
-breach() { printf '2468\n' | SYMBOLON_BREACH_URL="https://127.0.0.1:$BP" SYMBOLON_BREACH_CA="$1" run 300 "$BIN" device vault breach "$W/dev"; }
+breach() { printf '24682468\n' | SYMBOLON_BREACH_URL="https://127.0.0.1:$BP" SYMBOLON_BREACH_CA="$1" run 300 "$BIN" device vault breach "$W/dev"; }
 OUT=$(breach "$W/ca.pem" 2>&1) || fail "breach: $OUT"
 hexname() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
 echo "$OUT" | grep -qx "breached $(hexname mail) 9659365" || fail "mail not reported: $OUT"
@@ -88,7 +90,7 @@ echo "$OUT" | grep -q "breach check" || fail "untrusted: $OUT"
 echo "an untrusted service fails the check"
 
 if [ -n "${LIVE:-}" ]; then
-  OUT=$(printf '2468\n' | run 300 "$BIN" device vault breach "$W/dev" 2>&1) || fail "live: $OUT"
+  OUT=$(printf '24682468\n' | run 300 "$BIN" device vault breach "$W/dev" 2>&1) || fail "live: $OUT"
   echo "$OUT" | grep -q "^breached $(hexname mail) [0-9]" || fail "live: mail not reported: $OUT"
   echo "$OUT" | grep -q "^breached $(hexname bank) [0-9]" || fail "live: bank not reported: $OUT"
   echo "$OUT" | grep -q "breached $(hexname shop)" && fail "live: the random password reported: $OUT"
@@ -107,7 +109,7 @@ for f in sorted(os.listdir(sys.argv[1])):
 open(sys.argv[2], 'w').write('\n'.join(out) + '\n')
 PY
   NS=$(awk '$1 == "nameserver" { print "nameserver " $2 }' /etc/resolv.conf)
-  OUT=$(printf '2468\n' | SYMBOLON_BREACH_CA="$W/roots.pem" RESID_RESOLV_CONF="$NS" run 300 "$BIN" device vault breach "$W/dev" 2>&1) || fail "live, Android-style: $OUT"
+  OUT=$(printf '24682468\n' | SYMBOLON_BREACH_CA="$W/roots.pem" RESID_RESOLV_CONF="$NS" run 300 "$BIN" device vault breach "$W/dev" 2>&1) || fail "live, Android-style: $OUT"
   echo "$OUT" | grep -qx "checked 3 breached 2" || fail "live, Android-style tally: $OUT"
   echo "live: the same with a gathered bundle of $(grep -c 'BEGIN CERTIFICATE' "$W/roots.pem") roots and RESID_RESOLV_CONF"
 fi

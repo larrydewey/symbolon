@@ -7,6 +7,8 @@
 # PIN sign and the vault. `device forget` removes the TPM keys at the end.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# The tests' Argon2id parameters (--fast-kdf) are refused without this.
+export SYMBOLON_TEST_FAST_KDF=1
 BIN="${BIN:-$PWD/target/symbolon}"
 [ -x "$BIN" ] || { echo "build target/symbolon first"; exit 2; }
 [ -r /dev/tpmrm0 ] && [ -w /dev/tpmrm0 ] || { echo "SKIP tpm_e2e: no access to /dev/tpmrm0 (join the tss group)"; exit 0; }
@@ -49,25 +51,25 @@ wait_port "$RP" || fail "relay did not start"
 COS=$(run 60 "$BIN" cosigner new "$W/cos" 127.0.0.1 "$RP") || fail "cosigner new"
 # One TPM holds one Symbolon device: on a machine whose TPM has a real
 # device's keys, `device new` refuses (and nothing here touches them).
-DEV=$(printf '2468\n1357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --fast-kdf 2> "$W/new.err") || {
+DEV=$(printf '24682468\n13571357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --fast-kdf 2> "$W/new.err") || {
   grep -q "already holds another Symbolon device" "$W/new.err" && { rm -rf "$W/dev"; echo "SKIP tpm_e2e: this TPM holds a real Symbolon device's keys"; exit 0; }
   fail "device new (TPM): $(cat "$W/new.err")"; }
 run 60 "$BIN" cosigner pair "$W/cos" "$DEV" || fail "cosigner pair"
 runc 3600 "$BIN" cosigner serve "$W/cos" "$W/cosigner.primes" > "$W/cosigner.log" 2>&1 & PIDS+=($!)
 
 echo "inception (key generation with three parties; a minute or two)..."
-printf '2468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
+printf '24682468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
 grep -q '^log ' "$W/init.log" || fail "no log id printed"
 grep -q 'RECOVERY KIT' "$W/init.log" || fail "no kit printed"
 run 120 "$BIN" device status "$W/dev" > "$W/status.log" 2>&1 || fail "status"
 grep -q 'head sequence 0 epoch 1 parties 3 threshold 2' "$W/status.log" || fail "status: $(cat "$W/status.log")"
 grep -q 'profile TPM' "$W/status.log" || fail "status: not the TPM profile"
-printf '2468\n' | run 300 "$BIN" device register "$W/dev" login.example.com > "$W/reg.log" 2>&1 || fail "register"
+printf '24682468\n' | run 300 "$BIN" device register "$W/dev" login.example.com > "$W/reg.log" 2>&1 || fail "register"
 CID=$(awk '/^credential-id/ {print $2}' "$W/reg.log"); PUB=$(awk '/^public-key/ {print $2}' "$W/reg.log")
 [ ${#CID} -eq 64 ] && [ ${#PUB} -eq 130 ] || fail "register output"
 MSG=$(python3 -c 'import hashlib; print(hashlib.sha256(b"authenticatorData||clientDataHash").hexdigest())')
 
-printf '2468\n' | run 600 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > "$W/sign.log" 2>&1 || fail "sign"
+printf '24682468\n' | run 600 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > "$W/sign.log" 2>&1 || fail "sign"
 SIG=$(tail -1 "$W/sign.log")
 python3 - "$PUB" "$MSG" "$SIG" <<'EOF' || fail "signature does not verify in OpenSSL"
 import sys
@@ -78,10 +80,10 @@ k = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), pub)
 k.verify(utils.encode_dss_signature(int.from_bytes(sig[:32], 'big'), int.from_bytes(sig[32:], 'big')), msg, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
 print("signature verifies under the credential's key (OpenSSL)")
 EOF
-printf '2468\n' | run 300 "$BIN" device register "$W/dev" login2.example.com --duress > "$W/reg2.log" 2>&1 || fail "register --duress"
+printf '24682468\n' | run 300 "$BIN" device register "$W/dev" login2.example.com --duress > "$W/reg2.log" 2>&1 || fail "register --duress"
 CID2=$(awk '/^credential-id/ {print $2}' "$W/reg2.log"); PUB2=$(awk '/^public-key/ {print $2}' "$W/reg2.log")
 MSGD=$(python3 -c 'import hashlib; print(hashlib.sha256(b"under duress").hexdigest())')
-printf '1357\n' | run 600 "$BIN" device sign "$W/dev" login2.example.com "$CID2" "$MSGD" > "$W/dsign.log" 2>&1 || fail "duress sign: $(tail -2 "$W/dsign.log")"
+printf '13571357\n' | run 600 "$BIN" device sign "$W/dev" login2.example.com "$CID2" "$MSGD" > "$W/dsign.log" 2>&1 || fail "duress sign: $(tail -2 "$W/dsign.log")"
 python3 - "$PUB2" "$MSGD" "$(tail -1 "$W/dsign.log")" <<'PY' || fail "the duress signature does not verify"
 import sys
 from cryptography.hazmat.primitives import hashes
@@ -92,25 +94,25 @@ PY
 echo "duress PIN signs its subset through the TPM unlock keys"
 printf '9999\n' | run 300 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > "$W/badpin.log" 2>&1 && fail "a wrong PIN signed"
 grep -q 'wrong PIN' "$W/badpin.log" || fail "wrong PIN: $(cat "$W/badpin.log")"
-printf '2468\n' | run 300 "$BIN" device sign "$W/dev" evil.example.net "$CID" "$MSG" > "$W/otherrp.log" 2>&1 && fail "another RP's request signed"
+printf '24682468\n' | run 300 "$BIN" device sign "$W/dev" evil.example.net "$CID" "$MSG" > "$W/otherrp.log" 2>&1 && fail "another RP's request signed"
 grep -q 'not for this relying party' "$W/otherrp.log" || fail "other RP: $(cat "$W/otherrp.log")"
 echo "wrong PIN and other relying party refused"
-printf '2468\nhunter2\n' | run 300 "$BIN" device vault put "$W/dev" mail > "$W/v1.log" 2>&1 || fail "vault put"
-[ "$(printf '2468\n' | run 300 "$BIN" device vault get "$W/dev" mail 2>&1)" = "hunter2" ] || fail "vault get"
+printf '24682468\nhunter2\n' | run 300 "$BIN" device vault put "$W/dev" mail > "$W/v1.log" 2>&1 || fail "vault put"
+[ "$(printf '24682468\n' | run 300 "$BIN" device vault get "$W/dev" mail 2>&1)" = "hunter2" ] || fail "vault get"
 echo "vault: put/get under the TPM-held device key"
 # Platform attestation of the device key (SPEC 29.5), the whole exchange
 # against this machine's TPM: evidence, an administrator's challenge, the
 # TPM's answer, the verification. Resid's verifier needs a current CRL for
 # every certificate of the EK chain; a TPM maker that publishes none for its
 # intermediate gets a stale refusal, which is the expected result there.
-read -r ORG FOUNDER < <(printf '2468\n' | run 300 "$BIN" device org new "$W/dev" Solo) || fail "org new"
-printf '2468\n' | run 300 "$BIN" device org attest "$W/dev" > "$W/att1.log" 2>&1 || fail "attest evidence: $(cat "$W/att1.log")"
+read -r ORG FOUNDER < <(printf '24682468\n' | run 300 "$BIN" device org new "$W/dev" Solo) || fail "org new"
+printf '24682468\n' | run 300 "$BIN" device org attest "$W/dev" > "$W/att1.log" 2>&1 || fail "attest evidence: $(cat "$W/att1.log")"
 grep -q "evidence sent" "$W/att1.log" || fail "attest: $(cat "$W/att1.log")"
-printf '2468\n' | run 600 "$BIN" device org sync "$W/dev" > "$W/async1.log" 2>&1 || fail "sync with evidence: $(cat "$W/async1.log")"
+printf '24682468\n' | run 600 "$BIN" device org sync "$W/dev" > "$W/async1.log" 2>&1 || fail "sync with evidence: $(cat "$W/async1.log")"
 grep -q "^challenged " "$W/async1.log" || fail "no challenge: $(cat "$W/async1.log")"
-printf '2468\n' | run 300 "$BIN" device org attest "$W/dev" > "$W/att2.log" 2>&1 || fail "attest answer: $(cat "$W/att2.log")"
+printf '24682468\n' | run 300 "$BIN" device org attest "$W/dev" > "$W/att2.log" 2>&1 || fail "attest answer: $(cat "$W/att2.log")"
 grep -q "^answered" "$W/att2.log" || fail "attest answer: $(cat "$W/att2.log")"
-printf '2468\n' | run 600 "$BIN" device org sync "$W/dev" > "$W/async2.log" 2>&1 || fail "sync with an answer: $(cat "$W/async2.log")"
+printf '24682468\n' | run 600 "$BIN" device org sync "$W/dev" > "$W/async2.log" 2>&1 || fail "sync with an answer: $(cat "$W/async2.log")"
 if grep -q "^attested " "$W/async2.log"; then
     echo "attestation: the TPM's EK chains to its maker's root, the AK is in it, the device key is fixed to it: attested"
 else
@@ -120,15 +122,15 @@ fi
 
 # A new PIN (TPM2_ObjectChangeAuth on the real unlock key, moved to a free
 # handle; the device key's authValue is from the DEK and stays).
-printf '2468\n1357\n' | run 300 "$BIN" device pin "$W/dev" > "$W/pin0.log" 2>&1 && fail "the new PIN was the duress PIN"
-printf '2468\n86420\n' | run 300 "$BIN" device pin "$W/dev" > "$W/pin.log" 2>&1 || fail "PIN change: $(cat "$W/pin.log")"
-printf '86420\n' | run 300 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > "$W/sign3.log" 2>&1 || fail "sign with the new PIN: $(tail -2 "$W/sign3.log")"
-[ "$(printf '86420\n' | run 300 "$BIN" device vault get "$W/dev" mail 2>&1)" = "hunter2" ] || fail "vault under the new PIN"
-printf '1357\n' | run 600 "$BIN" device sign "$W/dev" login2.example.com "$CID2" "$MSGD" > /dev/null 2>&1 || fail "the duress PIN after the change"
+printf '24682468\n13571357\n' | run 300 "$BIN" device pin "$W/dev" > "$W/pin0.log" 2>&1 && fail "the new PIN was the duress PIN"
+printf '24682468\n86428642\n' | run 300 "$BIN" device pin "$W/dev" > "$W/pin.log" 2>&1 || fail "PIN change: $(cat "$W/pin.log")"
+printf '86428642\n' | run 300 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > "$W/sign3.log" 2>&1 || fail "sign with the new PIN: $(tail -2 "$W/sign3.log")"
+[ "$(printf '86428642\n' | run 300 "$BIN" device vault get "$W/dev" mail 2>&1)" = "hunter2" ] || fail "vault under the new PIN"
+printf '13571357\n' | run 600 "$BIN" device sign "$W/dev" login2.example.com "$CID2" "$MSGD" > /dev/null 2>&1 || fail "the duress PIN after the change"
 # The duress PIN changed under itself (SPEC 14.2): the duress unlock key
 # takes the new one, the real PIN and device key stay.
-printf '1357\n97531\n' | run 300 "$BIN" device pin "$W/dev" > "$W/dpin.log" 2>&1 || fail "duress PIN change: $(cat "$W/dpin.log")"
-printf '97531\n' | run 600 "$BIN" device sign "$W/dev" login2.example.com "$CID2" "$MSGD" > /dev/null 2>&1 || fail "the new duress PIN"
-printf '86420\n' | run 300 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > /dev/null 2>&1 || fail "the PIN after the duress PIN change"
+printf '13571357\n97539753\n' | run 300 "$BIN" device pin "$W/dev" > "$W/dpin.log" 2>&1 || fail "duress PIN change: $(cat "$W/dpin.log")"
+printf '97539753\n' | run 600 "$BIN" device sign "$W/dev" login2.example.com "$CID2" "$MSGD" > /dev/null 2>&1 || fail "the new duress PIN"
+printf '86428642\n' | run 300 "$BIN" device sign "$W/dev" login.example.com "$CID" "$MSG" > /dev/null 2>&1 || fail "the PIN after the duress PIN change"
 echo "PIN change: the TPM keys take the new PIN, the duress PIN stays (the old PIN's refusal is checked in cli_e2e: a wrong try here counts toward the TPM's lockout)"
 echo "PASS tpm_e2e"

@@ -9,6 +9,8 @@
 # duress device cannot end it; the other device can, and that sends "ended".
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# The tests' Argon2id parameters (--fast-kdf) are refused without this.
+export SYMBOLON_TEST_FAST_KDF=1
 BIN="${BIN:-$PWD/target/symbolon}"
 [ -x "$BIN" ] || { echo "build target/symbolon first"; exit 2; }
 W="$(mktemp -d)"
@@ -63,15 +65,15 @@ for i in 1 2 3; do
 done
 wait_port "$RP" || fail "relay did not start"
 COS=$(run 60 "$BIN" cosigner new "$COSD" 127.0.0.1 "$RP") || fail "cosigner new"
-DEV=$(printf '2468\n1357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new"
+DEV=$(printf '24682468\n13571357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new"
 run 60 "$BIN" cosigner pair "$COSD" "$DEV" || fail "cosigner pair"
 runc 3600 "$BIN" cosigner serve "$COSD" "$W/cosigner.primes" >> "$W/cosigner.log" 2>&1 & PIDS+=($!)
 echo "inception (a minute or two)..."
-printf '2468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
-DEV2=$(printf '1111\n\n' | run 120 "$BIN" device new "$W/dev2" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new (second)"
-printf '1111\n' | run 1800 "$BIN" device join "$W/dev2" "$DEV" "$W/dev2.primes" > "$W/join.log" 2>&1 & JP=$!
+printf '24682468\n' | run 1800 "$BIN" device init "$W/dev" "$COS" "${WS[0]}" "${WS[1]}" "${WS[2]}" "$W/device.primes" "$W/kit.primes" > "$W/init.log" 2>&1 || fail "device init"
+DEV2=$(printf '11111111\n\n' | run 120 "$BIN" device new "$W/dev2" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new (second)"
+printf '11111111\n' | run 1800 "$BIN" device join "$W/dev2" "$DEV" "$W/dev2.primes" > "$W/join.log" 2>&1 & JP=$!
 echo "enrollment of a second device (a minute or two)..."
-printf '2468\n' | run 1800 "$BIN" device enroll "$W/dev" "$DEV2" "$W/devrs.primes" > "$W/enroll.log" 2>&1 || fail "enroll"
+printf '24682468\n' | run 1800 "$BIN" device enroll "$W/dev" "$DEV2" "$W/devrs.primes" > "$W/enroll.log" 2>&1 || fail "enroll"
 wait $JP || fail "join"
 
 # ── The box's channels and Larry's contacts ────────────────────────────
@@ -81,23 +83,23 @@ H smtp_host localhost; H smtp_port "$SP"; H smtp_user user; H smtp_pass secret; 
 H sms_url "https://localhost:$HP/sms"; H sms_auth "Basic dGVzdDp0ZXN0"; H sms_body 'To={to}&From=%2B15550000&Body={text}'
 H threnody "$W/threnody"
 run 30 "$BIN" home alerts "$BOX" > "$W/conf.log" 2>&1; grep -qx 'smtp_pass (set)' "$W/conf.log" || fail "home alerts shows: $(cat "$W/conf.log")"
-printf '2468\nperson %s\ncontact %s 1 %s %s - %s\ncontact %s 0 - - %s -\n\n' "$(hx Larry)" "$(hx Ann)" "$(hx ann@example.com)" "$(hx +15551234567)" "$(hx THRFP123)" "$(hx Me)" "$(hx larry)" \
+printf '24682468\nperson %s\ncontact %s 1 %s %s - %s\ncontact %s 0 - - %s -\n\n' "$(hx Larry)" "$(hx Ann)" "$(hx ann@example.com)" "$(hx +15551234567)" "$(hx THRFP123)" "$(hx Me)" "$(hx larry)" \
   | run 300 "$BIN" device alerts set "$W/dev" > "$W/set.log" 2>&1 || fail "alerts set: $(cat "$W/set.log")"
 grep -q "^contact $(hx Ann) 1 $(hx ann@example.com) " "$W/set.log" && grep -qx "duress none" "$W/set.log" || fail "alerts set: $(cat "$W/set.log")"
 TOPIC=$(awk -v a="$(hx Ann)" '$1 == "contact" && $2 == a {print $8}' "$W/set.log")
 [ ${#TOPIC} -gt 8 ] || fail "no ntfy topic: $(cat "$W/set.log")"
-printf '2468\n' | run 300 "$BIN" device alerts register "$W/dev" > "$W/reg.log" 2>&1 || fail "register: $(cat "$W/reg.log")"
+printf '24682468\n' | run 300 "$BIN" device alerts register "$W/dev" > "$W/reg.log" 2>&1 || fail "register: $(cat "$W/reg.log")"
 echo "settings: the box's channels, two contacts, the household alert key"
 
 # ── A normal unlock sends nothing ──────────────────────────────────────
-printf '2468\n' | run 300 "$BIN" device beacon "$W/dev" --location 407608000,-1118910000,30,240 > "$W/b1.log" 2>&1 || fail "beacon: $(cat "$W/b1.log")"
+printf '24682468\n' | run 300 "$BIN" device beacon "$W/dev" --location 407608000,-1118910000,30,240 > "$W/b1.log" 2>&1 || fail "beacon: $(cat "$W/b1.log")"
 sleep 12
 [ -z "$(ls "$W/sink" | grep -v '^$')" ] || fail "a normal unlock sent something: $(ls "$W/sink")"
-printf '2468\n' | run 300 "$BIN" device alerts "$W/dev" | grep -qx "duress none" || fail "a normal beacon opened a window"
+printf '24682468\n' | run 300 "$BIN" device alerts "$W/dev" | grep -qx "duress none" || fail "a normal beacon opened a window"
 echo "normal unlock: nothing sent"
 
 # ── A duress unlock ────────────────────────────────────────────────────
-printf '1357\n' | run 300 "$BIN" device beacon "$W/dev" --location 407608000,-1118910000,30,240 > "$W/b2.log" 2>&1 || fail "duress beacon: $(cat "$W/b2.log")"
+printf '13571357\n' | run 300 "$BIN" device beacon "$W/dev" --location 407608000,-1118910000,30,240 > "$W/b2.log" 2>&1 || fail "duress beacon: $(cat "$W/b2.log")"
 [ "$(cat "$W/b1.log")" = "$(cat "$W/b2.log")" ] || fail "the duress beacon's output differs from a normal one's"
 wait_for ntfy 1 && wait_for mail 1 && wait_for sms 1 || fail "the alert did not reach every channel: $(ls "$W/sink")"
 N=$(cat "$W/sink"/ntfy-*); M=$(cat "$W/sink"/mail-*); S=$(cat "$W/sink"/sms-*)
@@ -113,19 +115,19 @@ run 120 "$BIN" device alerts inbox "$W/dev" | grep -q "^alert " && fail "the inb
 echo "duress unlock: one alert on ntfy, email, SMS, Threnody and the household inbox, with the location"
 
 # ── During the window ──────────────────────────────────────────────────
-printf '1111\n' | run 300 "$BIN" device alerts "$W/dev2" > "$W/st.log" 2>&1 || fail "status: $(cat "$W/st.log")"
+printf '11111111\n' | run 300 "$BIN" device alerts "$W/dev2" > "$W/st.log" 2>&1 || fail "status: $(cat "$W/st.log")"
 grep -q "^duress open " "$W/st.log" || fail "status during duress: $(cat "$W/st.log")"
-printf '1111\nperson %s\n\n' "$(hx Mallory)" | run 300 "$BIN" device alerts set "$W/dev2" > "$W/set2.log" 2>&1 && fail "settings changed during a duress window"
-printf '1357\n' | run 300 "$BIN" device alerts "$W/dev" > "$W/dsh.log" 2>&1 || fail "alerts under the duress PIN: $(cat "$W/dsh.log")"
+printf '11111111\nperson %s\n\n' "$(hx Mallory)" | run 300 "$BIN" device alerts set "$W/dev2" > "$W/set2.log" 2>&1 && fail "settings changed during a duress window"
+printf '13571357\n' | run 300 "$BIN" device alerts "$W/dev" > "$W/dsh.log" 2>&1 || fail "alerts under the duress PIN: $(cat "$W/dsh.log")"
 grep -q "^contact " "$W/dsh.log" && fail "the duress profile showed the contacts"
-printf '2468\n' | run 300 "$BIN" device duress end "$W/dev" > "$W/end1.log" 2>&1 && fail "the duress device ended its own window"
+printf '24682468\n' | run 300 "$BIN" device duress end "$W/dev" > "$W/end1.log" 2>&1 && fail "the duress device ended its own window"
 echo "during the window: settings locked, hidden under the duress PIN; the duress device cannot end it"
 
 # ── Ended from the other device ────────────────────────────────────────
-printf '1111\n' | run 300 "$BIN" device duress end "$W/dev2" > "$W/end2.log" 2>&1 || fail "duress end: $(cat "$W/end2.log")"
+printf '11111111\n' | run 300 "$BIN" device duress end "$W/dev2" > "$W/end2.log" 2>&1 || fail "duress end: $(cat "$W/end2.log")"
 grep -qx ended "$W/end2.log" || fail "duress end: $(cat "$W/end2.log")"
 wait_for ntfy 2 && wait_for mail 2 && wait_for sms 2 || fail "the end did not reach every channel: $(ls "$W/sink")"
 cat "$W/sink"/ntfy-* | grep -q "Larry's duress alert ended at .* (ended from another of their devices)" || fail "ntfy end: $(cat "$W/sink"/ntfy-*)"
-printf '1111\n' | run 300 "$BIN" device alerts "$W/dev2" | grep -qx "duress none" || fail "the window is still open"
+printf '11111111\n' | run 300 "$BIN" device alerts "$W/dev2" | grep -qx "duress none" || fail "the window is still open"
 echo "ended from the other device: everyone told"
 echo "PASS duress_alert_e2e"
