@@ -395,8 +395,12 @@ Int order_then_done(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped
 // TPM (SPEC 9.1, D-9): the unlock order, under which each PIN asks its own
 // unlock key first, so that an unlock costs the TPM's lockout nothing. It
 // needs both PINs: the duress PIN is checked against the duress profile's
-// key, which the real profile's list names (no wrong-key try), and without
-// one (an empty line) the device must have none.
+// key alone, which the real profile's list names, so the real key is never
+// tried with it; a mistyped duress PIN is one counted try of that key (as
+// a wrong PIN's first try is), under the lockout cap. The update runs
+// under the real PIN only (the duress PIN is refused before this, as for
+// every step of the update), so the count says nothing a PIN would not.
+// Without a duress PIN (an empty line) the device must have none.
 @requires(filesystem, network, device, declassify, clock, provision, environment)
 pub Result(Int, Str) order_update(Str dir, DeviceConfig c, Unlocked u, Str dpin, Bool dropped) {
     if (c.unprotected || on_keystore(c) || unlock_order(dir, c).len() == 16) { return Ok(0); }

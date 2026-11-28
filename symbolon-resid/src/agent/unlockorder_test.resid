@@ -148,25 +148,43 @@ Int refused_at(Dev d, List(Int) n, Int c, Int max, Int left) {
 @requires(declassify)
 test "the agent stops before the TPM's lockout, and says how long to wait" {
     Dev d = new_dev(true);
-    // A limit of 32 (a common default): the agent's last failure leaves the
-    // count at 30, two short of the lockout, under either order.
+    // A limit of 32 (a common default): the second key is asked up to a
+    // count of 29, the first up to 30, so no failure of the agent's puts
+    // the TPM in lockout, under either order.
     expect(da_ceiling(32)).toBe(29);
-    expect(refused_at(d, d.n, 0, 32, 100)).toBe(30);
-    expect(refused_at(d, [], 0, 32, 100)).toBe(30);
-    // From an odd count the second key is not asked at the ceiling's edge.
+    expect(da_first_ceiling(32)).toBe(30);
+    expect(refused_at(d, d.n, 0, 32, 100)).toBe(31);
+    expect(refused_at(d, [], 0, 32, 100)).toBe(31);
+    // From an odd count the second key is not asked past its ceiling.
     expect(refused_at(d, d.n, 1, 32, 100)).toBe(30);
     Turn edge = unlock_once(d.k, random_secret(32), d.n, 29, 32);
     expect(edge.failures).toBe(1);
     expect(edge.refused == "").toBeFalse();
-    // Refused: no try reaches the TPM, and the wait is the TPM's.
-    Turn t = unlock_once(d.k, d.real, d.n, 30, 32);
-    expect(t.opened).toBeFalse();
-    expect(t.failures).toBe(0);
+    // Past the second key's ceiling both PINs still open at no cost: a
+    // count pushed up by another program does not keep them out.
+    Turn r30 = unlock_once(d.k, d.real, d.n, 30, 32);
+    Turn u30 = unlock_once(d.k, d.dur, d.n, 30, 32);
+    expect(r30.opened && u30.opened).toBeTrue();
+    expect(r30.failures + u30.failures).toBe(0);
+    expect(r30.refused + u30.refused).toBe("");
+    // A wrong PIN there costs the first key's count, then the wait.
+    Turn w30 = unlock_once(d.k, random_secret(32), d.n, 30, 32);
+    expect(w30.failures).toBe(1);
+    expect(w30.refused).toBe("too many wrong PINs; wait 20 minutes (this computer's security chip limits PIN tries)");
+    // A PIN set outside the order needs the second key: the same wait.
+    List(Secret(UInt(8))) p = other_pin(d.n, d.real_on_a);
+    Keys k2 = Keys {.a = if (d.real_on_a) { p } else { d.dur }, .b = if (d.real_on_a) { d.dur } else { p }};
+    Turn m30 = unlock_once(k2, p, d.n, 30, 32);
+    expect(m30.opened).toBeFalse();
+    expect(m30.refused).toBe(w30.refused);
+    // One short of the lockout: refused before any try, under either PIN.
+    Turn t = unlock_once(d.k, d.real, d.n, 31, 32);
+    Turn v = unlock_once(d.k, d.dur, d.n, 31, 32);
+    expect(t.opened || v.opened).toBeFalse();
+    expect(t.failures + v.failures).toBe(0);
     expect(t.refused).toBe("too many wrong PINs; wait 10 minutes (this computer's security chip limits PIN tries)");
+    expect(v.refused).toBe(t.refused);
     expect(da_refusal(da_at(31, 32))).toBe("too many wrong PINs; wait 20 minutes (this computer's security chip limits PIN tries)");
-    // At the ceiling the correct PIN still opens (it costs nothing).
-    Turn ok = unlock_once(d.k, d.real, d.n, 29, 32);
-    expect(ok.opened).toBeTrue();
 }
 
 @requires(declassify)

@@ -877,10 +877,16 @@ keys in a random order, the second after the first refuses, until
 
 Before each try of an unlock key the agent reads the TPM's own count,
 limit and interval (TPM_PT_LOCKOUT_COUNTER, TPM_PT_MAX_AUTH_FAIL,
-TPM_PT_LOCKOUT_INTERVAL) and makes no try whose failure would leave the
-TPM fewer than two failures short of its lockout (one, on a TPM that
-allows fewer than four), unless the count is 0; it says "too many wrong
-PINs; wait N minutes" instead, N from the TPM's interval. The count is
+TPM_PT_LOCKOUT_INTERVAL). It asks the key the PIN names (where a correct
+PIN costs nothing) while a failure would not put the TPM in lockout, and
+the other key only while a failure would leave the TPM at least two
+failures short of it (one, on a TPM that allows fewer than four); a
+count of 0 always allows a try. Otherwise it says "too many wrong PINs;
+wait N minutes", N from the TPM's interval. Both limits depend on the
+count alone, never on the PIN, so they read the same under either PIN;
+a count pushed up by another program keeps a correct PIN out only once
+one more failure would lock the TPM. A mistyped duress PIN given to
+`device security-update` is one counted try of the duress key. The count is
 the TPM's: no file of the device's can reset it, it counts every
 program's failures, and the TPM forgives them by itself, so the refusal
 ends and cannot keep the principal out for good. A TPM that forgives

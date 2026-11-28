@@ -29,11 +29,18 @@
 // counts failed authorizations (TPM_PT_LOCKOUT_COUNTER), forgives one every
 // TPM_PT_LOCKOUT_INTERVAL seconds, and refuses every authorization while
 // the count is at TPM_PT_MAX_AUTH_FAIL. The agent reads the TPM's own
-// count before each try and does not try when a failure would bring the
-// TPM within da_margin() of its limit (except at a count of 0, so that a
-// TPM with a tiny limit still opens): it says "too many wrong PINs" and
-// how long to wait instead. The count is the TPM's, kept where no file
-// can reset it and counting every program's failures; nothing is written.
+// count before each try. The first try (the key the PIN names: a correct
+// PIN costs nothing there) is made while a failure would not put the TPM
+// in lockout (da_first_ceiling); the second, which a correct PIN under
+// the order never needs, only while a failure would leave the TPM
+// da_margin() + 1 short of it (da_ceiling). A count of 0 always allows a
+// try, so that a TPM with a tiny limit still opens. Otherwise the agent
+// says "too many wrong PINs" and how long to wait. So a count pushed up
+// by another program keeps a correct PIN out only once one more failure
+// would lock the TPM, as the TPM itself would. Both limits depend on the
+// count alone, never on the PIN or its profile. The count is the TPM's,
+// kept where no file can reset it and counting every program's failures;
+// nothing is written.
 
 import "sha256g.resid";
 import "crypto.resid";
@@ -121,13 +128,22 @@ pub Int da_margin(Int max) { return if (max >= 4) { 1 } else { 0 }; }
 // a try, so that no TPM refuses for good (the count falls to 0 by itself).
 pub Int da_ceiling(Int max) { Int c = max - 2 - da_margin(max); return if (c > 0) { c } else { 0 }; }
 
+// The highest count at which the first key is still asked: a failure then
+// leaves the TPM one short of its lockout.
+pub Int da_first_ceiling(Int max) { Int c = max - 2; return if (c > 0) { c } else { 0 }; }
+
 // "" when the agent may try; otherwise why not and how long to wait.
 // Unknown counts, and a TPM that forgives nothing by time (interval 0:
 // its lockout is off, or only its owner clears it), are not refused: a
 // refusal there would never end.
-pub Str da_refusal(DaState d) {
-    if (!d.known || d.interval <= 0 || d.counter <= da_ceiling(d.max)) { return ""; }
-    Int secs = (d.counter - da_ceiling(d.max)) * d.interval;
+pub Str da_refusal(DaState d) { return refusal_above(d, da_ceiling(d.max)); }
+
+// The same for the first key's try (da_first_ceiling).
+pub Str da_first_refusal(DaState d) { return refusal_above(d, da_first_ceiling(d.max)); }
+
+Str refusal_above(DaState d, Int ceiling) {
+    if (!d.known || d.interval <= 0 || d.counter <= ceiling) { return ""; }
+    Int secs = (d.counter - ceiling) * d.interval;
     Int mins = (secs + 59) / 60;
     return f"too many wrong PINs; wait {if (mins > 1) { mins } else { 1 }} minutes (this computer's security chip limits PIN tries)";
 }
@@ -140,10 +156,11 @@ pub type Tried = { List(Secret(UInt(8))) out; Int tries; Str refused; };
 
 // The unlock keys asked in turn: first tpm_unlock_a when `a_first`, then,
 // when `both` and the first refused, the other. Before each try the TPM's
-// lockout state (`da`, given the tries made so far) is checked; a TPM in
+// lockout state (`da`, given the tries made so far) is checked, the first
+// against da_first_ceiling, the second against da_ceiling; a TPM in
 // lockout ends the tries with the same refusal.
 pub Tried try_keys(Bool a_first, Bool both, DaState closure(Int) da, Result(List(Secret(UInt(8))), TpmError) closure(Bool) hmac) {
-    Str r1 = da_refusal(da(0));
+    Str r1 = da_first_refusal(da(0));
     if (str_len(r1) > 0) { return tried_none(0, r1); }
     Result(List(Secret(UInt(8))), TpmError) h1 = hmac(a_first);
     Tried t1 = tried_of(h1, 1, da);

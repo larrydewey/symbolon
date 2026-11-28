@@ -8,12 +8,14 @@
 #
 # Checks, reading the TPM's lockout count (TPM_PT_LOCKOUT_COUNTER) after
 # each step: correct unlocks under the PIN and the duress PIN cost nothing,
-# with and without a duress PIN; a wrong PIN costs two counts (both keys); a PIN change
-# costs nothing and takes only a PIN that asks the profile's own key (the
-# other profile's PIN is refused, under either PIN, with the same words);
-# wrong PINs stop at a count two short of the lockout, with "too many wrong
-# PINs; wait N minutes"; a device made before the order (no unlock-order)
-# is due a security update, which writes the order.
+# with and without a duress PIN; a wrong PIN costs two counts (both keys);
+# a PIN change costs nothing and takes only a PIN that asks the profile's
+# own key (the other profile's PIN is refused, under either PIN, with the
+# same words); correct PINs still open past the second key's ceiling;
+# wrong PINs stop one short of the lockout, with "too many wrong PINs;
+# wait N minutes", the same under either PIN; a device made before the
+# order (no unlock-order) is due a security update, which writes the
+# order.
 #
 # Needs: root (the bridge bind-mounts a pseudo-terminal at /dev/tpmrm0,
 # which must not exist: a machine with a TPM is left alone), unshare(1),
@@ -55,7 +57,7 @@ opens() { printf '%s\n' "$2" | agent device key list "$1" --pin > "$W/u.out" 2> 
 expect_count() { local c; c=$(count); [ "$c" = "$1" ] || fail "$2: the TPM's lockout count is $c, expected $1"; }
 
 # ── A device with a duress PIN ──
-printf '24682468\n1357\n' | agent device new "$W/d" 127.0.0.1 1 --fast-kdf > "$W/new.out" 2> "$W/new.err" || fail "device new: $(cat "$W/new.err")"
+printf '24682468\n13571357\n' | agent device new "$W/d" 127.0.0.1 1 --fast-kdf > "$W/new.out" 2> "$W/new.err" || fail "device new: $(cat "$W/new.err")"
 expect_count 0 "after device new"
 for i in $(seq 10); do
   opens "$W/d" 24682468 || fail "the PIN did not open (unlock $i): $(cat "$W/u.err")"
@@ -74,10 +76,10 @@ grep -q "security-update due" "$W/st.out" && fail "a new device is due a securit
 # ── PIN changes ──
 # Under the PIN: the duress PIN is refused, with the words of any PIN that
 # asks the other key; a PIN that asks the profile's own key is taken.
-printf '24682468\n1357\n' | agent device pin "$W/d" > "$W/p.out" 2> "$W/p.err" && fail "the duress PIN was taken as the new PIN"
+printf '24682468\n13571357\n' | agent device pin "$W/d" > "$W/p.out" 2> "$W/p.err" && fail "the duress PIN was taken as the new PIN"
 grep -q "this PIN cannot be used; choose another" "$W/p.err" || fail "duress PIN as new PIN: $(cat "$W/p.err")"
 # Under the duress PIN: the PIN is refused the same way.
-printf '13571357\n2468\n' | agent device pin "$W/d" > "$W/p.out" 2> "$W/p.err" && fail "the PIN was taken as the new duress PIN"
+printf '13571357\n24682468\n' | agent device pin "$W/d" > "$W/p.out" 2> "$W/p.err" && fail "the PIN was taken as the new duress PIN"
 grep -q "this PIN cannot be used; choose another" "$W/p.err" || fail "PIN as new duress PIN: $(cat "$W/p.err")"
 expect_count 2 "after the refused PIN changes"
 newpin() {   # $1 the PIN now; prints the first of 50000000..50000099 taken as the new one
@@ -104,16 +106,31 @@ expect_count 4 "after the old PIN"
 echo "PIN changes cost nothing; the new PINs open at no cost; the old one is a wrong PIN"
 
 # ── The cap ──
+# Wrong PINs (two counts each) up to 30 of 32: past the second key's
+# ceiling (29) but not the first's (30).
 for i in $(seq 40); do
+  [ "$(count)" -ge 30 ] && break
   opens "$W/d" 99999999 && fail "a wrong PIN opened"
-  grep -q "too many wrong PINs; wait 10 minutes" "$W/u.err" && break
+  grep -q "too many wrong PINs" "$W/u.err" && fail "refused below the cap: $(cat "$W/u.err")"
 done
-grep -q "too many wrong PINs; wait 10 minutes" "$W/u.err" || fail "no refusal after 40 wrong PINs: $(cat "$W/u.err")"
-expect_count 30 "where the agent stops (limit 32)"
-opens "$W/d" "$NP" && fail "the PIN was tried at the cap"
-grep -q "too many wrong PINs" "$W/u.err" || fail "at the cap: $(cat "$W/u.err")"
-expect_count 30 "after a refused unlock"
-echo "wrong PINs stop at count 30 of 32: \"$(grep -o 'too many wrong PINs; wait [0-9]* minutes' "$W/u.err")\""
+expect_count 30 "after wrong PINs up to the second key's ceiling"
+# A count pushed past the second key's ceiling keeps no correct PIN out:
+# its own key is asked first and costs nothing.
+opens "$W/d" "$NP" || fail "the PIN was refused at count 30: $(cat "$W/u.err")"
+opens "$W/d" "$ND" || fail "the duress PIN was refused at count 30: $(cat "$W/u.err")"
+expect_count 30 "after correct unlocks at count 30"
+# A wrong PIN there: the first key's count, then the wait.
+opens "$W/d" 99999999 && fail "a wrong PIN opened"
+grep -q "too many wrong PINs; wait 20 minutes" "$W/u.err" || fail "no refusal at the cap: $(cat "$W/u.err")"
+expect_count 31 "where the agent stops (limit 32)"
+# One short of the lockout: nothing is tried, under either PIN alike.
+opens "$W/d" "$NP" && fail "the PIN was tried one short of the lockout"
+cp "$W/u.err" "$W/u1.err"
+opens "$W/d" "$ND" && fail "the duress PIN was tried one short of the lockout"
+cmp -s "$W/u.err" "$W/u1.err" || fail "the refusals differ: $(cat "$W/u1.err") / $(cat "$W/u.err")"
+grep -q "too many wrong PINs; wait 10 minutes" "$W/u.err" || fail "at the cap: $(cat "$W/u.err")"
+expect_count 31 "after refused unlocks"
+echo "correct PINs open at count 30 of 32; wrong PINs stop at 31: \"$(grep -o 'too many wrong PINs; wait [0-9]* minutes' "$W/u.err")\" under either PIN"
 reset
 opens "$W/d" "$NP" || fail "the PIN did not open after the count was reset"
 
@@ -122,7 +139,7 @@ rm "$W/d/unlock-order"
 agent device status "$W/d" > "$W/st.out" 2> "$W/st.err"
 grep -q "security-update due" "$W/st.out" || fail "a device without its order is not due an update"
 grep -q "security chip" "$W/st.err" || fail "reminder: $(cat "$W/st.err")"
-printf '%s\n9999\n' "$NP" | agent device security-update "$W/d" "$W/none.primes" > "$W/su.out" 2> "$W/su.err" && fail "the update took a wrong duress PIN"
+printf '%s\n99999999\n' "$NP" | agent device security-update "$W/d" "$W/none.primes" > "$W/su.out" 2> "$W/su.err" && fail "the update took a wrong duress PIN"
 grep -q "not this device's duress PIN" "$W/su.err" || fail "wrong duress PIN: $(cat "$W/su.err") $(cat "$W/su.out")"
 [ -f "$W/d/unlock-order" ] && fail "a refused update wrote the order"
 printf '%s\n\n' "$NP" | agent device security-update "$W/d" "$W/none.primes" > "$W/su.out" 2> "$W/su.err" && fail "the update took no duress PIN on a device with one"
