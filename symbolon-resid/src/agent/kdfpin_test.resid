@@ -11,9 +11,9 @@
 //   parameters brings back nothing weaker.
 // - `--fast-kdf` needs SYMBOLON_TEST_FAST_KDF=1 (run these tests without
 //   it).
-// - The first security key of the real profile seals its blob under a
-//   fresh W: a copy of the files from before the key gives a W that opens
-//   nothing written after.
+// - The first security key leaves W as it is under either PIN, so a copy
+//   of the files from before it answers the same whichever PIN opens it
+//   (D7-2; a copy with the PIN still opens later blobs: SPEC 9.4).
 // Devices in target/test-kdfpin/, a fresh directory per test. A legacy
 // device is made as a test device whose profiles are then sealed again
 // under the legacy stretch, its configuration naming the legacy
@@ -180,8 +180,19 @@ test "--fast-kdf is refused without SYMBOLON_TEST_FAST_KDF=1, before anything is
     expect(filesystem.exists(dir + "/config.cbor")).toBeFalse();
 }
 
+// What a copy of the files taken before the first key, opened with PIN
+// `p`, gives against the device's files now: whether its W opens the
+// current blob of that PIN's profile.
+@requires(filesystem, device, declassify, provision, network, environment)
+Bool old_w_opens(Str dir, Str copy, DeviceConfig c, Str p) {
+    Found f = find_own(copy, c, stretch(c, pin_bytes(p)), true);
+    OwnList old = f.o;
+    if (old.list.w.len() != 32) { return false; }
+    return open_wblob(old.list.w, old.which, get_file(profile_file(dir, old.which))).len() == blob_len();
+}
+
 @requires(filesystem, device, declassify, provision, network, environment, clock)
-test "the first security key seals the real profile under a fresh W: a copy of the files from before gives a W that opens nothing after" {
+test "the first security key leaves W as it was under either PIN, so a copy from before tells nothing about which PIN it is opened with (D7-2)" {
     Str dir = fresh_dir();
     DeviceConfig c = made(dir, pin(), dpin(), true);
     Str copy = fresh_dir();
@@ -192,17 +203,15 @@ test "the first security key seals the real profile under a fresh W: a copy of t
     List(Secret(UInt(8))) out = secret_bytes(rep(5, 32));
     List(Int) cred = rep(5, 16);
     expect(key_add_commit(dir, c, u, "k1", cred, [4].concat(rep(2, 64)), out)).toEqual(0);
-    OwnList old = open_own(copy, u.ukey);
-    expect(old.list.w.len()).toEqual(32);
-    // The copy's W opens the copy's blob, and not the device's now.
-    expect(open_wblob(old.list.w, old.which, get_file(profile_file(copy, old.which))).len()).toEqual(blob_len());
-    expect(open_wblob(old.list.w, old.which, get_file(profile_file(dir, old.which))).len()).toEqual(0);
-    // The key gives the new W, which opens it; the PIN alone does not.
+    // The same answer under either PIN: the copy's W still opens the blob
+    // (a known limit of format 2: SPEC 9.4 Sealing).
+    expect(old_w_opens(dir, copy, c, pin())).toBeTrue();
+    expect(old_w_opens(dir, copy, c, dpin())).toBeTrue();
+    // The PIN alone no longer gives W; the key does, for either profile.
     OwnList now = open_own(dir, u.ukey);
     expect(now.list.w.len()).toEqual(0);
     List(Secret(UInt(8))) w = list_w_for(now.list, cred, out);
     expect(open_wblob(w, now.which, get_file(profile_file(dir, now.which))).len()).toEqual(blob_len());
-    // The duress profile asks for the key too, and opens with it.
     Found fd = find_own(dir, c, stretch(c, pin_bytes(dpin())), true);
     OwnList od = fd.o;
     List(Secret(UInt(8))) wd = list_w_for(od.list, cred, out);

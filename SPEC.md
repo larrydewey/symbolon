@@ -1013,10 +1013,17 @@ touched, besides the PIN, before a device opens its profiles
   must, to write as the real profile writes) but neither read nor alter
   anything the real profile holds.
 - **Sealing.** Adding a key seals the profile's W under the new key's O
-  in the profile's list and takes W itself out of it; W does not change
-  (the profile's contents do not either, so a fresh W would protect
-  nothing that whoever held the PIN before could not already read). A
-  backup key is a second entry.
+  in the profile's list and takes W itself out of it; W does not change,
+  under either PIN. So a copy of the files taken before the first key,
+  with the PIN, still opens the blobs written after it (not only the
+  contents it held then). A fresh W for the real profile alone would tell
+  whoever holds such a copy which PIN they have (its W would open the
+  duress blob and not the real one), and the duress profile's W cannot be
+  renewed with it while a change writes only the other file's slot.
+  Closing this needs a later format: an outer layer on each file's blob
+  under a key both profiles hold, so that every change re-wraps both
+  files' blobs and the real profile can renew both W. A backup key is a
+  second entry.
 - **Opening.** The PIN's unlock key opens its profile's list (both
   headers are always tried); a wrong PIN opens none, and no key is asked
   for. With keys in the list, the device asks the present key for its
