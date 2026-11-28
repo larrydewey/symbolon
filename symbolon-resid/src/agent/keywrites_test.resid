@@ -40,10 +40,10 @@ DeviceConfig cfg_none() {
         .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
 }
 
-// A device with PIN 1111 and duress PIN `dpin` ("" for none), its log id set (no relay is asked).
+// A device with PIN 11111111 and duress PIN `dpin` ("" for none), its log id set (no relay is asked).
 @requires(filesystem, device, declassify, provision, network, environment)
 DeviceConfig made_with(Str dir, Str dpin) {
-    _ = device_new_pins(dir, "relay.invalid", 1, true, false, true, "", "1111", dpin);
+    _ = device_new_pins(dir, "relay.invalid", 1, true, false, true, "", "11111111", dpin);
     DeviceConfig c0 = load_config(dir) else { cfg_none() };
     DeviceConfig c = with_log(c0, [], rep(9, 32), 0, []);
     _ = save_config(dir, c);
@@ -51,7 +51,7 @@ DeviceConfig made_with(Str dir, Str dpin) {
 }
 
 @requires(filesystem, device, declassify, provision, network, environment)
-DeviceConfig made(Str dir) { return made_with(dir, "2222"); }
+DeviceConfig made(Str dir) { return made_with(dir, "22222222"); }
 
 Str joined(List(Str) ns) { return str_join(ns, ","); }
 
@@ -197,8 +197,8 @@ Str order_under(Str pin) {
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 test "a change writes profile_a, then profile_b, under either PIN" {
-    expect(order_under("1111")).toEqual("exit 1, a written, b kept");
-    expect(order_under("2222")).toEqual("exit 1, a written, b kept");
+    expect(order_under("11111111")).toEqual("exit 1, a written, b kept");
+    expect(order_under("22222222")).toEqual("exit 1, a written, b kept");
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
@@ -207,7 +207,7 @@ test "a fill policy change under either PIN shows one pattern" {
     DeviceConfig c = made(dir);
     Str want = want_pattern(dir);
     List(List(Int)) b1 = pattern_before(dir);
-    expect(pattern_after(dir, b1, key_fills_pin(dir, "keys", "1111"))).toEqual(want);
+    expect(pattern_after(dir, b1, key_fills_pin(dir, "keys", "11111111"))).toEqual(want);
     List(List(Int)) b2 = pattern_before(dir);
-    expect(pattern_after(dir, b2, key_fills_pin(dir, "any", "2222"))).toEqual(want);
+    expect(pattern_after(dir, b2, key_fills_pin(dir, "any", "22222222"))).toEqual(want);
 }

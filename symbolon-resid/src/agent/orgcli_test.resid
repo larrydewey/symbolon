@@ -101,3 +101,16 @@ test "a directory invite and its groups are confirmed with the other additions" 
     // no group: still confirmed
     expect(invite_lines([f], gs, dgs, 0, ListBuf())[0]).toEqual("invite-new " + hex_encode(utf8("fred")) + " -");
 }
+
+// D-7: an organization can ask for a longer PIN than the device's floor of
+// 8 characters (duress.resid pin_floor), never a shorter one.
+Int min_of(Result(OrgPolicy, Str) r) { return match r { Ok(p) => p.min_pin_len, Err(_) => -1 }; }
+
+test "the organization's minimum PIN length raises the floor of 8, never lowers it" {
+    OrgPolicy p = default_policy();
+    expect(p.min_pin_len).toEqual(8);
+    expect(min_of(changed_policy(p, "min_pin_len", "4"))).toEqual(-1);
+    expect(min_of(changed_policy(p, "min_pin_len", "7"))).toEqual(-1);
+    expect(min_of(changed_policy(p, "min_pin_len", "8"))).toEqual(8);
+    expect(min_of(changed_policy(p, "min_pin_len", "12"))).toEqual(12);
+}

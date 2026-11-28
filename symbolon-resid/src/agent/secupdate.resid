@@ -67,8 +67,57 @@ pub Int update_then_refresh(Str dir, DeviceConfig c, Str pin, Str dpin, Str prim
     return k;
 }
 
+// The update's parts that are due: the transport keys and the profile
+// format (D-4), then the move of an unprotected device's PINs off the
+// legacy Argon2id parameters (finish_kdf_update).
 @requires(filesystem, network, device, declassify, clock, provision, environment)
 pub Int update_with(Str dir, DeviceConfig c, Str pin, Str dpin) {
+    Bool keys_due = security_update_due(dir);
+    if (!keys_due && !kdf_update_due(dir)) { println("security update: done already"); return 0; }
+    if (keys_due) {
+        Int r = update_keys_with(dir, c, pin, dpin);
+        if (r != 0 || !kdf_update_due(dir)) { return r; }
+    }
+    Int k = finish_kdf_update(dir, pin, dpin);
+    return k;
+}
+
+// The move off the legacy parameters, finished (kdf_dual): each PIN's
+// profile moves at its first unlock under it, which this does under both
+// PINs; then the configuration names the SPEC's parameters, and the legacy
+// stretch is never tried again (an unlock stretches the PIN once). Without
+// a duress PIN the other file is random and has nothing to move. The
+// configuration is written as a new file renamed over the old one.
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Int finish_kdf_update(Str dir, Str pin, Str dpin) {
+    Option(DeviceConfig) oc = load_config(dir);
+    if (match oc { None => true, Some(_) => false }) { return dfail("not set up"); }
+    DeviceConfig c = oc else { return_cfg_none_su() };
+    Unlocked u = unlock_dir(dir, c, pin);
+    if (u.kind == 2) { return dfail(duress_refusal(dir, c)); }
+    if (u.kind != 1) { return dfail("wrong PIN"); }
+    if (str_len(dpin) > 0 && dpin == pin) { return dfail("that is the PIN: give the duress PIN second (an empty line if this device has none)"); }
+    Bool has = u.real.duress_hpke_pub.len() == 65;
+    if (has && str_len(dpin) == 0) { return dfail("this device has a duress PIN: give it second, so that its profile moves too; the PIN's profile has moved"); }
+    if (!has && str_len(dpin) > 0) { return dfail("this device has no duress PIN: give an empty line second"); }
+    Int dk = if (has) { unlock_dir(dir, c, dpin).kind } else { 2 };
+    if (dk != 2) { return dfail("that is not this device's duress PIN (an empty line if it has none); the PIN's profile has moved"); }
+    DeviceConfig cn = with_kdf(c, argon_m_kib(), argon_t());
+    Bool real_ok = find_own(dir, cn, stretch(cn, pin_bytes(pin)), true).o.which != "";
+    Bool dur_ok = !has || find_own(dir, cn, stretch(cn, pin_bytes(dpin)), true).o.which != "";
+    if (!real_ok || !dur_ok) { return dfail("a profile does not open under the new parameters yet: run the update again"); }
+    if (!save_config_whole(dir, cn)) { return dfail("cannot write the configuration"); }
+    println("security update: the PINs are stretched under the stronger parameters (Argon2id, 256 MiB, 3 passes)");
+    return 0;
+}
+
+DeviceConfig return_cfg_none_su() {
+    return DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = true, .argon_m_kib = 0, .argon_t = 0, .salt = [],
+        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
+}
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+Int update_keys_with(Str dir, DeviceConfig c, Str pin, Str dpin) {
     if (!security_update_due(dir)) { println("security update: done already"); return 0; }
     Unlocked u = unlock_dir(dir, c, pin);
     if (u.kind == 2) { return dfail(duress_refusal(dir, c)); }

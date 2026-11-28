@@ -179,8 +179,53 @@ pub List(Secret(UInt(8))) pin_bytes(Str p) { return secret_bytes(utf8(p)); }
 
 // ─── Profiles ───────────────────────────────────────────────────
 
+// The PIN stretched under the parameters this device's configuration names:
+// the SPEC's, the legacy ones or the tests' (duress.resid). Any other pair
+// is never used: the SPEC's are, so an altered configuration cannot make
+// a stretch cheaper (the profiles then do not open).
 @requires(declassify)
-pub List(Secret(UInt(8))) stretch(DeviceConfig c, List(Secret(UInt(8))) pin) { return pin_stretch(pin, c.salt, c.argon_m_kib, c.argon_t); }
+pub List(Secret(UInt(8))) stretch(DeviceConfig c, List(Secret(UInt(8))) pin) {
+    Int m = c.argon_m_kib;
+    Int t = c.argon_t;
+    Bool known = (m == argon_m_kib() && t == argon_t()) || is_legacy_kdf(m, t) || is_test_kdf(m, t);
+    return if (known) { pin_stretch(pin, c.salt, m, t) } else { pin_stretch(pin, c.salt, argon_m_kib(), argon_t()) };
+}
+
+// The stretch a PIN is sealed under (a new PIN, a PIN change, the move
+// off the legacy parameters): the SPEC's parameters on an unprotected
+// device in format 2, whatever its configuration says (a test device
+// keeps the tests' parameters). Never the legacy ones there, so that an
+// altered configuration cannot bring them back. A TPM or Keystore device,
+// and a device not yet in format 2, keep the parameters they were made
+// with (a TPM unlock key's authValue is the stretched PIN; a device before
+// format 2 moves with `device security-update`).
+@requires(filesystem, declassify)
+pub List(Secret(UInt(8))) seal_stretch(Str dir, DeviceConfig c, List(Secret(UInt(8))) pin) {
+    if (c.unprotected && keys_v2(dir) && !is_test_kdf(c.argon_m_kib, c.argon_t)) { return pin_stretch(pin, c.salt, argon_m_kib(), argon_t()); }
+    return stretch(c, pin);
+}
+
+// Whether this unprotected device may still hold a profile sealed under
+// the legacy parameters: its configuration still names them. Each PIN's
+// profile moves to the SPEC's at its next unlock (unlock_dir); the
+// configuration names the SPEC's once both have, which only `device
+// security-update` can tell, given both PINs (finish_kdf_update). Until
+// then each unlock stretches the PIN under both, whichever PIN it is.
+pub Bool kdf_dual(DeviceConfig c) { return c.unprotected && is_legacy_kdf(c.argon_m_kib, c.argon_t); }
+
+@requires(filesystem)
+pub Bool kdf_update_due(Str dir) {
+    Option(DeviceConfig) oc = load_config(dir);
+    return match oc { None => false, Some(c) => kdf_dual(c) && keys_v2(dir) };
+}
+
+pub Str kdf_update_reminder(Str dir) {
+    return "Finish the PIN-protection update: run `symbolon device security-update " + dir + "` (it asks for the PIN, then the duress PIN, or an empty line if there is none). Until then this device also accepts a PIN under the old, weaker Argon2id parameters.";
+}
+
+pub Str short_pin_note(Str dir) {
+    return f"device: this PIN is shorter than {pin_floor()} characters, the minimum for new PINs: choose a longer one with `symbolon device pin " + dir + "`";
+}
 
 // The unlock key a PIN gives on this device, or [] when the TPM refuses it.
 // TPM mode asks the key `a_first` names, then the other: the key the
@@ -261,10 +306,21 @@ pub List(Secret(UInt(8))) unlock_key_at(DeviceConfig c, List(Secret(UInt(8))) st
     return if (h.len() == 0) { none } else { unlock_key(provisioned_key(h, "the TPM's HMAC of the stretched PIN under a TPM-held unlock key"), c.salt) };
 }
 
+// The profile a PIN opens. A PIN shorter than pin_floor() (chosen under
+// the old minimum) still opens it, and each such unlock says to change it,
+// the same under either PIN.
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 pub Unlocked unlock_dir(Str dir, DeviceConfig c, Str pin) {
+    Unlocked u = unlock_dir_at(dir, c, pin);
+    if ((u.kind == 1 || u.kind == 2) && str_len(pin) < pin_floor()) { eprintln(short_pin_note(dir)); }
+    return u;
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Unlocked unlock_dir_at(Str dir, DeviceConfig c, Str pin) {
     List(Secret(UInt(8))) st = stretch(c, pin_bytes(pin));
     Bool a_first = (random_bytes(1)[0] & 1) == 0;
+    if (keys_v2(dir) && kdf_dual(c)) { Unlocked d = unlock_v2_dual(dir, c, st, seal_stretch(dir, c, pin_bytes(pin)), a_first); return d; }
     if (keys_v2(dir)) { Unlocked v = unlock_v2(dir, c, st, a_first); return v; }
     // Before format 2: with security keys enrolled (SPEC 9.4) both
     // profiles are sealed under one W, which a present, touched key gives.
@@ -307,6 +363,18 @@ pub Found find_own(Str dir, DeviceConfig c, List(Secret(UInt(8))) st, Bool a_fir
     return Found {.k = k2, .o = o2};
 }
 
+// The list a PIN opens without opening its profile (`device key list
+// --pin`): on a device still moving off the legacy parameters (kdf_dual),
+// under both stretches, always both.
+@requires(filesystem, device, declassify, provision, network, environment)
+pub Found find_own_pin(Str dir, DeviceConfig c, Str pin) {
+    Bool a_first = (random_bytes(1)[0] & 1) == 0;
+    Found f = find_own(dir, c, stretch(c, pin_bytes(pin)), a_first);
+    if (!kdf_dual(c)) { return f; }
+    Found n = find_own(dir, c, seal_stretch(dir, c, pin_bytes(pin)), a_first);
+    return if (n.o.which != "") { n } else { f };
+}
+
 // Format 2 (SPEC 9.4): the PIN opens its profile's key list; the list
 // says which security key to touch (none: W is in it), the touch gives W,
 // and W the profile's blob. A wrong PIN opens no list, and no key is
@@ -314,6 +382,49 @@ pub Found find_own(Str dir, DeviceConfig c, List(Secret(UInt(8))) st, Bool a_fir
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 Unlocked unlock_v2(Str dir, DeviceConfig c, List(Secret(UInt(8))) st, Bool a_first) {
     Found f = find_own(dir, c, st, a_first);
+    Unlocked u = unlock_found(dir, f, st);
+    return u;
+}
+
+// The move off the legacy parameters (an unprotected device, kdf_dual):
+// the PIN stretched under both, always both and both lists tried, so the
+// work does not depend on which PIN it is or which profile has moved. A
+// profile that opens under the legacy stretch only is sealed again under
+// the SPEC's (move_kdf), written as a PIN change is (both files, whole,
+// each a new file renamed over the old one), and opened under it from then
+// on; its legacy header is gone from the device.
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Unlocked unlock_v2_dual(Str dir, DeviceConfig c, List(Secret(UInt(8))) st_old, List(Secret(UInt(8))) st_new, Bool a_first) {
+    Found fn = find_own(dir, c, st_new, a_first);
+    Found fo = find_own(dir, c, st_old, a_first);
+    if (fn.o.which != "") { Unlocked n = unlock_found(dir, fn, st_new); return n; }
+    if (fo.o.which == "") { return with_stretched(unlocked_none(), st_new); }
+    Unlocked u = unlock_found(dir, fo, st_old);
+    if (u.kind != 1 && u.kind != 2) { return u; }
+    Unlocked m = move_kdf(dir, c, u, st_new);
+    return m;
+}
+
+// `u` (opened under the legacy stretch) sealed again under the SPEC's
+// stretch `st_new`: its blob under the new unlock key, its file's header
+// too. When that cannot be written the profile opens as it did, this
+// once, and the move is tried again at the next unlock; its stretched PIN
+// is the SPEC's either way, so that whatever this command seals again
+// under it (act_pin) is never under the legacy parameters.
+@requires(filesystem, declassify, provision)
+pub Unlocked move_kdf(Str dir, DeviceConfig c, Unlocked u, List(Secret(UInt(8))) st_new) {
+    List(Secret(UInt(8))) nk = unlock_key(st_new, c.salt);
+    List(Secret(UInt(8))) p = own_plain(u);
+    List(Int) blob = if (p.len() == 0) { [] } else { seal_blob(nk, random_bytes(12), p) };
+    Bool ok = blob.len() == blob_len() && unlock(nk, blob, []).kind == u.kind && repin_file(dir, u, nk, blob);
+    if (!ok) { eprintln("device: cannot move the profile to the stronger PIN stretch now; it is tried again at the next unlock"); return with_stretched(u, st_new); }
+    return with_ukey(with_stretched(u, st_new), nk);
+}
+
+// The profile list `f` names, opened: with W from the list (a touch of
+// one of its keys when it has any) and its blob under the unlock key.
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Unlocked unlock_found(Str dir, Found f, List(Secret(UInt(8))) st) {
     OwnList o = f.o;
     if (o.which == "") { return with_stretched(unlocked_none(), st); }
     KeyList l = o.list;
@@ -372,10 +483,23 @@ pub List(Secret(UInt(8))) dk_auth(List(Secret(UInt(8))) dek) {
 @requires(filesystem, device, declassify, provision, network, environment)
 pub Int device_new(Str dir, Str host, Int port, Bool unprotected, Bool keystore, Bool fast, Str ca) {
     if (filesystem.exists(dir + "/config.cbor")) { return dfail("already set up"); }
+    if (fast && !fast_kdf_allowed()) { return dfail(fast_kdf_refusal()); }
     Str pin = read_pin();
     Str dpin = read_pin();
     return device_new_pins(dir, host, port, unprotected, keystore, fast, ca, pin, dpin);
 }
+
+// `--fast-kdf` (the tests' Argon2id parameters, 64 KiB and one pass) is
+// taken only with SYMBOLON_TEST_FAST_KDF=1 in the environment: a device
+// made with it gives up its PIN to a few seconds of guessing.
+@requires(environment)
+pub Bool fast_kdf_allowed() { return environment.get("SYMBOLON_TEST_FAST_KDF") == "1"; }
+
+pub Str fast_kdf_refusal() { return "--fast-kdf is for tests only (it makes the PIN easy to guess from a copy of the device's files): it needs SYMBOLON_TEST_FAST_KDF=1"; }
+
+// A new PIN or duress PIN: at least pin_floor() characters.
+pub Bool pin_long_enough(Str p) { return str_len(p) >= pin_floor(); }
+pub Str pin_floor_text() { return f"a PIN of at least {pin_floor()} characters (and a duress PIN, when there is one)"; }
 
 // device new with the PIN and duress PIN already read (device link-new).
 @requires(filesystem, device, declassify, provision, network, environment)
@@ -388,12 +512,12 @@ pub Int device_new_pins(Str dir, Str host, Int port, Bool unprotected, Bool keys
         return dfail("this computer's security chip already holds another Symbolon device's keys: retire that device first (symbolon device forget ITS-DIR), or use --unprotected");
     }
     _ = filesystem.create_dir(dir + "/log");
-    if (str_len(pin) < 4) { return dfail("a PIN of at least 4 characters"); }
+    if (!pin_long_enough(pin) || (str_len(dpin) > 0 && !pin_long_enough(dpin))) { return dfail(pin_floor_text()); }
     if (dpin == pin) { return dfail("the duress PIN must differ from the PIN"); }
     List(Int) salt = random_bytes(16);
     List(Secret(UInt(8))) dek = random_secret(32);
-    Int m = if (fast) { 64 } else { argon_m_kib() };
-    Int t = if (fast) { 1 } else { argon_t() };
+    Int m = if (fast) { test_argon_m_kib() } else { argon_m_kib() };
+    Int t = if (fast) { test_argon_t() } else { argon_t() };
     DeviceConfig c0 = DeviceConfig {.relay_host = host, .relay_port = port, .ca = ca, .witnesses = [], .unprotected = unprotected, .argon_m_kib = m, .argon_t = t,
         .salt = salt, .tpm_dk = if (keystore && !unprotected) { keystore_profile() } else { dk_v2_handle() }, .tpm_unlock_a = unlock_a_handle(), .tpm_unlock_b = unlock_b_handle(),
         .party = [], .dk_pub = [], .hpke_pub = device_hpke2(dek).pk, .log_id = [], .mbox_next = 0, .peers = []};
@@ -588,6 +712,24 @@ Bool mark_fixed_at(Str dir, DeviceConfig c, Unlocked u, LogView v, Int epoch, Li
     Result(List(Int), Str) s = dk_sign(c, u.real, u.st, tbs);
     List(Int) sig = match s { Ok(x) => x, Err(_) => [] };
     return sig.len() == 64 && fix_mark_write(dir, FixMark {.log_id = c.log_id, .epoch = epoch, .transcript = transcript, .signer = c.party, .sig = sig});
+}
+
+pub DeviceConfig with_kdf(DeviceConfig c, Int m, Int t) {
+    return DeviceConfig {.relay_host = c.relay_host, .relay_port = c.relay_port, .ca = c.ca, .witnesses = c.witnesses, .unprotected = c.unprotected,
+        .argon_m_kib = m, .argon_t = t, .salt = c.salt, .tpm_dk = c.tpm_dk, .tpm_unlock_a = c.tpm_unlock_a, .tpm_unlock_b = c.tpm_unlock_b,
+        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = c.hpke_pub, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers};
+}
+
+// The configuration written whole: a new file, synced, renamed over the
+// old one, the directory synced.
+@requires(filesystem)
+pub Bool save_config_whole(Str dir, DeviceConfig c) {
+    Str f = dir + "/config.cbor";
+    Str tmp = f + ".new";
+    Bool ok = filesystem.write_bytes(tmp, cbor_of_device(c)) && filesystem.sync(tmp) && filesystem.rename(tmp, f);
+    if (!ok) { _ = filesystem.remove(tmp); return false; }
+    _ = filesystem.sync(dir);
+    return true;
 }
 
 DeviceConfig with_identity(DeviceConfig c, List(Int) dk_pub) {
@@ -1115,6 +1257,7 @@ Result(List(Int), Str) finish_sign(Str dir, DeviceConfig c, Quorum q, List(UInt(
 pub Int device_status(Str dir) {
     Option(DeviceConfig) oc = load_config(dir);
     if (security_update_due(dir)) { println("security-update due"); eprintln(security_update_reminder(dir)); }
+    if (!security_update_due(dir) && kdf_update_due(dir)) { println("security-update due"); eprintln(kdf_update_reminder(dir)); }
     return match oc {
         None => dfail("not set up"),
         Some(c) => status_of(dir, c)
@@ -1246,8 +1389,9 @@ pub Int device_pin(Str dir) {
 // alike.
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 pub Int device_pin_with(Str dir, DeviceConfig c, Str pin, Str npin) {
-    Int need = org_min_pin(dir);
-    if (str_len(npin) < 4 || str_len(npin) < need) { return dfail(f"a PIN of at least {if (need > 4) { need } else { 4 }} characters"); }
+    Int org = org_min_pin(dir);
+    Int need = if (org > pin_floor()) { org } else { pin_floor() };
+    if (str_len(npin) < need) { return dfail(f"a PIN of at least {need} characters"); }
     if (npin == pin) { return dfail("the new PIN is the PIN"); }
     Unlocked u = unlock_dir(dir, c, pin);
     Int r = device_pin_unlocked(dir, c, u, npin);
@@ -1258,11 +1402,12 @@ pub Int device_pin_with(Str dir, DeviceConfig c, Str pin, Str npin) {
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 pub Int device_pin_unlocked(Str dir, DeviceConfig c, Unlocked u, Str npin) {
     if (u.kind != 1 && u.kind != 2) { return dfail("wrong PIN"); }
-    List(Secret(UInt(8))) nst = stretch(c, pin_bytes(npin));
+    List(Secret(UInt(8))) nst = seal_stretch(dir, c, pin_bytes(npin));
     // A TPM device with its unlock order (SPEC 9.1) takes only a new PIN
     // that asks this profile's own key first, under either PIN alike: the
     // other profile's PIN asks the other key, so it is refused as half of
-    // all PINs are, which tells nothing, and no key is tried.
+    // all PINs are, which tells nothing, and no key is tried. (A TPM device
+    // keeps its parameters, so seal_stretch is its stretch here.)
     List(Int) n = unlock_order(dir, c);
     if (n.len() == 16 && keys_v2(dir)) {
         Bool own_a = own_on_a(dir, c, u);
@@ -1270,7 +1415,13 @@ pub Int device_pin_unlocked(Str dir, DeviceConfig c, Unlocked u, Str npin) {
         Int t = tpm_repin(dir, c, u, own_a, nst);
         return t;
     }
-    Bool taken = pin_taken(dir, c, u, nst);
+    // While the other profile may still be under the legacy parameters,
+    // the new PIN is checked under them too (both stretches, either PIN).
+    List(Secret(UInt(8))) none = [];
+    List(Secret(UInt(8))) ost = if (kdf_dual(c) && keys_v2(dir)) { stretch(c, pin_bytes(npin)) } else { none };
+    Bool taken_new = pin_taken(dir, c, u, nst);
+    Bool taken_old = ost.len() == 32 && pin_taken(dir, c, u, ost);
+    Bool taken = taken_new || taken_old;
     if (u.kind == 1 && taken) { return dfail("this PIN cannot be used; choose another"); }
     Bool on_a = own_on_a(dir, c, u);
     if (taken) { Int a = act_pin(dir, c, u, on_a, nst); return a; }

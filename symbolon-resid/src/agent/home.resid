@@ -342,6 +342,8 @@ Str passphrase(Str flag, Bool twice) {
 @requires(filesystem, environment, device, declassify)
 List(Int) seal_new_box_key(List(Int) k, SealOpts o) {
     if (o.mode != "" && o.mode != "tpm" && o.mode != "passphrase") { eprintln("home: --seal is tpm or passphrase"); return []; }
+    // The tests' Argon2id parameters only where a test asks for them.
+    if (o.fast && environment.get("SYMBOLON_TEST_FAST_KDF") != "1") { eprintln("home: --fast-kdf is for tests only (it makes the passphrase easy to guess from a copy of the box's files): it needs SYMBOLON_TEST_FAST_KDF=1"); return []; }
     Bool tpm = o.mode == "tpm" || (o.mode == "" && tpm_box_key_ready());
     if (tpm) {
         List(Int) b = if (o.mode == "tpm" && !tpm_box_key_ready()) { [] } else { box_key_seal_tpm(k) };
@@ -351,7 +353,7 @@ List(Int) seal_new_box_key(List(Int) k, SealOpts o) {
     Str p = passphrase(o.pass_file, true);
     if (str_len(p) < min_passphrase()) { eprintln(f"home: a passphrase of at least {min_passphrase()} characters (five random words are better), the same twice"); return []; }
     eprintln("home: no TPM: the keys are sealed to the passphrase (Argon2id)");
-    return box_key_seal_pass(k, p, if (o.fast) { 64 } else { box_argon_m_kib() }, if (o.fast) { 1 } else { box_argon_t() });
+    return box_key_seal_pass(k, p, if (o.fast) { test_argon_m_kib() } else { box_argon_m_kib() }, if (o.fast) { test_argon_t() } else { box_argon_t() });
 }
 
 pub Str box_key_file(Str dir) { return dir + "/seal/box.key"; }

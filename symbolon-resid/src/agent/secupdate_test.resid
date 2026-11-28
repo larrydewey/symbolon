@@ -36,8 +36,8 @@ Str fresh_dir() {
     return "target/test-secupdate/" + hex_encode(random_bytes(8));
 }
 
-Str pin() { return "1234"; }
-Str dpin() { return "5678"; }
+Str pin() { return "12341234"; }
+Str dpin() { return "56785678"; }
 
 // A device as `device new` makes it, with a duress PIN or without.
 @requires(filesystem, device, declassify, provision, network, environment)

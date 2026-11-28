@@ -57,7 +57,7 @@ pub Int key_list_pin(Str dir) {
     if (!keys_v2(dir)) { return key_list(dir); }
     Option(DeviceConfig) oc = load_config(dir);
     DeviceConfig c = oc else { return_cfg_none() };
-    Found f = find_own(dir, c, stretch(c, pin_bytes(read_pin())), (random_bytes(1)[0] & 1) == 0);
+    Found f = find_own_pin(dir, c, read_pin());
     OwnList o = f.o;
     if (o.which == "") { return dfail("wrong PIN"); }
     Int r = print_names(list_names(o.list), 0);

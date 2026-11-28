@@ -32,14 +32,31 @@ pub Int max_subset() { return 32; }
 pub Int blob_len() { return 12 + profile_len() + 16; }
 pub Int slot_len() { return 65 + profile_len() + 16; }
 
-// SPEC 6.1 names Argon2id m = 256 MiB, t = 3, p = 1. Until the Resid
-// Argon2id's compression function is fast enough (it works on byte lists:
-// 64 MiB, t = 3 takes about 50 s), new devices use OWASP's minimum, m = 19 MiB,
-// t = 2 (about 9 s and 0.6 GB a stretch). Each device records its own
-// parameters in its configuration, so raising these later leaves existing
-// devices working.
-pub Int argon_m_kib() { return 19456; }
-pub Int argon_t() { return 2; }
+// SPEC 6.1: Argon2id m = 256 MiB, t = 3, p = 1, what new devices use
+// (measured with this Resid's Argon2id: about 5 s and 1.5 GB resident a
+// stretch). Devices made before it used OWASP's minimum, m = 19 MiB, t = 2
+// (the legacy parameters): an unprotected one is moved to the SPEC's at
+// its next unlock under each PIN (device.resid unlock_dir), and nothing is
+// sealed under the legacy parameters again. Tests use m = 64 KiB, t = 1
+// (`--fast-kdf`, which the command line takes only with
+// SYMBOLON_TEST_FAST_KDF=1 set). Each device records its parameters in its
+// configuration.
+pub Int argon_m_kib() { return 262144; }
+pub Int argon_t() { return 3; }
+pub Int legacy_argon_m_kib() { return 19456; }
+pub Int legacy_argon_t() { return 2; }
+pub Int test_argon_m_kib() { return 64; }
+pub Int test_argon_t() { return 1; }
+
+pub Bool is_legacy_kdf(Int m, Int t) { return m == legacy_argon_m_kib() && t == legacy_argon_t(); }
+pub Bool is_test_kdf(Int m, Int t) { return m == test_argon_m_kib() && t == test_argon_t(); }
+
+// The shortest PIN (and duress PIN) a device takes when one is chosen or
+// changed: 8 characters (NIST SP 800-63B's minimum for a memorized
+// secret). An organization's min_pin_len can ask for more, never less.
+// PINs chosen before under the old minimum of 4 still open their device;
+// each unlock under one says to change it (device.resid unlock_dir).
+pub Int pin_floor() { return 8; }
 
 // ============================================================================
 // Unlock (SPEC 9.1)

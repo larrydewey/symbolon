@@ -36,10 +36,10 @@ DeviceConfig cfg_none() {
         .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
 }
 
-// A device with PIN 1111 and duress PIN `dpin` ("" for none), its log id set (no relay is asked).
+// A device with PIN 11111111 and duress PIN `dpin` ("" for none), its log id set (no relay is asked).
 @requires(filesystem, device, declassify, provision, network, environment)
 DeviceConfig made_with(Str dir, Str dpin) {
-    _ = device_new_pins(dir, "relay.invalid", 1, true, false, true, "", "1111", dpin);
+    _ = device_new_pins(dir, "relay.invalid", 1, true, false, true, "", "11111111", dpin);
     DeviceConfig c0 = load_config(dir) else { cfg_none() };
     DeviceConfig c = with_log(c0, [], rep(9, 32), 0, []);
     _ = save_config(dir, c);
@@ -47,7 +47,7 @@ DeviceConfig made_with(Str dir, Str dpin) {
 }
 
 @requires(filesystem, device, declassify, provision, network, environment)
-DeviceConfig made(Str dir) { return made_with(dir, "2222"); }
+DeviceConfig made(Str dir) { return made_with(dir, "22222222"); }
 
 Str joined(List(Str) ns) { return str_join(ns, ","); }
 
@@ -179,47 +179,47 @@ Str made_dir(Str dpin) { Str d = fresh_dir(); _ = made_with(d, dpin); return d; 
 test "a forensic copy before and after a key added under either PIN shows one pattern, and the other profile opens as it was" {
     Str dir = fresh_dir();
     DeviceConfig c = made(dir);
-    Unlocked r0 = unlock_dir(dir, c, "1111");
-    Unlocked d0 = unlock_dir(dir, c, "2222");
+    Unlocked r0 = unlock_dir(dir, c, "11111111");
+    Unlocked d0 = unlock_dir(dir, c, "22222222");
     Str want = want_pattern(dir);
-    Str ds = sealed_of(dir, c, "2222");
+    Str ds = sealed_of(dir, c, "22222222");
     List(List(Int)) b1 = pattern_before(dir);
-    expect(pattern_after(dir, b1, add_key(dir, c, "1111", 0, "main", 5))).toEqual(want);
+    expect(pattern_after(dir, b1, add_key(dir, c, "11111111", 0, "main", 5))).toEqual(want);
     // The duress profile's sealed parts as they were; the key reached it
     // through its slot.
-    expect(sealed_of(dir, c, "2222")).toEqual(ds);
-    expect(names_under(dir, c, "2222")).toEqual("main");
-    expect(duress_bytes(touched(dir, c, "2222", 5))).toEqual(duress_bytes(d0));
-    Str rs = sealed_of(dir, c, "1111");
+    expect(sealed_of(dir, c, "22222222")).toEqual(ds);
+    expect(names_under(dir, c, "22222222")).toEqual("main");
+    expect(duress_bytes(touched(dir, c, "22222222", 5))).toEqual(duress_bytes(d0));
+    Str rs = sealed_of(dir, c, "11111111");
     List(List(Int)) b2 = pattern_before(dir);
-    expect(pattern_after(dir, b2, add_key(dir, c, "2222", 5, "coerced", 6))).toEqual(want);
-    expect(sealed_of(dir, c, "1111")).toEqual(rs);
-    expect(names_under(dir, c, "1111")).toEqual("main");
-    expect(real_bytes(touched(dir, c, "1111", 5))).toEqual(real_bytes(r0));
+    expect(pattern_after(dir, b2, add_key(dir, c, "22222222", 5, "coerced", 6))).toEqual(want);
+    expect(sealed_of(dir, c, "11111111")).toEqual(rs);
+    expect(names_under(dir, c, "11111111")).toEqual("main");
+    expect(real_bytes(touched(dir, c, "11111111", 5))).toEqual(real_bytes(r0));
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 test "a forensic copy before and after a PIN change under either PIN shows one pattern, and the other profile opens as it was" {
     Str dir = fresh_dir();
     DeviceConfig c = made(dir);
-    Unlocked r0 = unlock_dir(dir, c, "1111");
-    Unlocked d0 = unlock_dir(dir, c, "2222");
+    Unlocked r0 = unlock_dir(dir, c, "11111111");
+    Unlocked d0 = unlock_dir(dir, c, "22222222");
     Str want = want_pattern(dir);
-    Str ds = sealed_of(dir, c, "2222");
+    Str ds = sealed_of(dir, c, "22222222");
     List(List(Int)) b1 = pattern_before(dir);
-    expect(pattern_after(dir, b1, device_pin_with(dir, c, "1111", "3333"))).toEqual(want);
-    expect(sealed_of(dir, c, "2222")).toEqual(ds);
-    expect(duress_bytes(unlock_dir(dir, c, "2222"))).toEqual(duress_bytes(d0));
-    Str rs = sealed_of(dir, c, "3333");
+    expect(pattern_after(dir, b1, device_pin_with(dir, c, "11111111", "33333333"))).toEqual(want);
+    expect(sealed_of(dir, c, "22222222")).toEqual(ds);
+    expect(duress_bytes(unlock_dir(dir, c, "22222222"))).toEqual(duress_bytes(d0));
+    Str rs = sealed_of(dir, c, "33333333");
     List(List(Int)) b2 = pattern_before(dir);
-    expect(pattern_after(dir, b2, device_pin_with(dir, c, "2222", "4444"))).toEqual(want);
-    expect(sealed_of(dir, c, "3333")).toEqual(rs);
-    expect(real_bytes(unlock_dir(dir, c, "3333"))).toEqual(real_bytes(r0));
-    expect(duress_bytes(unlock_dir(dir, c, "4444"))).toEqual(duress_bytes(d0));
+    expect(pattern_after(dir, b2, device_pin_with(dir, c, "22222222", "44444444"))).toEqual(want);
+    expect(sealed_of(dir, c, "33333333")).toEqual(rs);
+    expect(real_bytes(unlock_dir(dir, c, "33333333"))).toEqual(real_bytes(r0));
+    expect(duress_bytes(unlock_dir(dir, c, "44444444"))).toEqual(duress_bytes(d0));
     // The acted change (a new duress PIN that is the real one) too.
     List(List(Int)) b3 = pattern_before(dir);
-    expect(pattern_after(dir, b3, device_pin_with(dir, c, "4444", "3333"))).toEqual(want);
-    expect(real_bytes(unlock_dir(dir, c, "3333"))).toEqual(real_bytes(r0));
+    expect(pattern_after(dir, b3, device_pin_with(dir, c, "44444444", "33333333"))).toEqual(want);
+    expect(real_bytes(unlock_dir(dir, c, "33333333"))).toEqual(real_bytes(r0));
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
@@ -227,37 +227,37 @@ test "a forensic copy before and after a key removed under either PIN shows one 
     Str dir = fresh_dir();
     DeviceConfig c = made(dir);
     Str want = want_pattern(dir);
-    expect(add_key(dir, c, "1111", 0, "main", 5)).toEqual(0);
-    expect(add_key(dir, c, "2222", 5, "coerced", 6)).toEqual(0);
-    Str rs = sealed_of(dir, c, "1111");
+    expect(add_key(dir, c, "11111111", 0, "main", 5)).toEqual(0);
+    expect(add_key(dir, c, "22222222", 5, "coerced", 6)).toEqual(0);
+    Str rs = sealed_of(dir, c, "11111111");
     List(List(Int)) b1 = pattern_before(dir);
-    expect(pattern_after(dir, b1, remove_key(dir, c, "2222", 6, "coerced"))).toEqual(want);
-    expect(sealed_of(dir, c, "1111")).toEqual(rs);
+    expect(pattern_after(dir, b1, remove_key(dir, c, "22222222", 6, "coerced"))).toEqual(want);
+    expect(sealed_of(dir, c, "11111111")).toEqual(rs);
     List(List(Int)) b2 = pattern_before(dir);
-    expect(pattern_after(dir, b2, remove_key(dir, c, "1111", 5, "main"))).toEqual(want);
+    expect(pattern_after(dir, b2, remove_key(dir, c, "11111111", 5, "main"))).toEqual(want);
     // The real removal reached the duress profile through its slot.
-    expect(names_under(dir, c, "2222")).toEqual("");
-    expect(unlock_dir(dir, c, "2222").kind).toEqual(2);
-    expect(unlock_dir(dir, c, "1111").kind).toEqual(1);
+    expect(names_under(dir, c, "22222222")).toEqual("");
+    expect(unlock_dir(dir, c, "22222222").kind).toEqual(2);
+    expect(unlock_dir(dir, c, "11111111").kind).toEqual(1);
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 test "a forensic copy before and after a change on a device without a duress PIN shows the same pattern" {
-    Str want = want_pattern(made_dir("2222"));
+    Str want = want_pattern(made_dir("22222222"));
     Str d2 = fresh_dir();
     DeviceConfig c2 = made_with(d2, "");
     List(List(Int)) b3 = pattern_before(d2);
-    expect(pattern_after(d2, b3, add_key(d2, c2, "1111", 0, "main", 5))).toEqual(want);
+    expect(pattern_after(d2, b3, add_key(d2, c2, "11111111", 0, "main", 5))).toEqual(want);
     List(List(Int)) b4 = pattern_before(d2);
-    expect(pattern_after(d2, b4, device_pin_with_touch(d2, c2, "1111", "3333"))).toEqual(want);
+    expect(pattern_after(d2, b4, device_pin_with_touch(d2, c2, "11111111", "33333333"))).toEqual(want);
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 test "the real profile takes nothing from its update slot, even a list sealed with its own list key" {
     Str dir = fresh_dir();
     DeviceConfig c = made(dir);
-    expect(add_key(dir, c, "1111", 0, "main", 5)).toEqual(0);
-    Found f = find_own(dir, c, stretch(c, pin_bytes("1111")), true);
+    expect(add_key(dir, c, "11111111", 0, "main", 5)).toEqual(0);
+    Found f = find_own(dir, c, stretch(c, pin_bytes("11111111")), true);
     OwnList o = f.o;
     KeyList rl = o.list;
     // A list with no key and a W of its own, in the real file's slot.
@@ -266,9 +266,9 @@ test "the real profile takes nothing from its update slot, even a list sealed wi
     List(Int) slot = seal_pslot(slot_pub(rl.sk), list_update(o.l, forged));
     expect(slot.len()).toEqual(pslot_len());
     expect(put_whole(dir, o.which, file[0..sealed_len()].concat(slot))).toBeTrue();
-    expect(names_under(dir, c, "1111")).toEqual("main");
-    expect(unlock_dir(dir, c, "1111").kind).toEqual(0);
-    expect(touched(dir, c, "1111", 5).kind).toEqual(1);
+    expect(names_under(dir, c, "11111111")).toEqual("main");
+    expect(unlock_dir(dir, c, "11111111").kind).toEqual(0);
+    expect(touched(dir, c, "11111111", 5).kind).toEqual(1);
     // The duress profile's slot, written by the real profile, is taken.
-    expect(names_under(dir, c, "2222")).toEqual("main");
+    expect(names_under(dir, c, "22222222")).toEqual("main");
 }

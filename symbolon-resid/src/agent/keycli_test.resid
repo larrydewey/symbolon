@@ -36,10 +36,10 @@ DeviceConfig cfg_none() {
         .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
 }
 
-// A device with PIN 1111 and duress PIN `dpin` ("" for none), its log id set (no relay is asked).
+// A device with PIN 11111111 and duress PIN `dpin` ("" for none), its log id set (no relay is asked).
 @requires(filesystem, device, declassify, provision, network, environment)
 DeviceConfig made_with(Str dir, Str dpin) {
-    _ = device_new_pins(dir, "relay.invalid", 1, true, false, true, "", "1111", dpin);
+    _ = device_new_pins(dir, "relay.invalid", 1, true, false, true, "", "11111111", dpin);
     DeviceConfig c0 = load_config(dir) else { cfg_none() };
     DeviceConfig c = with_log(c0, [], rep(9, 32), 0, []);
     _ = save_config(dir, c);
@@ -47,7 +47,7 @@ DeviceConfig made_with(Str dir, Str dpin) {
 }
 
 @requires(filesystem, device, declassify, provision, network, environment)
-DeviceConfig made(Str dir) { return made_with(dir, "2222"); }
+DeviceConfig made(Str dir) { return made_with(dir, "22222222"); }
 
 Str joined(List(Str) ns) { return str_join(ns, ","); }
 
@@ -126,36 +126,36 @@ Str shape_of(Str dir, List(Str) fs, Int i, Str acc) {
 test "under the duress PIN a PIN change takes: the new PIN is the duress PIN, the old one opens nothing, the real profile is untouched" {
     Str dir = fresh_dir();
     DeviceConfig c = made(dir);
-    Unlocked r0 = unlock_dir(dir, c, "1111");
-    Unlocked d0 = unlock_dir(dir, c, "2222");
-    Str realf = sealed_of(dir, c, "1111");
+    Unlocked r0 = unlock_dir(dir, c, "11111111");
+    Unlocked d0 = unlock_dir(dir, c, "22222222");
+    Str realf = sealed_of(dir, c, "11111111");
     Str sh = shape(dir);
-    expect(device_pin_with(dir, c, "2222", "3333")).toEqual(0);
-    Unlocked d1 = unlock_dir(dir, c, "3333");
+    expect(device_pin_with(dir, c, "22222222", "33333333")).toEqual(0);
+    Unlocked d1 = unlock_dir(dir, c, "33333333");
     expect(d1.kind).toEqual(2);
     expect(duress_bytes(d1)).toEqual(duress_bytes(d0));
-    expect(unlock_dir(dir, c, "2222").kind).toEqual(0);
+    expect(unlock_dir(dir, c, "22222222").kind).toEqual(0);
     // The real PIN and profile: the same, byte for byte.
-    Unlocked r1 = unlock_dir(dir, c, "1111");
+    Unlocked r1 = unlock_dir(dir, c, "11111111");
     expect(r1.kind).toEqual(1);
     expect(real_bytes(r1)).toEqual(real_bytes(r0));
-    expect(sealed_of(dir, c, "1111")).toEqual(realf);
+    expect(sealed_of(dir, c, "11111111")).toEqual(realf);
     expect(shape(dir)).toEqual(sh);
     // The new PIN is the duress PIN everywhere: the real PIN cannot take
     // it, but can take the old one now; a key list opens under it.
-    expect(device_pin_with(dir, c, "1111", "3333")).toEqual(1);
-    expect(names_under(dir, c, "3333")).toEqual("");
-    expect(names_under(dir, c, "2222")).toEqual("\n");
+    expect(device_pin_with(dir, c, "11111111", "33333333")).toEqual(1);
+    expect(names_under(dir, c, "33333333")).toEqual("");
+    expect(names_under(dir, c, "22222222")).toEqual("\n");
     // Changed again under the duress PIN, then the real PIN changed to the
     // duress PIN given up.
-    expect(device_pin_with(dir, c, "3333", "4444")).toEqual(0);
-    expect(unlock_dir(dir, c, "4444").kind).toEqual(2);
-    expect(device_pin_with(dir, c, "1111", "3333")).toEqual(0);
-    expect(unlock_dir(dir, c, "3333").kind).toEqual(1);
-    expect(unlock_dir(dir, c, "1111").kind).toEqual(0);
-    expect(unlock_dir(dir, c, "4444").kind).toEqual(2);
-    expect(real_bytes(unlock_dir(dir, c, "3333"))).toEqual(real_bytes(r0));
-    expect(duress_bytes(unlock_dir(dir, c, "4444"))).toEqual(duress_bytes(d0));
+    expect(device_pin_with(dir, c, "33333333", "44444444")).toEqual(0);
+    expect(unlock_dir(dir, c, "44444444").kind).toEqual(2);
+    expect(device_pin_with(dir, c, "11111111", "33333333")).toEqual(0);
+    expect(unlock_dir(dir, c, "33333333").kind).toEqual(1);
+    expect(unlock_dir(dir, c, "11111111").kind).toEqual(0);
+    expect(unlock_dir(dir, c, "44444444").kind).toEqual(2);
+    expect(real_bytes(unlock_dir(dir, c, "33333333"))).toEqual(real_bytes(r0));
+    expect(duress_bytes(unlock_dir(dir, c, "44444444"))).toEqual(duress_bytes(d0));
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
@@ -163,23 +163,23 @@ test "a new duress PIN equal to the real one is acted: success shown, both PINs 
     Str dir = fresh_dir();
     DeviceConfig c = made(dir);
     Str sh = shape(dir);
-    Str durf = file_of(dir, c, "2222");
-    expect(device_pin_with(dir, c, "2222", "1111")).toEqual(0);
-    expect(unlock_dir(dir, c, "1111").kind).toEqual(1);
-    expect(unlock_dir(dir, c, "2222").kind).toEqual(2);
+    Str durf = file_of(dir, c, "22222222");
+    expect(device_pin_with(dir, c, "22222222", "11111111")).toEqual(0);
+    expect(unlock_dir(dir, c, "11111111").kind).toEqual(1);
+    expect(unlock_dir(dir, c, "22222222").kind).toEqual(2);
     // Its file was written again (other bytes, same size), as on a change.
-    expect(file_of(dir, c, "2222") == durf).toBeFalse();
+    expect(file_of(dir, c, "22222222") == durf).toBeFalse();
     expect(shape(dir)).toEqual(sh);
     // The real PIN refuses the duress PIN without naming it.
-    expect(device_pin_with(dir, c, "1111", "2222")).toEqual(1);
+    expect(device_pin_with(dir, c, "11111111", "22222222")).toEqual(1);
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 test "the key lists are sealed: no name in the files, listing needs the PIN, each PIN sees its own profile's" {
     Str dir = fresh_dir();
     DeviceConfig c = made(dir);
-    expect(add_key(dir, c, "1111", 0, "realkey", 5)).toEqual(0);
-    expect(add_key(dir, c, "2222", 5, "coerced", 6)).toEqual(0);
+    expect(add_key(dir, c, "11111111", 0, "realkey", 5)).toEqual(0);
+    expect(add_key(dir, c, "22222222", 5, "coerced", 6)).toEqual(0);
     // No plain list: security-keys is gone, the names are in no file.
     expect(filesystem.exists(dir + "/security-keys")).toBeFalse();
     Str all = hex_encode(get_file(profile_file(dir, "a"))) + hex_encode(get_file(profile_file(dir, "b"))) + hex_encode(get_file(dir + "/config.cbor"));
@@ -187,8 +187,8 @@ test "the key lists are sealed: no name in the files, listing needs the PIN, eac
     expect(str_contains(all, hex_encode(utf8(hex_encode(utf8("realkey")))))).toBeFalse();
     expect(str_contains(all, hex_encode(cred_of(5)))).toBeFalse();
     expect(key_list(dir)).toEqual(1);
-    expect(names_under(dir, c, "1111")).toEqual("realkey");
-    expect(names_under(dir, c, "2222")).toEqual("realkey,coerced");
+    expect(names_under(dir, c, "11111111")).toEqual("realkey");
+    expect(names_under(dir, c, "22222222")).toEqual("realkey,coerced");
     expect(names_under(dir, c, "9999")).toEqual("\n");
 }
 
@@ -196,63 +196,63 @@ test "the key lists are sealed: no name in the files, listing needs the PIN, eac
 test "a key added under the duress PIN is asked for at the next duress unlock, opens only the duress profile, and once removed is not asked for" {
     Str dir = fresh_dir();
     DeviceConfig c = made(dir);
-    Unlocked r0 = unlock_dir(dir, c, "1111");
-    Str realf = sealed_of(dir, c, "1111");
-    expect(add_key(dir, c, "2222", 0, "coerced", 6)).toEqual(0);
+    Unlocked r0 = unlock_dir(dir, c, "11111111");
+    Str realf = sealed_of(dir, c, "11111111");
+    expect(add_key(dir, c, "22222222", 0, "coerced", 6)).toEqual(0);
     // The duress unlock asks for it now: without it nothing opens (no
     // authenticator answers here), with its touch the duress profile does.
-    expect(unlock_dir(dir, c, "2222").kind).toEqual(0);
-    expect(touched(dir, c, "2222", 0).kind).toEqual(0);
-    expect(touched(dir, c, "2222", 7).kind).toEqual(0);
-    expect(touched(dir, c, "2222", 6).kind).toEqual(2);
+    expect(unlock_dir(dir, c, "22222222").kind).toEqual(0);
+    expect(touched(dir, c, "22222222", 0).kind).toEqual(0);
+    expect(touched(dir, c, "22222222", 7).kind).toEqual(0);
+    expect(touched(dir, c, "22222222", 6).kind).toEqual(2);
     // The real profile: no key asked for, its file as it was, and the
     // duress key's touch gives nothing that opens it.
-    expect(unlock_dir(dir, c, "1111").kind).toEqual(1);
-    expect(sealed_of(dir, c, "1111")).toEqual(realf);
-    Found fd = find_own(dir, c, stretch(c, pin_bytes("2222")), true);
+    expect(unlock_dir(dir, c, "11111111").kind).toEqual(1);
+    expect(sealed_of(dir, c, "11111111")).toEqual(realf);
+    Found fd = find_own(dir, c, stretch(c, pin_bytes("22222222")), true);
     OwnList od = fd.o;
     List(Secret(UInt(8))) wd = list_w_for(od.list, cred_of(6), out_of(6));
     expect(wd.len()).toEqual(32);
     Str rw = if (od.which == "a") { "b" } else { "a" };
     expect(read_blob(dir, rw, wd).len()).toEqual(0);
     // Removed under the duress PIN (with its touch): not asked for any more.
-    expect(remove_key(dir, c, "2222", 6, "coerced")).toEqual(0);
-    expect(unlock_dir(dir, c, "2222").kind).toEqual(2);
-    expect(names_under(dir, c, "2222")).toEqual("");
-    expect(real_bytes(unlock_dir(dir, c, "1111"))).toEqual(real_bytes(r0));
-    expect(sealed_of(dir, c, "1111")).toEqual(realf);
+    expect(remove_key(dir, c, "22222222", 6, "coerced")).toEqual(0);
+    expect(unlock_dir(dir, c, "22222222").kind).toEqual(2);
+    expect(names_under(dir, c, "22222222")).toEqual("");
+    expect(real_bytes(unlock_dir(dir, c, "11111111"))).toEqual(real_bytes(r0));
+    expect(sealed_of(dir, c, "11111111")).toEqual(realf);
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 test "a real key change reaches the duress profile too; a real key removed under the duress PIN is still the real profile's" {
     Str dir = fresh_dir();
     DeviceConfig c = made(dir);
-    expect(add_key(dir, c, "1111", 0, "main", 5)).toEqual(0);
+    expect(add_key(dir, c, "11111111", 0, "main", 5)).toEqual(0);
     // Both profiles ask for it now, and each opens with its touch.
-    expect(unlock_dir(dir, c, "1111").kind).toEqual(0);
-    expect(unlock_dir(dir, c, "2222").kind).toEqual(0);
-    expect(touched(dir, c, "1111", 5).kind).toEqual(1);
-    expect(touched(dir, c, "2222", 5).kind).toEqual(2);
+    expect(unlock_dir(dir, c, "11111111").kind).toEqual(0);
+    expect(unlock_dir(dir, c, "22222222").kind).toEqual(0);
+    expect(touched(dir, c, "11111111", 5).kind).toEqual(1);
+    expect(touched(dir, c, "22222222", 5).kind).toEqual(2);
     // Acted away under the duress PIN: the duress unlock does not ask for
     // it; the real one still does, and still opens only with it.
-    expect(remove_key(dir, c, "2222", 5, "main")).toEqual(0);
-    expect(unlock_dir(dir, c, "2222").kind).toEqual(2);
-    expect(unlock_dir(dir, c, "1111").kind).toEqual(0);
-    expect(touched(dir, c, "1111", 5).kind).toEqual(1);
-    expect(names_under(dir, c, "1111")).toEqual("main");
+    expect(remove_key(dir, c, "22222222", 5, "main")).toEqual(0);
+    expect(unlock_dir(dir, c, "22222222").kind).toEqual(2);
+    expect(unlock_dir(dir, c, "11111111").kind).toEqual(0);
+    expect(touched(dir, c, "11111111", 5).kind).toEqual(1);
+    expect(names_under(dir, c, "11111111")).toEqual("main");
     // A second real key and the first removed, under the real PIN: the
     // duress profile asks for the second.
-    expect(add_key(dir, c, "1111", 5, "backup", 8)).toEqual(0);
-    expect(remove_key(dir, c, "1111", 8, "main")).toEqual(0);
-    expect(names_under(dir, c, "1111")).toEqual("backup");
-    expect(names_under(dir, c, "2222")).toEqual("backup");
-    expect(touched(dir, c, "1111", 5).kind).toEqual(0);
-    expect(touched(dir, c, "1111", 8).kind).toEqual(1);
-    expect(touched(dir, c, "2222", 8).kind).toEqual(2);
+    expect(add_key(dir, c, "11111111", 5, "backup", 8)).toEqual(0);
+    expect(remove_key(dir, c, "11111111", 8, "main")).toEqual(0);
+    expect(names_under(dir, c, "11111111")).toEqual("backup");
+    expect(names_under(dir, c, "22222222")).toEqual("backup");
+    expect(touched(dir, c, "11111111", 5).kind).toEqual(0);
+    expect(touched(dir, c, "11111111", 8).kind).toEqual(1);
+    expect(touched(dir, c, "22222222", 8).kind).toEqual(2);
     // The last real key removed: the PIN alone opens both again.
-    expect(remove_key(dir, c, "1111", 8, "backup")).toEqual(0);
-    expect(unlock_dir(dir, c, "1111").kind).toEqual(1);
-    expect(unlock_dir(dir, c, "2222").kind).toEqual(2);
+    expect(remove_key(dir, c, "11111111", 8, "backup")).toEqual(0);
+    expect(unlock_dir(dir, c, "11111111").kind).toEqual(1);
+    expect(unlock_dir(dir, c, "22222222").kind).toEqual(2);
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
@@ -265,29 +265,29 @@ test "the files have one shape with and without a duress PIN, keys or changes un
     expect(shape(d2)).toEqual(sh);
     expect(get_file(profile_file(d1, "a")).len()).toEqual(profile_file_len());
     expect(get_file(profile_file(d1, "b")).len()).toEqual(profile_file_len());
-    expect(device_pin_with(d1, c1, "2222", "3333")).toEqual(0);
-    expect(add_key(d1, c1, "3333", 0, "coerced", 6)).toEqual(0);
+    expect(device_pin_with(d1, c1, "22222222", "33333333")).toEqual(0);
+    expect(add_key(d1, c1, "33333333", 0, "coerced", 6)).toEqual(0);
     expect(shape(d1)).toEqual(sh);
-    expect(add_key(d2, c2, "1111", 0, "main", 5)).toEqual(0);
-    expect(add_key(d1, c1, "1111", 0, "main", 5)).toEqual(0);
+    expect(add_key(d2, c2, "11111111", 0, "main", 5)).toEqual(0);
+    expect(add_key(d1, c1, "11111111", 0, "main", 5)).toEqual(0);
     expect(shape(d1)).toEqual(sh);
     expect(shape(d2)).toEqual(sh);
     // A real add writes both files, with or without a duress PIN.
     Str a2 = hex_encode(get_file(profile_file(d2, "a")));
     Str b2 = hex_encode(get_file(profile_file(d2, "b")));
-    expect(add_key(d2, c2, "1111", 5, "backup", 8)).toEqual(0);
+    expect(add_key(d2, c2, "11111111", 5, "backup", 8)).toEqual(0);
     expect(hex_encode(get_file(profile_file(d2, "a"))) == a2).toBeFalse();
     expect(hex_encode(get_file(profile_file(d2, "b"))) == b2).toBeFalse();
-    expect(unlock_dir(d2, c2, "2222").kind).toEqual(0);
+    expect(unlock_dir(d2, c2, "22222222").kind).toEqual(0);
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 test "under the duress PIN the fill policy change is acted: success shown, the device's policy unchanged" {
     Str dir = fresh_dir();
-    DeviceConfig c = made_with(dir, "2222");
-    expect(key_fills_pin(dir, "any", "1111")).toEqual(0);
+    DeviceConfig c = made_with(dir, "22222222");
+    expect(key_fills_pin(dir, "any", "11111111")).toEqual(0);
     expect(filesystem.read_all(dir + "/fill-policy")).toEqual("any\n");
-    expect(key_fills_pin(dir, "keys", "2222")).toEqual(0);
+    expect(key_fills_pin(dir, "keys", "22222222")).toEqual(0);
     expect(filesystem.read_all(dir + "/fill-policy")).toEqual("any\n");
     expect(key_fills_pin(dir, "keys", "9999")).toEqual(1);
 }
@@ -298,30 +298,30 @@ Str fill_under(Str dir, DeviceConfig c, Str pin) { return shown_fill_under(dir, 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 test "a fill policy change under the duress PIN shows in later lists and acts there; the file is not touched and never made" {
     Str dir = fresh_dir();
-    DeviceConfig c = made_with(dir, "2222");
+    DeviceConfig c = made_with(dir, "22222222");
     // No file yet: a duress change makes none (a real change never leaves
     // it missing once made, nor empty).
-    expect(key_fills_pin(dir, "keys", "2222")).toEqual(0);
+    expect(key_fills_pin(dir, "keys", "22222222")).toEqual(0);
     expect(filesystem.exists(dir + "/fill-policy")).toBeFalse();
     // The switch does not snap back: the duress profile shows what was set,
     // the real one what it had.
-    expect(fill_under(dir, c, "2222")).toEqual("keys");
-    expect(fill_under(dir, c, "1111")).toEqual("any");
+    expect(fill_under(dir, c, "22222222")).toEqual("keys");
+    expect(fill_under(dir, c, "11111111")).toEqual("any");
     // A real change: the file and both profiles (as a real key change
     // reaches the duress profile).
-    expect(key_fills_pin(dir, "any", "1111")).toEqual(0);
+    expect(key_fills_pin(dir, "any", "11111111")).toEqual(0);
     expect(filesystem.read_all(dir + "/fill-policy")).toEqual("any\n");
-    expect(fill_under(dir, c, "1111")).toEqual("any");
-    expect(fill_under(dir, c, "2222")).toEqual("any");
+    expect(fill_under(dir, c, "11111111")).toEqual("any");
+    expect(fill_under(dir, c, "22222222")).toEqual("any");
     // Under duress again: shown there, the file byte for byte as it was.
     List(Int) before = get_file(dir + "/fill-policy");
-    expect(key_fills_pin(dir, "keys", "2222")).toEqual(0);
+    expect(key_fills_pin(dir, "keys", "22222222")).toEqual(0);
     expect(hex_encode(get_file(dir + "/fill-policy"))).toEqual(hex_encode(before));
-    expect(fill_under(dir, c, "2222")).toEqual("keys");
-    expect(fill_under(dir, c, "1111")).toEqual("any");
+    expect(fill_under(dir, c, "22222222")).toEqual("keys");
+    expect(fill_under(dir, c, "11111111")).toEqual("any");
     // `key list --pin` reports it last (and unlock_v2 obeys the same value).
-    expect(key_fills_pin(dir, "keys", "1111")).toEqual(0);
-    expect(fill_under(dir, c, "2222")).toEqual("keys");
+    expect(key_fills_pin(dir, "keys", "11111111")).toEqual(0);
+    expect(fill_under(dir, c, "22222222")).toEqual("keys");
     expect(filesystem.read_all(dir + "/fill-policy")).toEqual("keys\n");
 }
 
@@ -351,7 +351,7 @@ Int add_long(Str dir, DeviceConfig c, Str pin, Int t, Str name, Int n) {
 @requires(filesystem, device, declassify, provision, network, environment)
 Int fill_duress(Str dir, DeviceConfig c, Int i, Int ok) {
     if (i >= 12) { return ok; }
-    Int r = add_long(dir, c, "2222", if (i == 0) { 0 } else { 20 }, f"k{i}", 20 + i);
+    Int r = add_long(dir, c, "22222222", if (i == 0) { 0 } else { 20 }, f"k{i}", 20 + i);
     return fill_duress(dir, c, i + 1, if (r == 0) { ok + 1 } else { ok });
 }
 
@@ -361,17 +361,17 @@ test "keys added under the duress PIN cannot block a real key add; both lists ha
     DeviceConfig c = made(dir);
     expect(fill_duress(dir, c, 0, 0)).toEqual(max_keys());
     // The real add is made; the duress list, full, is kept as it was.
-    expect(add_long(dir, c, "1111", 0, "main", 5)).toEqual(0);
-    expect(names_under(dir, c, "1111")).toEqual("main");
-    expect(str_split(names_under(dir, c, "2222"), ",").len()).toEqual(max_keys());
-    expect(str_contains(names_under(dir, c, "2222"), "main")).toBeFalse();
-    expect(touched_long(dir, c, "1111", 5).kind).toEqual(1);
-    expect(touched_long(dir, c, "2222", 20).kind).toEqual(2);
+    expect(add_long(dir, c, "11111111", 0, "main", 5)).toEqual(0);
+    expect(names_under(dir, c, "11111111")).toEqual("main");
+    expect(str_split(names_under(dir, c, "22222222"), ",").len()).toEqual(max_keys());
+    expect(str_contains(names_under(dir, c, "22222222"), "main")).toBeFalse();
+    expect(touched_long(dir, c, "11111111", 5).kind).toEqual(1);
+    expect(touched_long(dir, c, "22222222", 20).kind).toEqual(2);
     // The limit is the same for the real list, which carries more lines.
     Str d2 = fresh_dir();
     DeviceConfig c2 = made(d2);
     expect(fill_real(d2, c2, 0, 0)).toEqual(max_keys());
-    expect(str_split(names_under(d2, c2, "1111"), ",").len()).toEqual(max_keys());
+    expect(str_split(names_under(d2, c2, "11111111"), ",").len()).toEqual(max_keys());
     List(SecKey) eight = long_keys(0, []);
     expect(keys_fit(eight)).toBeTrue();
     expect(keys_fit(eight.concat([SecKey {.name = "x", .cred_id = [1], .cred_point = [], .sealed = []}]))).toBeFalse();
@@ -380,7 +380,7 @@ test "keys added under the duress PIN cannot block a real key add; both lists ha
 @requires(filesystem, device, declassify, provision, network, environment)
 Int fill_real(Str dir, DeviceConfig c, Int i, Int ok) {
     if (i >= 12) { return ok; }
-    Int r = add_long(dir, c, "1111", if (i == 0) { 0 } else { 30 }, f"r{i}", 30 + i);
+    Int r = add_long(dir, c, "11111111", if (i == 0) { 0 } else { 30 }, f"r{i}", 30 + i);
     return fill_real(dir, c, i + 1, if (r == 0) { ok + 1 } else { ok });
 }
 

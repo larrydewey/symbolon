@@ -489,11 +489,15 @@ Bool remind() {
     if (str_len(d) == 0) { return false; }
     Bool due = security_update_due(d);
     if (due) { eprintln(security_update_reminder(d)); }
+    // The move off the legacy Argon2id parameters (device.resid kdf_dual),
+    // from the configuration alone.
+    Bool kdf = !due && args.get(2) != "security-update" && kdf_update_due(d);
+    if (kdf) { eprintln(kdf_update_reminder(d)); }
     // The key refresh after the Paillier nonce fix (migrate.resid), also
     // from the files alone.
     Bool refresh = args.get(2) != "security-update" && reshare_due_here(d);
     if (refresh && !due) { eprintln(reshare_reminder(d)); }
-    return due || refresh;
+    return due || kdf || refresh;
 }
 
 // The first of the arguments 3-5 that is a device directory.

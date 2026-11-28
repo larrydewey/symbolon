@@ -332,9 +332,10 @@ pub Int link_new(Str dir, Str hosts, Bool unprotected, Bool keystore, Bool fast,
     DeviceConfig pc = prev else { return_cfg() };
     Bool made = filesystem.exists(dir + "/config.cbor");
     if (made && (pc.party.len() == 0 || pc.log_id.len() > 0)) { return dfail("already set up"); }
+    if (fast && !fast_kdf_allowed()) { return dfail(fast_kdf_refusal()); }
     Str pin = read_pin();
     Str dpin = read_pin();
-    if (str_len(pin) < 4) { return dfail("a PIN of at least 4 characters"); }
+    if (!pin_long_enough(pin) || (str_len(dpin) > 0 && !pin_long_enough(dpin))) { return dfail(pin_floor_text()); }
     if (dpin == pin) { return dfail("the duress PIN must differ from the PIN"); }
     if (made && unlock_dir(dir, pc, pin).kind != 1) { return dfail("wrong PIN (this device was made by an earlier try: use the PIN chosen then)"); }
     List(Str) hs = if (str_len(hosts) == 0) { [] } else { str_split(hosts, ",") };

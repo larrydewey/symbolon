@@ -1,0 +1,214 @@
+// D-7: what protects the PIN on an unprotected device (no TPM), whose
+// profile files open with the PIN alone.
+// - New devices stretch the PIN under the SPEC's Argon2id parameters
+//   (256 MiB, 3 passes), not the legacy ones (19 MiB, 2 passes).
+// - A new or changed PIN (and duress PIN) has at least 8 characters; a
+//   PIN chosen before under the old minimum of 4 still opens its device.
+// - A device made under the legacy parameters has each profile moved to
+//   the SPEC's at its next unlock under that profile's PIN (both files
+//   written whole), after which the legacy stretch opens nothing; `device
+//   security-update` (both PINs) finishes it, and a configuration edited
+//   back to weaker parameters brings back nothing weaker.
+// - `--fast-kdf` needs SYMBOLON_TEST_FAST_KDF=1 (run these tests without
+//   it).
+// - The first security key of the real profile seals its blob under a
+//   fresh W: a copy of the files from before the key gives a W that opens
+//   nothing written after.
+// Devices in target/test-kdfpin/, a fresh directory per test. A legacy
+// device is made as a test device whose profiles are then sealed again
+// under the legacy stretch, its configuration naming the legacy
+// parameters: what a device made before this change holds.
+
+import "../types.resid";
+import "../duress/duress.resid";
+import "state.resid";
+import "common.resid";
+import "device.resid";
+import "fidokey.resid";
+import "keycli.resid";
+import "secupdate.resid";
+import "crypto.resid";
+import "word.resid";
+
+List(Int) rep(Int b, Int n) { return if (n <= 0) { [] } else { [b].concat(rep(b, n - 1)) }; }
+
+@requires(filesystem)
+Str fresh_dir() {
+    _ = filesystem.create_dir("target");
+    _ = filesystem.create_dir("target/test-kdfpin");
+    Str d = "target/test-kdfpin/" + hex_encode(random_bytes(8));
+    _ = filesystem.create_dir(d);
+    return d;
+}
+
+DeviceConfig cfg_none() {
+    return DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = true, .argon_m_kib = 0, .argon_t = 0, .salt = [],
+        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
+}
+
+DeviceConfig with_params(DeviceConfig c, Int m, Int t) {
+    return DeviceConfig {.relay_host = c.relay_host, .relay_port = c.relay_port, .ca = c.ca, .witnesses = c.witnesses, .unprotected = c.unprotected,
+        .argon_m_kib = m, .argon_t = t, .salt = c.salt, .tpm_dk = c.tpm_dk, .tpm_unlock_a = c.tpm_unlock_a, .tpm_unlock_b = c.tpm_unlock_b,
+        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = c.hpke_pub, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers};
+}
+
+@requires(filesystem)
+DeviceConfig cfg(Str dir) { return load_config(dir) else { cfg_none() }; }
+
+Str pin() { return "24682468"; }
+Str dpin() { return "13571357"; }
+
+// An unprotected device, its log id set (no relay is asked).
+@requires(filesystem, device, declassify, provision, network, environment)
+DeviceConfig made(Str dir, Str p, Str d, Bool fast) {
+    _ = device_new_pins(dir, "relay.invalid", 1, true, false, fast, "", p, d);
+    DeviceConfig c = with_log(cfg(dir), [], rep(9, 32), 0, []);
+    _ = save_config(dir, c);
+    return c;
+}
+
+// The profile `p` opens sealed again, as it is, under PIN `np` stretched
+// under (m, t): both files written, as a PIN change writes them.
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Bool reseal(Str dir, DeviceConfig c, Str p, Str np, Int m, Int t) {
+    Unlocked u = unlock_dir(dir, c, p);
+    if (u.kind != 1 && u.kind != 2) { return false; }
+    OwnList o = open_own(dir, u.ukey);
+    List(Secret(UInt(8))) nk = unlock_key(pin_stretch(pin_bytes(np), c.salt, m, t), c.salt);
+    List(Secret(UInt(8))) none = [];
+    List(Secret(UInt(8))) plain = if (u.kind == 1) { encode_real(u.real) else { none } } else { encode_duress(u.duress) else { none } };
+    List(Int) blob = seal_blob(nk, random_bytes(12), plain);
+    Bool ok = write_change(dir, o, o.list, nk, u.wrap, blob, duress_list(dir, o));
+    return ok;
+}
+
+// A device as one made before this change: PIN and duress PIN under the
+// legacy parameters, which its configuration names.
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+DeviceConfig legacy_device(Str dir) {
+    DeviceConfig c = made(dir, pin(), dpin(), true);
+    _ = reseal(dir, c, pin(), pin(), 19456, 2);
+    _ = reseal(dir, c, dpin(), dpin(), 19456, 2);
+    DeviceConfig l = with_params(c, 19456, 2);
+    _ = save_config(dir, l);
+    return l;
+}
+
+// Which profile file `p` stretched under (m, t) opens ("" for none).
+@requires(filesystem, device, declassify, provision, network, environment)
+Str opens_under(Str dir, DeviceConfig c, Str p, Int m, Int t) {
+    Found f = find_own(dir, c, pin_stretch(pin_bytes(p), c.salt, m, t), true);
+    OwnList o = f.o;
+    return o.which;
+}
+
+@requires(filesystem, declassify)
+Str real_bytes(Unlocked u) { return hex_encode(reveal(u.real.share)) + hex_encode(reveal(u.real.cc)) + hex_encode(reveal(u.real.vault_key)) + hex_encode(reveal(u.real.dek)); }
+
+@requires(filesystem, declassify)
+Str duress_bytes(Unlocked u) { return hex_encode(reveal(u.duress.share)) + hex_encode(reveal(u.duress.subkey)) + hex_encode(reveal(u.duress.vault_key)) + hex_encode(reveal(u.duress.hpke_priv)); }
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "a new device stretches the PIN under the SPEC's parameters, 256 MiB and 3 passes" {
+    expect(argon_m_kib()).toEqual(262144);
+    expect(argon_t()).toEqual(3);
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir, pin(), "", false);
+    expect(c.argon_m_kib).toEqual(262144);
+    expect(c.argon_t).toEqual(3);
+    expect(opens_under(dir, c, pin(), 19456, 2)).toEqual("");
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "a PIN or duress PIN shorter than 8 characters is refused when chosen; one chosen before still opens" {
+    Str d1 = fresh_dir();
+    expect(device_new_pins(d1, "relay.invalid", 1, true, false, true, "", "1234567", "")).toEqual(1);
+    expect(filesystem.exists(d1 + "/config.cbor")).toBeFalse();
+    Str d2 = fresh_dir();
+    expect(device_new_pins(d2, "relay.invalid", 1, true, false, true, "", pin(), "1357")).toEqual(1);
+    expect(filesystem.exists(d2 + "/config.cbor")).toBeFalse();
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir, pin(), dpin(), true);
+    expect(device_pin_with(dir, c, pin(), "7777777")).toEqual(1);
+    expect(device_pin_with(dir, c, dpin(), "7777777")).toEqual(1);
+    expect(unlock_dir(dir, c, "7777777").kind).toEqual(0);
+    // A 4-character PIN from before (sealed as a change under the old
+    // minimum made it) opens, and can be changed to a longer one.
+    expect(reseal(dir, c, pin(), "2468", 64, 1)).toBeTrue();
+    expect(unlock_dir(dir, c, "2468").kind).toEqual(1);
+    expect(device_pin_with(dir, c, "2468", "86428642")).toEqual(0);
+    expect(unlock_dir(dir, c, "86428642").kind).toEqual(1);
+    expect(unlock_dir(dir, c, "2468").kind).toEqual(0);
+    expect(unlock_dir(dir, c, dpin()).kind).toEqual(2);
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "a legacy device's profile moves to the SPEC's parameters at its next unlock, under either PIN, and the legacy stretch opens it no more" {
+    Str dir = fresh_dir();
+    DeviceConfig c = legacy_device(dir);
+    expect(opens_under(dir, c, pin(), 19456, 2) == "").toBeFalse();
+    expect(opens_under(dir, c, dpin(), 19456, 2) == "").toBeFalse();
+    Unlocked r0 = unlock_dir(dir, c, pin());
+    expect(r0.kind).toEqual(1);
+    // The real profile has moved; its legacy header is gone.
+    expect(opens_under(dir, c, pin(), 19456, 2)).toEqual("");
+    // The duress profile has not been unlocked: it is as it was.
+    expect(opens_under(dir, c, dpin(), 19456, 2) == "").toBeFalse();
+    Unlocked d0 = unlock_dir(dir, c, dpin());
+    expect(d0.kind).toEqual(2);
+    expect(opens_under(dir, c, dpin(), 19456, 2)).toEqual("");
+    // Both open again, to what they held.
+    Unlocked r1 = unlock_dir(dir, c, pin());
+    expect(r1.kind).toEqual(1);
+    expect(real_bytes(r1)).toEqual(real_bytes(r0));
+    expect(unlock_dir(dir, c, "99999999").kind).toEqual(0);
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "while the duress profile is under the legacy parameters a new PIN equal to the duress PIN is still refused" {
+    Str dir = fresh_dir();
+    DeviceConfig c = legacy_device(dir);
+    expect(device_pin_with(dir, c, pin(), dpin())).toEqual(1);
+    // The duress profile is still under its PIN, as it was, and the real
+    // one moved (each 256 MiB stretch stays in a test binary's memory to
+    // its end, so these checks use the cheap legacy stretch).
+    expect(opens_under(dir, c, dpin(), 19456, 2) == "").toBeFalse();
+    expect(opens_under(dir, c, pin(), 19456, 2)).toEqual("");
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "--fast-kdf is refused without SYMBOLON_TEST_FAST_KDF=1, before anything is made" {
+    Str dir = fresh_dir();
+    expect(device_new(dir, "relay.invalid", 1, true, false, true, "")).toEqual(1);
+    expect(filesystem.exists(dir + "/log")).toBeFalse();
+    expect(filesystem.exists(dir + "/config.cbor")).toBeFalse();
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "the first security key seals the real profile under a fresh W: a copy of the files from before gives a W that opens nothing after" {
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir, pin(), dpin(), true);
+    Str copy = fresh_dir();
+    _ = filesystem.write_bytes(copy + "/profile_a", get_file(profile_file(dir, "a")));
+    _ = filesystem.write_bytes(copy + "/profile_b", get_file(profile_file(dir, "b")));
+    Unlocked u = unlock_dir(dir, c, pin());
+    expect(u.kind).toEqual(1);
+    List(Secret(UInt(8))) out = secret_bytes(rep(5, 32));
+    List(Int) cred = rep(5, 16);
+    expect(key_add_commit(dir, c, u, "k1", cred, [4].concat(rep(2, 64)), out)).toEqual(0);
+    OwnList old = open_own(copy, u.ukey);
+    expect(old.list.w.len()).toEqual(32);
+    // The copy's W opens the copy's blob, and not the device's now.
+    expect(open_wblob(old.list.w, old.which, get_file(profile_file(copy, old.which))).len()).toEqual(blob_len());
+    expect(open_wblob(old.list.w, old.which, get_file(profile_file(dir, old.which))).len()).toEqual(0);
+    // The key gives the new W, which opens it; the PIN alone does not.
+    OwnList now = open_own(dir, u.ukey);
+    expect(now.list.w.len()).toEqual(0);
+    List(Secret(UInt(8))) w = list_w_for(now.list, cred, out);
+    expect(open_wblob(w, now.which, get_file(profile_file(dir, now.which))).len()).toEqual(blob_len());
+    // The duress profile asks for the key too, and opens with it.
+    Found fd = find_own(dir, c, stretch(c, pin_bytes(dpin())), true);
+    OwnList od = fd.o;
+    List(Secret(UInt(8))) wd = list_w_for(od.list, cred, out);
+    expect(unlock(fd.k, read_blob(dir, od.which, wd), []).kind).toEqual(2);
+}

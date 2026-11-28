@@ -37,6 +37,7 @@ import "../net/services.resid";
 import "state.resid";
 import "common.resid";
 import "device.resid";
+import "../duress/duress.resid";
 import "serials.resid";
 import "orgtypes.resid";
 import "orgcore.resid";
@@ -67,7 +68,7 @@ import "hpke.resid";
 import "shamir.resid";
 
 pub OrgPolicy default_policy() {
-    return OrgPolicy {.min_pin_len = 4, .allow_biometric = true, .allow_duress = true, .allow_offline_copy = true, .max_offline_days = 0,
+    return OrgPolicy {.min_pin_len = pin_floor(), .allow_biometric = true, .allow_duress = true, .allow_offline_copy = true, .max_offline_days = 0,
                       .allow_personal_export = true, .require_attestation = [], .password_rules = ""};
 }
 
@@ -471,8 +472,8 @@ Result(Int, Str) count(Str v, Int lo, Int hi) {
     return Ok(n);
 }
 
-Result(OrgPolicy, Str) changed_policy(OrgPolicy p, Str k, Str v) {
-    if (k == "min_pin_len") { Int n = count(v, 4, 32)?; return Ok(OrgPolicy {.min_pin_len = n, .allow_biometric = p.allow_biometric, .allow_duress = p.allow_duress, .allow_offline_copy = p.allow_offline_copy, .max_offline_days = p.max_offline_days, .allow_personal_export = p.allow_personal_export, .require_attestation = p.require_attestation, .password_rules = p.password_rules}); }
+pub Result(OrgPolicy, Str) changed_policy(OrgPolicy p, Str k, Str v) {
+    if (k == "min_pin_len") { Int n = count(v, pin_floor(), 32)?; return Ok(OrgPolicy {.min_pin_len = n, .allow_biometric = p.allow_biometric, .allow_duress = p.allow_duress, .allow_offline_copy = p.allow_offline_copy, .max_offline_days = p.max_offline_days, .allow_personal_export = p.allow_personal_export, .require_attestation = p.require_attestation, .password_rules = p.password_rules}); }
     if (k == "allow_biometric") { Bool b = flag(v)?; return Ok(OrgPolicy {.min_pin_len = p.min_pin_len, .allow_biometric = b, .allow_duress = p.allow_duress, .allow_offline_copy = p.allow_offline_copy, .max_offline_days = p.max_offline_days, .allow_personal_export = p.allow_personal_export, .require_attestation = p.require_attestation, .password_rules = p.password_rules}); }
     if (k == "allow_duress") { Bool b = flag(v)?; return Ok(OrgPolicy {.min_pin_len = p.min_pin_len, .allow_biometric = p.allow_biometric, .allow_duress = b, .allow_offline_copy = p.allow_offline_copy, .max_offline_days = p.max_offline_days, .allow_personal_export = p.allow_personal_export, .require_attestation = p.require_attestation, .password_rules = p.password_rules}); }
     if (k == "allow_offline_copy") { Bool b = flag(v)?; return Ok(OrgPolicy {.min_pin_len = p.min_pin_len, .allow_biometric = p.allow_biometric, .allow_duress = p.allow_duress, .allow_offline_copy = b, .max_offline_days = p.max_offline_days, .allow_personal_export = p.allow_personal_export, .require_attestation = p.require_attestation, .password_rules = p.password_rules}); }
