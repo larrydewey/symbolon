@@ -9,9 +9,16 @@
 //
 // Layer 8 of PLAN-CGGMP.md is open: CGGMP21 holds key shares and nonces as
 // public List(UInt(64)). The tweak is derived as a secret and crosses into
-// the protocol at one named point, `tweak_scalar` ("tweak into CGGMP
-// reference implementation"); that declassify is a release blocker and goes
-// away with layer 8.
+// the protocol at one named point, `tweak_scalar` (C-8: the reason says
+// what is released and why: tau, the device's per-credential tweak, as the
+// scalar the library and P = X + tau*G take; only the device that derives
+// it from its chain code ever holds it, cggmp_blind keeps it from the
+// other parties). That declassify is a release blocker and goes away with
+// layer 8: CgConfig, its shares and the signing session are the Resid
+// library's (lib/cggmp.resid), whose secret-typed counterpart
+// (lib/cggmp_secret_*.resid) has types and the tweak but no key
+// generation, re-share or signing yet, so Symbolon cannot hold its shares
+// as Secret without that library work.
 
 import "../types.resid";
 import "../core/log.resid";
@@ -74,7 +81,7 @@ pub List(Secret(UInt(8))) tweak_bytes(List(Secret(UInt(8))) cc, Str rp_id, List(
 // the one declassification of the threshold layer.
 @requires(declassify)
 pub List(UInt(64)) tweak_scalar(List(Secret(UInt(8))) cc, Str rp_id, List(Int) nonce) {
-    List(Int) b = ints_of(declassify(secret_join(tweak_bytes(cc, rp_id, nonce)), "tweak into CGGMP reference implementation"), 0, ListBuf());
+    List(Int) b = ints_of(declassify(secret_join(tweak_bytes(cc, rp_id, nonce)), "tau, this device's per-credential tweak, as the scalar the CGGMP21 library (public limbs until PLAN-CGGMP layer 8) and P = X + tau*G take; it never leaves the device (cggmp_blind)"), 0, ListBuf());
     return sc_of_bytes(b);
 }
 
