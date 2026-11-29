@@ -175,6 +175,9 @@ type WitnessCosignature = {
     List(Int) witness_key;
     List(Int) signature;
     UInt(64) witness_time;
+    // The timed form (SPEC 20.3, B-01): ES256 over ["symbolon v1 witness
+    // timed", log, seq, digest, time]; [] from a witness that predates it.
+    List(Int) signature_t; //@ default, skip_encoding_if = "no_bytes"
 };
 
 // A delayed event at the head (SPEC 8.2, 13.4): its sequence, its body tag

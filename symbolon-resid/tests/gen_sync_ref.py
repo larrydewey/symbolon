@@ -64,7 +64,7 @@ wrong_seq = (wk[0][1], sign(wk[0][0], wmsg(log_id, seq + 1, digest)), 1)
 def cs(c, l=None, s=seq, d=None):
     key, sg, t = c
     return (f'WitnessCosignature {{ .log_id = {L(l or log_id)}, .sequence = {s}, .digest = {L(d or digest)}, '
-            f'.witness_key = {L(key)}, .signature = {L(sg)}, .witness_time = {t} }}')
+            f'.witness_key = {L(key)}, .signature = {L(sg)}, .witness_time = {t}, .signature_t = [] }}')
 
 
 out = f'''// The sync checks (src/sync/sync.resid) against bytes and signatures made by

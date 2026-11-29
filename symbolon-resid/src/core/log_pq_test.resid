@@ -87,21 +87,21 @@ List(EventSig) comp_sigs(List(Int) who, List(Int) msg, Int i, ListBuf(EventSig) 
 }
 
 List(WitnessCosignature) cosigs1(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time) {
-    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7), .signature = es256(7, witness_message(l, seq, d)), .witness_time = time},
-            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = es256(8, witness_message(l, seq, d)), .witness_time = time}];
+    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7), .signature = es256(7, witness_message(l, seq, d)), .witness_time = time, .signature_t = []},
+            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = es256(8, witness_message(l, seq, d)), .witness_time = time, .signature_t = []}];
 }
 
 List(WitnessCosignature) cosigs2_es(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time) {
     List(Int) m = witness_message2(l, seq, d, time);
-    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7), .signature = es256(7, m), .witness_time = time},
-            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = es256(8, m), .witness_time = time}];
+    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7), .signature = es256(7, m), .witness_time = time, .signature_t = []},
+            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = es256(8, m), .witness_time = time, .signature_t = []}];
 }
 
 @requires(declassify)
 List(WitnessCosignature) cosigs2_comp(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time) {
     List(Int) m = witness_message2(l, seq, d, time);
-    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7), .signature = comp(7, m, witness_ctx2()), .witness_time = time},
-            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = comp(8, m, witness_ctx2()), .witness_time = time}];
+    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7), .signature = comp(7, m, witness_ctx2()), .witness_time = time, .signature_t = []},
+            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = comp(8, m, witness_ctx2()), .witness_time = time, .signature_t = []}];
 }
 
 // An event of suite `suite` signed by `who` (both halves in suite 2, or when
@@ -378,7 +378,7 @@ test "in suite 2 the witness time is signed: a moved time is refused" {
 }
 
 WitnessCosignature retime(WitnessCosignature c, UInt(64) t) {
-    return WitnessCosignature {.log_id = c.log_id, .sequence = c.sequence, .digest = c.digest, .witness_key = c.witness_key, .signature = c.signature, .witness_time = t};
+    return WitnessCosignature {.log_id = c.log_id, .sequence = c.sequence, .digest = c.digest, .witness_key = c.witness_key, .signature = c.signature, .witness_time = t, .signature_t = []};
 }
 
 // The suite-1 flaw itself, kept visible: a suite-1 co-signature's time is

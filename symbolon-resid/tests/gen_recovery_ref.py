@@ -176,9 +176,13 @@ log_id = sha(e0)
 def wmsg(seq, d): return arr([tstr('symbolon v1 witness'), bstr(log_id), uint(seq), bstr(d)])
 
 
+# The timed form (SPEC 20.3, B-01): the witness signs its time too.
+def wmsg_t(seq, d, t): return arr([tstr('symbolon v1 witness timed'), bstr(log_id), uint(seq), bstr(d), uint(t)])
+
+
 def cosigs(seq, d, t):
     return '[' + ', '.join(f'WitnessCosignature {{ .log_id = {L(log_id)}, .sequence = {seq}, .digest = {L(d)}, .witness_key = {L(wit[i][1])}, '
-                           f'.signature = {L(sign(wit[i][0], wmsg(seq, d)))}, .witness_time = {t + i} }}' for i in range(3)) + ']'
+                           f'.signature = {L(sign(wit[i][0], wmsg(seq, d)))}, .witness_time = {t + i}, .signature_t = {L(sign(wit[i][0], wmsg_t(seq, d, t + i)))} }}' for i in range(3)) + ']'
 
 
 def sigs(who, msg): return '[' + ', '.join(f'EventSig {{ .signer = {L(p.id)}, .sig = {L(sign(p.dk, msg))} }}' for p in who) + ']'

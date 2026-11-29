@@ -48,10 +48,10 @@ List(EventSig) sigs(List(Int) who, List(Int) msg, Int i, List(EventSig) acc) {
 List(WitnessCosignature) cosig(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time) {
     return [WitnessCosignature {
                 .log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7),
-                .signature = sign(7, witness_message(l, seq, d)), .witness_time = time },
+                .signature = sign(7, witness_message(l, seq, d)), .witness_time = time, .signature_t = [] },
             WitnessCosignature {
                 .log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8),
-                .signature = sign(8, witness_message(l, seq, d)), .witness_time = time }];
+                .signature = sign(8, witness_message(l, seq, d)), .witness_time = time, .signature_t = [] }];
 }
 
 SignedEvent e0(List(Int) who) {
@@ -341,4 +341,76 @@ test "a kit recovery keeps the vault OPRF key" {
     Result(VerifiedHead, SymbolonError) late = il_verify(l, [e0_kit([2, 3]), add, ev], 3000 + 86400, lambda(x) { false });
     expect(epoch_of(late)).toEqual(2);
     expect(kv_of(late).len()).toEqual(2);
+}
+
+// ─── B-01: witness co-signatures that sign their time (SPEC 20.3) ───
+
+// The witnesses' timed form, `t_signed` the time they signed (the time
+// carried may differ, as a relay that moves it makes it).
+List(WitnessCosignature) cosig_t(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time, UInt(64) t_signed) {
+    return [WitnessCosignature {
+                .log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7),
+                .signature = sign(7, witness_message(l, seq, d)), .witness_time = time, .signature_t = sign(7, witness_message_t(l, seq, d, t_signed)) },
+            WitnessCosignature {
+                .log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8),
+                .signature = sign(8, witness_message(l, seq, d)), .witness_time = time, .signature_t = sign(8, witness_message_t(l, seq, d, t_signed)) }];
+}
+
+SignedEvent timed(SignedEvent e, UInt(64) time, UInt(64) t_signed) {
+    List(Int) d = sha256_bytes(e.encoded);
+    Option(List(Int)) ol = e.payload.log_id;
+    List(Int) l = ol else { d };
+    return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = cosig_t(l, e.payload.sequence, d, time, t_signed), .sigs2 = [], .cosigs2 = []};
+}
+
+test "an untimed suite-1 log still verifies, as before" {
+    List(Int) l = log_id();
+    SignedEvent ev = next(1, 1, enc(0), SetPolicyBody(policy(172800)), [2, 3], 2000);
+    expect(delay_of(il_verify(l, [e0([2, 3]), ev], 2000, lambda(x) { false }))).toEqual(172800);
+}
+
+test "once an event's time is signed, every later one's must be" {
+    List(Int) l = log_id();
+    SignedEvent ev = timed(next(1, 1, enc(0), SetPolicyBody(policy(172800)), [2, 3], 2000), 2000, 2000);
+    SignedEvent untimed = next(2, 2, enc(1), SetPolicyBody(policy(259200)), [2, 3], 3000);
+    expect(ok(il_verify(l, [e0([2, 3]), ev], 3000, lambda(x) { false }))).toBeTrue();
+    // A relay that strips the timed signatures cannot take the log back.
+    expect(ok(il_verify(l, [e0([2, 3]), ev, untimed], 3000, lambda(x) { false }))).toBeFalse();
+    expect(ok(il_verify(l, [e0([2, 3]), ev, timed(untimed, 3000, 3000)], 3000, lambda(x) { false }))).toBeTrue();
+}
+
+test "a timed recovery's delay runs from its signed time, and a moved time is not signed" {
+    List(Int) l = log_id();
+    UInt(64) t = (UInt(64))(b01_cutoff() + 5000);
+    SignedEvent first = timed(next(1, 1, enc(0), SetPolicyBody(policy(86400)), [2, 3], 1500), 1500, 1500);
+    SignedEvent rec = timed(recover_ev(2, 2, enc(1), 20, t), t, t);
+    List(SignedEvent) es = [e0_kit([2, 3]), retarget(first), rec];
+    // After the dated point a timed recovery still takes effect, at its signed time plus the delay.
+    expect(pending_n(il_verify(l, es, (Int)t + 86399, lambda(x) { false }))).toEqual(1);
+    expect(pending_n(il_verify(l, es, (Int)t + 86400, lambda(x) { false }))).toEqual(0);
+    // The relay sets the recovery's time back to its predecessor's: the
+    // timed signatures cover the real time, so the moved one is unsigned,
+    // which this log (timed since event 1) refuses.
+    SignedEvent moved = timed(recover_ev(2, 2, enc(1), 20, t), 1500, t);
+    expect(ok(il_verify(l, [e0_kit([2, 3]), retarget(first), moved], (Int)t + 10, lambda(x) { false }))).toBeFalse();
+}
+
+// e0_kit's field 6 for event 1 (recover_ev keeps [id32(50)] only after a recover).
+SignedEvent retarget(SignedEvent e) {
+    EventPayload p = e.payload;
+    EventPayload kp = EventPayload {.log_id = p.log_id, .sequence = p.sequence, .predecessor_digest = p.predecessor_digest, .suite = p.suite, .body = p.body,
+                                    .next_recovery_key_digests = [sha256_bytes(pubk(20))], .advisory_time = 0};
+    return SignedEvent {.payload = kp, .encoded = e.encoded, .sigs = e.sigs, .cosigs = e.cosigs, .sigs2 = [], .cosigs2 = []};
+}
+
+test "an untimed recovery takes effect only before the dated point (B-01)" {
+    List(Int) l = log_id();
+    SignedEvent ev = recover_ev(1, 1, enc(0), 20, 2000);
+    // Before it: as before, at a signed now once the delay has run.
+    expect(pending_n(il_verify(l, [e0_kit([2, 3]), ev], 2000 + 86400, lambda(x) { false }))).toEqual(0);
+    // After it: never; the recovery must be filed again with timed witnesses.
+    expect(pending_n(il_verify(l, [e0_kit([2, 3]), ev], b01_cutoff() + 1, lambda(x) { false }))).toEqual(1);
+    // A veto of it still works.
+    SignedEvent veto = retarget(next(2, 2, enc(1), VetoBody(1), [2], 3000));
+    expect(pending_n(il_verify(l, [e0_kit([2, 3]), ev, veto], b01_cutoff() + 1, lambda(x) { false }))).toEqual(0);
 }
