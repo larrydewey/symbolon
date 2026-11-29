@@ -1,6 +1,5 @@
 // The move to format 3: on a device still under the legacy Argon2id
-// parameters (D-7), cut short, and with its files put back from before
-// it. Apart from format3_test for its memory budget (each stretch under
+// parameters (D-7), and with its files put back from before it. Apart from format3_test for its memory budget (each stretch under
 // the SPEC's parameters takes 256 MiB); its helpers are format3_test's.
 //
 // Profile file format 3 (fidokey.resid, format3.resid; SPEC 9.4, 14.2;
@@ -235,42 +234,7 @@ test "on a format-2 device still under the legacy Argon2id parameters the update
 }
 
 
-@requires(filesystem, device, declassify, provision, network, environment, clock)
-test "an update cut short leaves both PINs opening and changes refused; running it again finishes it" {
-    Str dir = fresh_dir();
-    DeviceConfig c = made(dir);
-    expect(add_key(dir, c, dpin(), 0, "coerced", 6)).toEqual(0);
-    expect(add_key(dir, c, pin(), 0, "main", 5)).toEqual(0);
-    expect(make_v2(dir, c, true)).toBeTrue();
-    Unlocked r0 = touched(dir, c, pin(), 5);
-    Unlocked d0 = touched(dir, c, dpin(), 6);
-    OwnList ro = own_under(dir, c, pin());
-    // The real profile's file cannot be written: the duress one's is.
-    _ = filesystem.create_dir(profile_file(dir, ro.which) + ".new");
-    List(Touched) all = [Touched {.cred_id = cred_of(5), .out = out_of(5)}, Touched {.cred_id = cred_of(6), .out = out_of(6)}];
-    expect(match to_format3_with(dir, c, r0, dpin(), false, all) { Ok(_) => "done", Err(m) => m }).toEqual("cannot write the profile files (one is written: run the update again)");
-    expect(profiles_state(dir)).toEqual(-1);
-    expect(get_file(profile_file(dir, ro.which)).len()).toEqual(v2_file_len());
-    expect(get_file(profile_file(dir, other_of(ro.which))).len()).toEqual(profile_file_len());
-    expect(real_bytes(touched(dir, c, pin(), 5))).toEqual(real_bytes(r0));
-    expect(duress_bytes(touched(dir, c, dpin(), 6))).toEqual(duress_bytes(d0));
-    expect(duress_bytes(touched(dir, c, dpin(), 5))).toEqual(duress_bytes(d0));
-    expect(key_fills_pin(dir, "keys", pin())).toEqual(1);
-    expect(key_fills_pin(dir, "keys", dpin())).toEqual(1);
-    expect(add_key(dir, c, pin(), 5, "x", 7)).toEqual(1);
-    expect(add_key(dir, c, dpin(), 6, "x", 7)).toEqual(1);
-    // Again, with the file writable (the files as they were left, in a
-    // directory without the block): done; both open as before.
-    Str d2 = copy_of(dir);
-    expect(match to_format3_with(d2, c, touched(d2, c, pin(), 5), dpin(), false, all) { Ok(_) => "done", Err(m) => m }).toEqual("done");
-    expect(profiles_state(d2)).toEqual(3);
-    expect(real_bytes(touched(d2, c, pin(), 5))).toEqual(real_bytes(r0));
-    expect(duress_bytes(touched(d2, c, dpin(), 6))).toEqual(duress_bytes(d0));
-    expect(duress_bytes(touched(d2, c, dpin(), 5))).toEqual(duress_bytes(d0));
-    expect(names_under(d2, c, dpin())).toEqual("coerced,main");
-    expect(add_key(d2, c, pin(), 5, "backup", 7)).toEqual(0);
-    expect(touched(d2, c, dpin(), 7).kind).toEqual(2);
-}
+// An update cut short at each of its writes: format3rt_test.
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 test "format-2 files put back under a format-3 record open under no PIN, with the same words, and nothing is written" {

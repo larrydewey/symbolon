@@ -480,6 +480,9 @@ Int last_recover_for(List(SignedEvent) es, List(Int) me, Int i, Int acc) {
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
 Int finish_with(Str dir, DeviceConfig c, KitKeys kit, Str pin, Str primes_file) {
+    // The recovery ends by writing the real profile's blob: refused first
+    // when the files cannot take it (write_real_blob), under any PIN alike.
+    if (str_len(real_blob_refusal(dir)) > 0) { return dfail(real_blob_refusal(dir)); }
     Unlocked u = unlock_dir(dir, c, pin);
     if (u.kind == 2) { return dfail(duress_refusal(dir, c)); }
     if (u.kind != 1) { return dfail("wrong PIN"); }

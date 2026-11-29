@@ -21,14 +21,15 @@
 //     they hold, until the keys are removed and enrolled again;
 //   - builds both files in memory, each with its pending list taken in
 //     and its slot empty, and checks each against its PIN's unlock key;
-//   - writes each whole (a new file, synced, renamed, the directory
-//     synced), the duress profile's first, then the record ("keys-v3")
-//     last.
+//   - writes both by name (mig3_put: both .new files, then the renames,
+//     profile_a then profile_b), then the record ("keys-v3") last, so that
+//     nothing an observer without a PIN sees depends on which is real.
 // Cut short, both PINs still open (each file is read in its own format),
 // no change is made but this update (profiles_state -1), and running it
-// again finishes it: the duress list carries its W sealed to the real
-// profile's slot key (wfor), so that the real profile finds it again even
-// when only the duress file was written. Nothing else changes: no unlock
+// again finishes it, whichever file was renamed: the real list keeps the
+// duress W it had and the duress list carries the new one as its wfor, so
+// the real profile finds the duress blob either way; and a run that chose
+// to renew both W is finished only by renewing both (mig3_files). Nothing else changes: no unlock
 // key, handle, authValue or unlock order, no Argon2id parameter (an
 // unprotected device still on the legacy ones moves after this, in
 // finish_kdf_update, through the common write).
@@ -201,10 +202,26 @@ Bool file_opens(List(Int) f, Str which, List(Secret(UInt(8))) k, List(Secret(UIn
     return file_format(f) == 3 && x.ka.len() == 32 && b.len() == blob_len() && unlock(k, b, []).kind == kind;
 }
 
-// The files built, checked and written: 1 when both W are new, 0 when
-// neither is.
+// Both new files of the move, by name, and whether they renew both W.
+pub type M3Files = { List(Int) fa; List(Int) fb; Bool renew; };
+
+// The refusal of a run that would leave one W renewed and not the other.
+pub Str mig3_touch_all() {
+    return "this device's update had begun renewing both wrap keys and needs every security key touched to finish: run it again with all of them at hand";
+}
+
+// The files built and checked: profile_a's and profile_b's new bytes.
+// Both W are renewed only when every key of either list is touched now;
+// and when a run before was cut short between its two renames (the two
+// files carry different outer keys) after it chose to renew ("mig3
+// renew" in the list it wrote), renewing is the only way on: without
+// every touch the run is refused (mig3_touch_all), so that one W is never
+// renewed without the other. The real list keeps the duress W it had as
+// its peer W (a run cut short with only the real file renamed then still
+// finds the duress blob), and the duress list carries the new one as its
+// wfor (peer_w_now finds it, the other way round).
 @requires(filesystem, declassify, provision)
-Result(Int, Str) mig3_write(Str dir, Mig3 m, Unlocked u, List(Touched) ts) {
+pub Result(M3Files, Str) mig3_files(Str dir, Mig3 m, Unlocked u, List(Touched) ts) {
     OwnList ro = m.r;
     KeyList rl = ro.list;
     Str rw = ro.which;
@@ -222,23 +239,67 @@ Result(Int, Str) mig3_write(Str dir, Mig3 m, Unlocked u, List(Touched) ts) {
     List(Secret(UInt(8))) wd = if (m.has) { peer_w_now(dir, ro, Some(dl)) } else { rl.peer_w };
     List(Int) bd = if (m.has) { open_inner(wd, dw, inner_of(fd, dw, dl)) } else { [] };
     if (m.has && (bd.len() != blob_len() || unlock(m.kd, bd, []).kind != 2)) { return Err("the duress profile does not open again; nothing changed"); }
-    // Both W renewed only when every key of either list was touched.
-    Bool renew = all_open(rl, ts, wr, 0) && (!m.has || all_open(dl, ts, wd, 0));
+    Bool all = all_open(rl, ts, wr, 0) && (!m.has || all_open(dl, ts, wd, 0));
+    Bool same_keys = file_format(fr) == 3 && file_format(fd) == 3 && hex_encode(reveal(rl.ka)) == hex_encode(reveal(dl.ka));
+    Bool begun = m.has && !same_keys && (rl.mig == "renew" || dl.mig == "renew");
+    if (begun && !all) { return Err(mig3_touch_all()); }
+    Bool renew = all;
     List(Secret(UInt(8))) wr2 = if (renew) { random_secret(32) } else { wr };
     List(Secret(UInt(8))) wd2 = if (renew && m.has) { random_secret(32) } else { wd };
     List(Secret(UInt(8))) ka = random_secret(32);
     List(Secret(UInt(8))) kb = random_secret(32);
-    KeyList rl3 = list3(rl, renew, ts, wr2, ka, kb, if (m.has) { wd2 } else { rl.peer_w }, []);
+    Str mark = if (renew) { "renew" } else { "keep" };
+    KeyList rl3 = list_with_mig(list3(rl, renew, ts, wr2, ka, kb, if (m.has) { wd } else { rl.peer_w }, []), mark);
     List(Int) rf = own_file(u.ukey, ro.l, rl3, wr2, rw, br);
     if (rf.len() != profile_file_len()) { return Err("too many security keys for one list; remove one first"); }
-    // The duress list with its W sealed to the real profile's slot key, so
-    // that a run cut short after its file is written finds it again.
-    KeyList dl3 = list3(dl, renew, ts, wd2, ka, kb, [], seal_wfor(slot_pub(rl.sk), wd2));
+    KeyList dl3 = list_with_mig(list3(dl, renew, ts, wd2, ka, kb, [], seal_wfor(slot_pub(rl.sk), wd2)), mark);
     List(Int) df = if (m.has) { own_file(m.kd, m.d.l, dl3, wd2, dw, bd) } else { decoy_file(rl.peer_pk) };
     if (df.len() != profile_file_len()) { return Err("too many security keys for one list; remove one first"); }
     if (!file_opens(rf, rw, u.ukey, wr2, 1) || (m.has && !file_opens(df, dw, m.kd, wd2, 2))) { return Err("the new profile files do not open; nothing changed"); }
-    // The duress profile's file first (see above), then the real one's.
-    if (!put_whole(dir, dw, df)) { return Err("cannot write the profile files; nothing changed"); }
-    if (!put_whole(dir, rw, rf)) { return Err("cannot write the profile files (one is written: run the update again)"); }
-    return Ok(if (renew) { 1 } else { 0 });
+    return Ok(M3Files {.fa = if (rw == "a") { rf } else { df }, .fb = if (rw == "a") { df } else { rf }, .renew = renew});
+}
+
+// Both files written by name, never by role, so that nothing an observer
+// without a PIN sees (the order, the times, the sizes after a failure at
+// any step, the message) depends on which file is real: profile_a.new and
+// profile_b.new written and synced, then renamed in that order, the
+// directory synced. Cut short before the first rename nothing has changed
+// (a leftover .new is written again by the next run); after it, profile_a
+// is new and profile_b old, whichever is real, and mig3_files finishes
+// from there.
+@requires(filesystem)
+pub Result(Int, Str) mig3_put(Str dir, List(Int) fa, List(Int) fb) {
+    Str a = profile_file(dir, "a");
+    Str b = profile_file(dir, "b");
+    if (fa.len() != profile_file_len() || fb.len() != profile_file_len()) { return Err("cannot write the profile files; nothing changed"); }
+    Bool temps = filesystem.write_secret(a + ".new", fa) && filesystem.sync(a + ".new") && filesystem.write_secret(b + ".new", fb) && filesystem.sync(b + ".new");
+    if (!temps || !filesystem.rename(a + ".new", a)) {
+        _ = filesystem.remove(a + ".new");
+        _ = filesystem.remove(b + ".new");
+        return Err("cannot write the profile files; nothing changed");
+    }
+    if (!filesystem.rename(b + ".new", b)) {
+        _ = filesystem.remove(b + ".new");
+        _ = filesystem.sync(dir);
+        return Err("cannot write the profile files (one is written: run the update again)");
+    }
+    _ = filesystem.sync(dir);
+    return Ok(0);
+}
+
+// The files built, checked and written: 1 when both W are new, 0 when
+// neither is.
+@requires(filesystem, declassify, provision)
+Result(Int, Str) mig3_write(Str dir, Mig3 m, Unlocked u, List(Touched) ts) {
+    Result(M3Files, Str) rf = mig3_files(dir, m, u, ts);
+    return match rf {
+        Err(e) => Err(e),
+        Ok(f) => mig3_put_then(dir, f)
+    };
+}
+
+@requires(filesystem)
+Result(Int, Str) mig3_put_then(Str dir, M3Files f) {
+    Result(Int, Str) r = mig3_put(dir, f.fa, f.fb);
+    return match r { Err(e) => Err(e), Ok(_) => Ok(if (f.renew) { 1 } else { 0 }) };
 }

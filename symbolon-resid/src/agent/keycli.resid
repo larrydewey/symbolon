@@ -188,7 +188,7 @@ pub Int key_add_commit(Str dir, DeviceConfig c, Unlocked u, Str name, List(Int) 
     if (o.which == "" || u.wrap.len() != 32) { return dfail("wrong PIN, or no enrolled key present"); }
     KeyList ol = o.list;
     List(Int) blob = own_blob(dir, o, u.wrap);
-    if (blob.len() != blob_len()) { return dfail("cannot write " + profile_file(dir, o.which)); }
+    if (blob.len() != blob_len()) { return dfail("cannot write the profile files"); }
     // The profile's own W: a new one at its first key.
     Bool first = ol.keys.len() == 0;
     List(Secret(UInt(8))) w = if (first) { random_secret(32) } else { u.wrap };
@@ -206,7 +206,11 @@ pub Int key_add_commit(Str dir, DeviceConfig c, Unlocked u, Str name, List(Int) 
     Option(KeyList) pl = duress_list(dir, o);
     List(Secret(UInt(8))) dw = peer_w_now(dir, o, pl);
     Bool dempty = match pl { None => false, Some(dl) => dl.keys.len() == 0 };
-    Bool dfirst = dempty && dw.len() == 32;
+    // Renewed only when its blob opens under that W: a duress file whose
+    // blob is damaged keeps its W, and the change goes through as any other
+    // (no refusal that only the real PIN could meet).
+    Bool dopen = peer_inner_opens(dir, o, pl, dw);
+    Bool dfirst = dempty && dw.len() == 32 && dopen;
     List(Secret(UInt(8))) dw2 = if (dfirst) { random_secret(32) } else { dw };
     Option(KeyList) next = match pl { None => None, Some(dl) => Some(duress_added(dl, name, cred_id, cred_point, out, dw2)) };
     Bool dadded = match next { None => false, Some(nd) => nd.keys.len() > 0 };
@@ -218,7 +222,7 @@ pub Int key_add_commit(Str dir, DeviceConfig c, Unlocked u, Str name, List(Int) 
     // Under the duress PIN, its new W sealed to the real profile's slot key.
     List(Secret(UInt(8))) wf = if (!real && first) { w } else { none };
     Bool ok = write_change_w(dir, o, nl, u.ukey, w, blob, next, dw, if (renewed) { dw2 } else { none }, wf);
-    if (!ok) { return dfail("cannot write " + profile_file(dir, o.which)); }
+    if (!ok) { return dfail("cannot write the profile files"); }
     println("security key " + name + " added; this device now opens only with it (or another enrolled key) present");
     return 0;
 }
@@ -264,7 +268,7 @@ pub Int key_fills_pin(Str dir, Str mode, Str pin) {
     if (o.which == "") { return dfail("wrong PIN, or no enrolled key present"); }
     Option(KeyList) pl = duress_list(dir, o);
     Option(KeyList) next = match pl { None => None, Some(dl) => Some(list_with_fill(dl, mode)) };
-    if (!write_list(dir, u, o, list_with_fill(ol, mode), next)) { return dfail("cannot write " + profile_file(dir, o.which)); }
+    if (!write_list(dir, u, o, list_with_fill(ol, mode), next)) { return dfail("cannot write the profile files"); }
     Str pf = fill_policy_file(dir);
     Bool had = filesystem.exists(pf);
     List(Int) was = if (had) { get_file(pf) } else { [] };
@@ -308,7 +312,7 @@ pub Int key_remove_commit(Str dir, Unlocked u, Str name) {
     Option(KeyList) pl = duress_list(dir, o);
     List(Secret(UInt(8))) dw = peer_w_now(dir, o, pl);
     Option(KeyList) next = match pl { None => None, Some(dl) => Some(duress_without_key(dl, k.cred_id, dw)) };
-    if (!write_list(dir, u, o, list_with_keys(ol, rest, u.wrap), next)) { return dfail("cannot write " + profile_file(dir, o.which)); }
+    if (!write_list(dir, u, o, list_with_keys(ol, rest, u.wrap), next)) { return dfail("cannot write the profile files"); }
     println("security key " + name + " removed" + if (rest.len() == 0) { "; this device opens with the PIN alone" } else { "" });
     return 0;
 }

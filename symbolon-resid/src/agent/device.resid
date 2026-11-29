@@ -1546,23 +1546,27 @@ pub Str not_v3_refusal(Str dir) {
     return "finish the security update first: symbolon device security-update " + dir;
 }
 
+// Why the real blob cannot be written now (write_real_blob), or "": the
+// files not in format 3 (before the update, an update cut short, files
+// older than the record). The same words as every refusal before format 3,
+// under any PIN (owner's decision: enrolment and recovery wait for the
+// update too).
+@requires(filesystem)
+pub Str real_blob_refusal(Str dir) {
+    Int s = profiles_state(dir);
+    return if (s == 3) { "" } else { not_v3_refusal(dir) };
+}
+
 // The real profile's new blob (an enrolment, a recovery: real PIN only,
-// refused under the duress PIN before this) written: in format 3 as every
-// change writes (repin_file: both files, the other's outer layer sealed
-// afresh, its slot carrying the duress list as it is; SPEC 14.2); on a
-// device whose files are both still of format 2, its own file alone as
-// format 2 wrote it; before format 2, blob_X. False otherwise (an update
-// cut short: run it again).
+// refused under the duress PIN before this) written as every change writes
+// (repin_file: both files, the other's outer layer sealed afresh, its slot
+// carrying the duress list as it is; SPEC 14.2). Format 3 only: before it
+// both are refused before anything is asked or kept (real_blob_refusal).
 @requires(filesystem, declassify, provision)
 pub Bool write_real_blob(Str dir, Unlocked u, List(Int) blob) {
-    Int s = profiles_state(dir);
-    if (s == 3) { Bool ok = repin_file(dir, u, u.ukey, blob); return ok; }
-    if (s == 2) { Str w = own_which(dir, u); return w != "" && write_blob(dir, w, blob, u.wrap); }
-    if (s == 1) {
-        Bool a_real = unlock(u.ukey, read_blob(dir, "a", u.wrap), []).kind == 1;
-        return write_blob(dir, if (a_real) { "a" } else { "b" }, blob, u.wrap);
-    }
-    return false;
+    if (profiles_state(dir) != 3) { return false; }
+    Bool ok = repin_file(dir, u, u.ukey, blob);
+    return ok;
 }
 
 // Before format 2: which file holds the unlocked profile.

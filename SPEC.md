@@ -995,14 +995,18 @@ PIN, then the duress PIN or an empty line), which under the PIN only:
    PIN checked on the duress profile's unlock key, which the real
    profile's list names (no wrong-key try). A device that ran steps 1-4
    before (`keys-v2` recorded, no `unlock-order`) runs this step alone;
-6. moves the profiles to format 3 (Section 9.4, Migration), the duress
+6. moves the profiles to format 3 (Section 9.4, Moving to format 3), the duress
    PIN again asked of its own unlock key alone, so that on a TPM a
    correct duress PIN costs no lockout count; nothing about the unlock
    keys, their handles and authValues or the unlock order changes. A
    device that ran steps 1-5 before (`keys-v2` recorded, no `keys-v3`)
    runs this step alone. On an unprotected device still under the legacy
    Argon2id parameters, this step comes before the move to the new ones
-   (Section 9.1), which then writes as any PIN change does.
+   (Section 9.1), which then writes as any PIN change does. Until this
+   step has run, nothing changes the profiles: a key or PIN change, the
+   fill policy, an enrolment and a recovery are refused, before any PIN
+   is tried, with "finish the security update first", the same under
+   either PIN.
 
 The reminder depends only on whether the device directory holds the file
 `security-update` (written by `device new` and at the end of the update)
@@ -1056,7 +1060,7 @@ touched, besides the PIN, before a device opens its profiles
   profile's list holds `wfor`, its W sealed to the real profile's slot
   key (HPKE, info `"symbolon v3 profile wfor"`), from when it last
   renewed it. Every line but the keys fits a fixed reserve of 1024 bytes
-  at its longest (990), so both lists hold the same keys. A device
+  at its longest (1001), so both lists hold the same keys. A device
   without a duress PIN has random bytes in the other file's first three
   parts (its `owblob` random again at every change) and a slot sealed to
   a key no one holds. Every write of a profile file replaces it whole (a
@@ -1093,10 +1097,12 @@ touched, besides the PIN, before a device opens its profiles
   never has. Every change does the same work under either PIN (one HPKE
   seal, one opening of a `wfor`-sized ciphertext, the other file's blob
   opened and wrapped again, under random keys where there is nothing to
-  do), as the openings of the other list and slot already were. A change
-  whose other file's outer layer does not open (a damaged file) is
-  refused, and nothing written, under either PIN alike; without a duress
-  PIN the decoy's outer layer is simply random again.
+  do), as the openings of the other list and slot already were. When the
+  other file's outer layer does not open (a decoy, or a damaged file,
+  which then opens under no PIN anyway), its third part is written as
+  random bytes, under either PIN: no change is refused for the state of
+  the other file, which would tell the real PIN's holder whether a duress
+  profile exists.
 - **Sealing.** Adding a key seals the profile's W under the new key's O
   in the profile's list and takes W itself out of it. A profile's W is
   renewed when its list goes from no key to one or more, the same rule
@@ -1104,7 +1110,9 @@ touched, besides the PIN, before a device opens its profiles
   mirrors into the duress list is that list's first, the duress
   profile's W inside the duress file's outer layer (the real profile
   opens the duress `wblob` with the duress W it holds, wraps the blob
-  again under a new one, seals the mirrored entry to it and keeps it);
+  again under a new one, seals the mirrored entry to it and keeps it;
+  when that blob does not open, damaged, the duress W is kept and the
+  change goes through as any other);
   under the duress PIN the duress profile's own, which it also seals to
   the real profile's slot key as `wfor`. The real profile takes a `wfor`
   only when the W it gives opens the duress `wblob` (otherwise it keeps
@@ -1149,11 +1157,10 @@ touched, besides the PIN, before a device opens its profiles
 - **Moving to format 3.** A device in format 2 (or 1) still opens under
   either PIN, and nothing changes its profiles but `device
   security-update` (Section 9.2, step 6): a key added or removed, a PIN
-  change and the fill policy are refused before any PIN is tried, with
-  "finish the security update first: symbolon device security-update
-  DIR", whichever PIN it is (an enrolment or a recovery on a device whose
-  files are both still in format 2 rewrites the real file as format 2
-  did). The move runs under the PIN with the duress PIN second (an empty
+  change, the fill policy, an enrolment (`device join`, a re-share it
+  joins included) and a recovery are refused before any PIN is tried and
+  before anything is kept, with "finish the security update first:
+  symbolon device security-update DIR", whichever PIN it is. The move runs under the PIN with the duress PIN second (an empty
   line on a device without one): made under one PIN, it would succeed
   under the real PIN and be refused under the duress PIN, which would
   tell them apart. It opens both lists and both blobs, makes new K_a and
@@ -1163,16 +1170,25 @@ touched, besides the PIN, before a device opens its profiles
   the files from before the first key then still opens what they hold,
   until the keys are removed and enrolled again. It builds both files in
   memory, each with its pending list taken in and its slot empty, checks
-  each under its PIN's unlock key, and writes the duress profile's file
-  whole, then the real one's, then the record `security-update` (with
-  `keys-v3`, itself written whole). Cut short, both PINs still open (each
-  file is read in its own format), changes are still refused, and running
-  the update again finishes it (the duress list's `wfor` gives the real
-  profile the duress W even when only the duress file was written).
-  Format-2 files under a record naming `keys-v3` open under no PIN, with
-  the same message whichever PIN ("this device's profile files are older
-  than its record of the security update ..."), and once a device is in
-  format 3 the agent never writes a 20737-byte file. Agents before
+  each under its PIN's unlock key, and writes them by name, never by
+  role: `profile_a.new` and `profile_b.new` written and synced, then
+  renamed in that order, the directory synced, then the record
+  `security-update` (with `keys-v3`, itself written whole). So the write
+  order, the files' times, their sizes after a failure at any step and the
+  messages do not depend on which file is real. Cut short, both PINs still
+  open (each file is read in its own format), changes are still refused,
+  and running the update again finishes it whichever file was renamed:
+  the real list keeps the duress W it had and the duress list carries the
+  new one as its `wfor`. Both lists record whether the move renews both W
+  (`mig3 renew|keep`); a run cut short between its renames after choosing
+  to renew is finished only by renewing both, and without every key
+  touched it is refused ("this device's update had begun renewing both
+  wrap keys and needs every security key touched to finish ..."), so one
+  W is never renewed without the other. Files older than the record (format 1 under a record naming
+  `keys-v2` or `keys-v3`, format 2 under one naming `keys-v3`) open under
+  no PIN, with the same message whichever PIN ("this device's profile
+  files are older than its record of the security update ..."), and once
+  a device is in format 3 the agent never writes a 20737-byte file. Agents before
   format 3 read a format-3 file as a wrong PIN and write nothing, so the
   agent and the app are updated together.
 - **Residual risks (format 3).** Rolling back the profile files and the
@@ -1880,14 +1896,15 @@ over a period in which the coercer changed nothing can show the other
 file written whole, which happens only on a device with a live second
 profile (a device without a duress PIN rewrites its random file's slot
 alone). The security update writes both files whole, with both PINs
-given (Section 9.4, Migration to format 3); it is refused under the
+given (Section 9.4, Moving to format 3); it is refused under the
 duress PIN (Section 14.3). Under the duress PIN the
 duress profile can read its own slot, so a real key change it has not
 yet taken in is visible to whoever holds the duress PIN, as the key it
 asks for is. A new duress PIN equal to the real one is acted, so the old
 duress PIN still opens the duress profile. On a device made before format
-3 (Section 9.4), until `device security-update`, every change is refused
-as needing the update, before any PIN is tried, under either PIN alike;
+3 (Section 9.4), until `device security-update`, every change (a key or
+PIN change, the fill policy, an enrolment, a recovery) is refused as
+needing the update, before any PIN is tried, under either PIN alike;
 before format 2 the key list is also in the clear and the unlock keys'
 handles show which is real, until the update moves both to a random pair
 of handles (Section 9.2, step 4).

@@ -800,6 +800,11 @@ pub Int device_join(Str dir, Str keys_hex, Str primes_file) {
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
 pub Int join_unlocked(Str dir, DeviceConfig c, PartyKeys xk, Str pin, Str primes_file) {
+    // A join ends by writing the real profile's blob: refused at once, with
+    // the same words under any PIN, when the profile files cannot take it
+    // (an update cut short, files older than the record), before anything
+    // is asked or kept.
+    if (str_len(real_blob_refusal(dir)) > 0) { return dfail(real_blob_refusal(dir)); }
     Unlocked u = unlock_dir(dir, c, pin);
     if (u.kind == 2) { return dfail(duress_refusal(dir, c)); }
     if (u.kind != 1) { return dfail("wrong PIN"); }
@@ -959,6 +964,7 @@ pub Str join_log_problem(List(Int) mine, List(Int) theirs) {
 @requires(filesystem, network, device, declassify, clock, provision, environment)
 Int joined(Str dir, DeviceConfig c, Unlocked u, Str pin, CgConfig ncfg, EnrollSecrets es, VerifiedHead vh, Cursor cur, Option(KvOut) kvo, ReshareInvite inv, List(Int) transcript, Bool member) {
     if (es.cc.len() != 32 || es.vault_key.len() != 32) { return dfail("malformed secrets"); }
+    if (str_len(real_blob_refusal(dir)) > 0) { return dfail(real_blob_refusal(dir)); }
     // A device already in this log holds the household's chain code and
     // vault key: it keeps its own whatever the leader sends (MR-5: nothing
     // to refuse after its signature, so no device is left behind).

@@ -164,11 +164,13 @@ List(Int) duress_blob(Str dir, DeviceConfig c, Str dw) {
 // format before 2.
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 Bool make_old(Str dir, Bool duress) {
-    if (!to_legacy(dir, duress)) { return false; }
+    // The record goes first: format-1 files under a record naming format 2
+    // or 3 open under no PIN (fidokey profiles_state).
+    if (!to_legacy(dir, duress) || !filesystem.remove(security_update_file(dir))) { return false; }
     DeviceConfig c = cfg(dir);
     Unlocked u = open_as(dir, pin());
     List(Int) v1 = device_hpke(u.real.dek).pk;
-    Bool cfg_ok = save_config(dir, with_transport(c, v1)) && filesystem.remove(security_update_file(dir));
+    Bool cfg_ok = save_config(dir, with_transport(c, v1));
     if (!duress) { return cfg_ok && filesystem.write_bytes(dir + "/duress.pub", duress_pub(dir)[0..65]); }
     Unlocked d = open_as(dir, dpin());
     List(Secret(UInt(8))) kb = unlock_key(stretch(c, pin_bytes(dpin())), c.salt);
