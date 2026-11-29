@@ -18,6 +18,7 @@ import "ecdsa.resid";
 import "crypto.resid";
 import "cbor.resid";
 import "boxseal.resid";
+import "pqkeys.resid";
 
 pub List(Int) ints(List(UInt(8)) b) { return ints_at(b, 0, ListBuf()); }
 List(Int) ints_at(List(UInt(8)) b, Int i, ListBuf(Int) acc) {
@@ -132,7 +133,7 @@ pub Option(WrappedBlob) blob_of_cbor(List(Int) b) {
 
 pub Option(SignedEvent) signed_of(StoredEvent s) {
     Option(EventPayload) p = payload_decode(s.encoded);
-    return match p { None => None, Some(x) => Some(SignedEvent {.payload = x, .encoded = s.encoded, .sigs = s.sigs, .cosigs = s.cosigs}) };
+    return match p { None => None, Some(x) => Some(SignedEvent {.payload = x, .encoded = s.encoded, .sigs = s.sigs, .cosigs = s.cosigs, .sigs2 = s.sigs2, .cosigs2 = s.cosigs2}) };
 }
 
 // The whole log `l` from the relay, from sequence 0 until the first gap.
@@ -318,11 +319,13 @@ pub Bool extends_kept(List(List(Int)) kept, List(List(Int)) fresh, Int i) {
 List(Int) encoded_of(List(Int) raw) { return match event_of_cbor(raw) { Some(se) => se.encoded, None => [] }; }
 
 // The median witness time of the last event: the `now` a freshly fetched
-// log is verified at.
+// log is verified at. The log is verified to its end for it, under the
+// policy and suite in force at that event (the witnesses and their keys
+// may have changed since E0's; a suite-2 co-signature needs the LK bound
+// later); `pol` is no longer needed. 0 when the log does not verify.
 pub Int last_time(List(SignedEvent) es, Policy pol) {
     if (es.len() == 0) { return 0; }
-    SignedEvent e = es[es.len() - 1];
-    return match witness_time(e.cosigs, pol, e.payload.log_id else { sha256_bytes(e.encoded) }, e.payload.sequence, sha256_bytes(e.encoded)) { Ok(t) => t, Err(_) => 0 };
+    return il_last_time(sha256_bytes(es[0].encoded), es);
 }
 
 pub Policy policy_of_e0(List(SignedEvent) es) {
@@ -358,11 +361,10 @@ Bool same_witnesses(List(WitnessRef) a, List(WitnessRef) b, Int i) {
 @requires(network, clock(readonly), declassify)
 Result(VerifiedHead, SymbolonError) verified_events_now(List(Int) l, List(SignedEvent) es, Str ca, List(WitnessRef) ws0, Int now0, Str here) {
     if (es.len() == 0) { return Err(ErrInvalidLog("no log at the relay")); }
-    Int t = last_time(es, policy_of_e0(es));
-    Result(VerifiedHead, SymbolonError) v0 = il_verify(l, es, t, lambda(p) { false });
+    Result(VerifiedHead, SymbolonError) v0 = il_verify(l, es, -1, lambda(p) { false });
     return match v0 {
         Err(e) => Err(e),
-        Ok(vh) => il_verify(l, es, at_least(if (now0 > 0 && same_witnesses(vh.head.policy.witnesses, ws0, 0)) { now0 } else { witness_now(witnesses_at(vh.head.policy.witnesses, here), ca, random_bytes(32)) }, t), lambda(p) { false })
+        Ok(vh) => il_verify(l, es, at_least(if (now0 > 0 && same_witnesses(vh.head.policy.witnesses, ws0, 0)) { now0 } else { witness_now(witnesses_at(vh.head.policy.witnesses, here), ca, random_bytes(32)) }, vh.time), lambda(p) { false })
     };
 }
 
@@ -371,11 +373,10 @@ Result(VerifiedHead, SymbolonError) verified_events_now(List(Int) l, List(Signed
 @requires(network, clock(readonly), declassify)
 pub Result(VerifiedHead, SymbolonError) verified_events(List(Int) l, List(SignedEvent) es, Str ca, Str here) {
     if (es.len() == 0) { return Err(ErrInvalidLog("no log at the relay")); }
-    Int t = last_time(es, policy_of_e0(es));
-    Result(VerifiedHead, SymbolonError) v0 = il_verify(l, es, t, lambda(p) { false });
+    Result(VerifiedHead, SymbolonError) v0 = il_verify(l, es, -1, lambda(p) { false });
     return match v0 {
         Err(e) => Err(e),
-        Ok(vh) => il_verify(l, es, at_least(witness_now(witnesses_at(vh.head.policy.witnesses, here), ca, random_bytes(32)), t), lambda(p) { false })
+        Ok(vh) => il_verify(l, es, at_least(witness_now(witnesses_at(vh.head.policy.witnesses, here), ca, random_bytes(32)), vh.time), lambda(p) { false })
     };
 }
 
@@ -405,7 +406,7 @@ List(WitnessRef) witnesses_local(List(WitnessRef) ws, Str host, List(Str) keys, 
     List(Str) p = str_split(ws[i].url, ":");
     Bool here = keys.len() == 0 || keys.contains(str_to_lower(hex_encode(ws[i].key)));
     Str url = if (here && p.len() >= 2) { host + ":" + p[p.len() - 1] } else { ws[i].url };
-    return witnesses_local(ws, host, keys, i + 1, acc.push(WitnessRef {.url = url, .key = ws[i].key}));
+    return witnesses_local(ws, host, keys, i + 1, acc.push(WitnessRef {.url = url, .key = ws[i].key, .key2 = ws[i].key2}));
 }
 
 Int at_least(Int a, Int b) { return if (a > b) { a } else { b }; }
@@ -624,7 +625,7 @@ pub Str freeze_check(List(WitnessEp) ws, Str ca, List(Int) l, UInt(64) seq) {
 
 pub List(WitnessRef) refs_of_eps(List(WitnessEp) ws, Int i, List(WitnessRef) acc) {
     if (i >= ws.len()) { return acc; }
-    return refs_of_eps(ws, i + 1, acc.concat([WitnessRef {.url = ws[i].host + ":" + f"{ws[i].port}", .key = ws[i].key}]));
+    return refs_of_eps(ws, i + 1, acc.concat([WitnessRef {.url = ws[i].host + ":" + f"{ws[i].port}", .key = ws[i].key, .key2 = []}]));
 }
 
 // ─── What the witnesses co-signed past the relay (R5-1) ─────────
@@ -640,13 +641,14 @@ pub type WitnessedView = { LogView view; Int fetched; Int hidden; List(SignedEve
 
 // One witness's answer to POST /event (agent/witnesssrv.resid): the event
 // it co-signed at (log, seq), without co-signatures, and its co-signature.
-pub type WitEvent = { SignedEvent e; WitnessCosignature cs; };
+// cs2: in a suite-2 log, the composite co-signature beside cs (SPEC 6.3.5).
+pub type WitEvent = { SignedEvent e; WitnessCosignature cs; Option(WitnessCosignature) cs2; };
 
 // At most this many events are taken from the witnesses per view.
 pub Int max_fill() { return 32; }
 
 // POST /event's body: the log id, then the sequence (8 bytes, big-endian).
-pub List(Int) event_query(List(Int) l, Int seq) { return l.concat(seq_be8(seq, 8, [])); }
+pub List(Int) event_query(List(Int) l, Int seq) { return l.concat(seq_be8(seq, 8, [])).concat([1]); }
 
 List(Int) seq_be8(Int v, Int n, List(Int) acc) {
     if (n == 0) { return acc; }
@@ -658,31 +660,41 @@ List(Int) seq_be8(Int v, Int n, List(Int) acc) {
 // its co-sign request; checked under its key `wkey` for log `l` and `seq`.
 // None when it does not parse, is another sequence or log, or the
 // co-signature does not verify.
-pub Option(WitEvent) event_answer(List(Int) b, List(Int) wkey, List(Int) l, Int seq) {
+pub Option(WitEvent) event_answer(List(Int) b, List(Int) wkey, List(Int) wlk, List(Int) l, Int seq) {
     Rd a = rd(b, 0);
     if (a.major != 4 || a.val != 2) { return None; }
     Rd h = rd(b, a.next);
     if (h.major != 2 || h.next + h.val > b.len()) { return None; }
     Option(StoredEvent) se = event_of_cbor(b[h.next..h.next + h.val]);
     Option(SignedEvent) oe = match se { None => None, Some(x) => signed_of(x) };
-    return match oe { None => None, Some(e) => event_cosigned(e, b[h.next + h.val..b.len()], wkey, l, seq) };
+    return match oe { None => None, Some(e) => event_cosigned(e, b[h.next + h.val..b.len()], wkey, wlk, l, seq) };
 }
 
-Option(WitEvent) event_cosigned(SignedEvent e, List(Int) ans, List(Int) wkey, List(Int) l, Int seq) {
+// In the form the event takes (SPEC 6.3.5, B-01): a suite-2 event's (or
+// the migrate's) pair under the witness's LK `wlk` (for a migrate, the one
+// it binds), else the suite-1 co-signature with its timed signature.
+Option(WitEvent) event_cosigned(SignedEvent e, List(Int) ans, List(Int) wkey, List(Int) wlk, List(Int) l, Int seq) {
     if ((Int)e.payload.sequence != seq) { return None; }
     if (seq > 0 && !opt_bytes_is(e.payload.log_id, l)) { return None; }
     if (seq == 0 && !bytes_eq(sha256_bytes(e.encoded), l)) { return None; }
-    Option(WitnessCosignature) c = cosig_of(ans, wkey, l, (UInt(64))seq, sha256_bytes(e.encoded));
+    List(Int) d = sha256_bytes(e.encoded);
+    Option(Answer) oa = answer_of(ans);
+    List(WitnessRef) wb = witnesses_of_event([WitnessRef {.url = "", .key = wkey, .key2 = wlk}], e.payload);
+    List(Int) lk = if (wb.len() == 1) { wb[0].key2 } else { [] };
+    CosignOut o = match oa { None => CosignOut {.cosig = None, .cosig2 = None, .other = [], .other_claim = None},
+                             Some(a) => if (cosig_form(e.payload) >= 2) { out2(a, wkey, lk, l, (UInt(64))seq, d) } else { CosignOut {.cosig = cosig1(a, wkey, l, (UInt(64))seq, d), .cosig2 = None, .other = [], .other_claim = None} } };
+    Option(WitnessCosignature) c = o.cosig;
+    SignedEvent bare = SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = [], .sigs2 = e.sigs2, .cosigs2 = []};
     return match c {
         None => None,
-        Some(x) => Some(WitEvent {.e = SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = []}, .cs = x})
+        Some(x) => Some(WitEvent {.e = bare, .cs = x, .cs2 = o.cosig2})
     };
 }
 
 @requires(network, clock(readonly), declassify)
-Option(WitEvent) event_from(Endpoint e, List(Int) wkey, List(Int) l, Int seq) {
+Option(WitEvent) event_from(Endpoint e, List(Int) wkey, List(Int) wlk, List(Int) l, Int seq) {
     HttpOut o = http_call_ep(e, "POST", "/event", event_query(l, seq));
-    Option(WitEvent) w = if (o.status == 200) { event_answer(o.body, wkey, l, seq) } else { None };
+    Option(WitEvent) w = if (o.status == 200) { event_answer(o.body, wkey, wlk, l, seq) } else { None };
     return w;
 }
 
@@ -692,7 +704,7 @@ Option(WitEvent) event_from(Endpoint e, List(Int) wkey, List(Int) l, Int seq) {
 pub List(Option(WitEvent)) events_from(List(WitnessRef) ws, Str ca, List(Int) l, Int seq, Int i, List(Option(WitEvent)) acc, Int until) {
     if (i >= ws.len()) { return acc; }
     Option(Endpoint) oe = if (i > 0 && clock_now_seconds() > until) { None } else { endpoint_of_url(ws[i].url, ca) };
-    Option(WitEvent) w = match oe { None => None, Some(e) => event_from(e, ws[i].key, l, seq) };
+    Option(WitEvent) w = match oe { None => None, Some(e) => event_from(e, ws[i].key, ws[i].key2, l, seq) };
     return events_from(ws, ca, l, seq, i + 1, acc.concat([w]), until);
 }
 
@@ -709,7 +721,14 @@ pub Option(SignedEvent) witnessed_at(List(Option(WitEvent)) ans, Int n, Int i) {
 Option(SignedEvent) majority_on(List(Option(WitEvent)) ans, Int n, SignedEvent e) {
     List(WitnessCosignature) cs = cosigs_on(ans, sha256_bytes(e.encoded), 0, []);
     if (cs.len() * 2 <= n || cs.len() < 2) { return None; }
-    return Some(SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = cs});
+    return Some(SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = cs, .sigs2 = e.sigs2, .cosigs2 = cosigs2_on(ans, sha256_bytes(e.encoded), 0, [])});
+}
+
+List(WitnessCosignature) cosigs2_on(List(Option(WitEvent)) ans, List(Int) d, Int i, List(WitnessCosignature) acc) {
+    if (i >= ans.len()) { return acc; }
+    Option(WitEvent) o = ans[i];
+    Option(WitnessCosignature) c2 = match o { None => None, Some(x) => if (bytes_eq(sha256_bytes(x.e.encoded), d)) { x.cs2 } else { None } };
+    return cosigs2_on(ans, d, i + 1, match c2 { None => acc, Some(y) => acc.concat([y]) });
 }
 
 List(WitnessCosignature) cosigs_on(List(Option(WitEvent)) ans, List(Int) d, Int i, List(WitnessCosignature) acc) {
@@ -843,7 +862,7 @@ WitnessedView filled(Str dir, Endpoint relay, List(Int) l, LogView v, Int have, 
 // Each event as the relay stores it (StoredEvent CBOR).
 pub List(List(Int)) raw_events(List(SignedEvent) es, Int i, List(List(Int)) acc) {
     if (i >= es.len()) { return acc; }
-    return raw_events(es, i + 1, acc.concat([cbor_of_event(StoredEvent {.encoded = es[i].encoded, .sigs = es[i].sigs, .cosigs = es[i].cosigs})]));
+    return raw_events(es, i + 1, acc.concat([cbor_of_event(StoredEvent {.encoded = es[i].encoded, .sigs = es[i].sigs, .cosigs = es[i].cosigs, .sigs2 = es[i].sigs2, .cosigs2 = es[i].cosigs2})]));
 }
 
 @requires(network, clock(readonly), declassify)

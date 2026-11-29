@@ -48,11 +48,11 @@ Decode(WitnessEp, F) = derive_witness_ep_decode;
 
 // ── DeviceConfig (line 13)
 /// The serialized field names of `DeviceConfig`, in declaration order.
-pub List(Str) derive_device_config_names() { return ["relay_host", "relay_port", "ca", "witnesses", "unprotected", "argon_m_kib", "argon_t", "salt", "tpm_dk", "tpm_unlock_a", "tpm_unlock_b", "party", "dk_pub", "hpke_pub", "log_id", "mbox_next", "peers"]; }
+pub List(Str) derive_device_config_names() { return ["relay_host", "relay_port", "ca", "witnesses", "unprotected", "argon_m_kib", "argon_t", "salt", "tpm_dk", "tpm_unlock_a", "tpm_unlock_b", "party", "dk_pub", "hpke_pub", "log_id", "mbox_next", "peers", "sig2_pub", "kem2_pub"]; }
 /// Encodes a `DeviceConfig` through the encoder `s`.
 @needs(Encoder(F))
 pub Result(F, SerialError) derive_device_config_encode(DeviceConfig v, F s) {
-    Int n = 17;
+    Int n = 17 + (if (no_bytes(v.sig2_pub)) { 0 } else { 1 }) + (if (no_bytes(v.kem2_pub)) { 0 } else { 1 });
     F s0 = write_struct_begin(s, "DeviceConfig", n)?;
     F s1 = write_named(s0, "relay_host", v.relay_host)?;
     F s2 = write_named(s1, "relay_port", v.relay_port)?;
@@ -71,46 +71,50 @@ pub Result(F, SerialError) derive_device_config_encode(DeviceConfig v, F s) {
     F s15 = write_named(s14, "log_id", v.log_id)?;
     F s16 = write_named(s15, "mbox_next", v.mbox_next)?;
     F s17 = write_named(s16, "peers", v.peers)?;
-    return write_struct_end(s17);
+    F s18 = write_named_if(s17, !no_bytes(v.sig2_pub), "sig2_pub", v.sig2_pub)?;
+    F s19 = write_named_if(s18, !no_bytes(v.kem2_pub), "kem2_pub", v.kem2_pub)?;
+    return write_struct_end(s19);
 }
 Encode(DeviceConfig, F) = derive_device_config_encode;
 /// Decodes a `DeviceConfig` from the decoder `s`, with the input left over.
 @needs(Decoder(F))
 pub Result(Parsed(DeviceConfig, F), SerialError) derive_device_config_decode(F s) {
     F s0 = read_struct_begin(s, "DeviceConfig", derive_device_config_names())?;
-    return derive_device_config_fields(s0, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None);
+    return derive_device_config_fields(s0, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None);
 }
 @needs(Decoder(F))
-Result(Parsed(DeviceConfig, F), SerialError) derive_device_config_fields(F s, Option(Str) f_relay_host, Option(Int) f_relay_port, Option(Str) f_ca, Option(List(WitnessEp)) f_witnesses, Option(Bool) f_unprotected, Option(Int) f_argon_m_kib, Option(Int) f_argon_t, Option(List(Int)) f_salt, Option(Int) f_tpm_dk, Option(Int) f_tpm_unlock_a, Option(Int) f_tpm_unlock_b, Option(List(Int)) f_party, Option(List(Int)) f_dk_pub, Option(List(Int)) f_hpke_pub, Option(List(Int)) f_log_id, Option(Int) f_mbox_next, Option(List(PartyKeys)) f_peers) {
+Result(Parsed(DeviceConfig, F), SerialError) derive_device_config_fields(F s, Option(Str) f_relay_host, Option(Int) f_relay_port, Option(Str) f_ca, Option(List(WitnessEp)) f_witnesses, Option(Bool) f_unprotected, Option(Int) f_argon_m_kib, Option(Int) f_argon_t, Option(List(Int)) f_salt, Option(Int) f_tpm_dk, Option(Int) f_tpm_unlock_a, Option(Int) f_tpm_unlock_b, Option(List(Int)) f_party, Option(List(Int)) f_dk_pub, Option(List(Int)) f_hpke_pub, Option(List(Int)) f_log_id, Option(Int) f_mbox_next, Option(List(PartyKeys)) f_peers, Option(List(Int)) f_sig2_pub, Option(List(Int)) f_kem2_pub) {
     Parsed(FieldKey, F) k = read_field(s, derive_device_config_names())?;
     FieldKey key = k.value;
     return match key {
-        KnownField(i) => derive_device_config_field(k.rest, i, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers),
-        UnknownField(name) => derive_device_config_fields(skip_unknown(k.rest, name, derive_device_config_names(), false)?, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers),
-        EndOfFields => derive_device_config_done(k.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers)
+        KnownField(i) => derive_device_config_field(k.rest, i, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub),
+        UnknownField(name) => derive_device_config_fields(skip_unknown(k.rest, name, derive_device_config_names(), false)?, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub),
+        EndOfFields => derive_device_config_done(k.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub)
     };
 }
 @needs(Decoder(F))
-Result(Parsed(DeviceConfig, F), SerialError) derive_device_config_field(F s, Int i, Option(Str) f_relay_host, Option(Int) f_relay_port, Option(Str) f_ca, Option(List(WitnessEp)) f_witnesses, Option(Bool) f_unprotected, Option(Int) f_argon_m_kib, Option(Int) f_argon_t, Option(List(Int)) f_salt, Option(Int) f_tpm_dk, Option(Int) f_tpm_unlock_a, Option(Int) f_tpm_unlock_b, Option(List(Int)) f_party, Option(List(Int)) f_dk_pub, Option(List(Int)) f_hpke_pub, Option(List(Int)) f_log_id, Option(Int) f_mbox_next, Option(List(PartyKeys)) f_peers) {
-    if (i == 0) { Parsed(Option(Str), F) p = read_slot(s, f_relay_host, "relay_host")?; return derive_device_config_fields(p.rest, p.value, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 1) { Parsed(Option(Int), F) p = read_slot(s, f_relay_port, "relay_port")?; return derive_device_config_fields(p.rest, f_relay_host, p.value, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 2) { Parsed(Option(Str), F) p = read_slot(s, f_ca, "ca")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, p.value, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 3) { Parsed(Option(List(WitnessEp)), F) p = read_slot(s, f_witnesses, "witnesses")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, p.value, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 4) { Parsed(Option(Bool), F) p = read_slot(s, f_unprotected, "unprotected")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, p.value, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 5) { Parsed(Option(Int), F) p = read_slot(s, f_argon_m_kib, "argon_m_kib")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, p.value, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 6) { Parsed(Option(Int), F) p = read_slot(s, f_argon_t, "argon_t")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, p.value, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 7) { Parsed(Option(List(Int)), F) p = read_slot(s, f_salt, "salt")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, p.value, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 8) { Parsed(Option(Int), F) p = read_slot(s, f_tpm_dk, "tpm_dk")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, p.value, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 9) { Parsed(Option(Int), F) p = read_slot(s, f_tpm_unlock_a, "tpm_unlock_a")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, p.value, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 10) { Parsed(Option(Int), F) p = read_slot(s, f_tpm_unlock_b, "tpm_unlock_b")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, p.value, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 11) { Parsed(Option(List(Int)), F) p = read_slot(s, f_party, "party")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, p.value, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 12) { Parsed(Option(List(Int)), F) p = read_slot(s, f_dk_pub, "dk_pub")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, p.value, f_hpke_pub, f_log_id, f_mbox_next, f_peers); }
-    if (i == 13) { Parsed(Option(List(Int)), F) p = read_slot(s, f_hpke_pub, "hpke_pub")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, p.value, f_log_id, f_mbox_next, f_peers); }
-    if (i == 14) { Parsed(Option(List(Int)), F) p = read_slot(s, f_log_id, "log_id")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, p.value, f_mbox_next, f_peers); }
-    if (i == 15) { Parsed(Option(Int), F) p = read_slot(s, f_mbox_next, "mbox_next")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, p.value, f_peers); }
-    Parsed(Option(List(PartyKeys)), F) p = read_slot(s, f_peers, "peers")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, p.value);
+Result(Parsed(DeviceConfig, F), SerialError) derive_device_config_field(F s, Int i, Option(Str) f_relay_host, Option(Int) f_relay_port, Option(Str) f_ca, Option(List(WitnessEp)) f_witnesses, Option(Bool) f_unprotected, Option(Int) f_argon_m_kib, Option(Int) f_argon_t, Option(List(Int)) f_salt, Option(Int) f_tpm_dk, Option(Int) f_tpm_unlock_a, Option(Int) f_tpm_unlock_b, Option(List(Int)) f_party, Option(List(Int)) f_dk_pub, Option(List(Int)) f_hpke_pub, Option(List(Int)) f_log_id, Option(Int) f_mbox_next, Option(List(PartyKeys)) f_peers, Option(List(Int)) f_sig2_pub, Option(List(Int)) f_kem2_pub) {
+    if (i == 0) { Parsed(Option(Str), F) p = read_slot(s, f_relay_host, "relay_host")?; return derive_device_config_fields(p.rest, p.value, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 1) { Parsed(Option(Int), F) p = read_slot(s, f_relay_port, "relay_port")?; return derive_device_config_fields(p.rest, f_relay_host, p.value, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 2) { Parsed(Option(Str), F) p = read_slot(s, f_ca, "ca")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, p.value, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 3) { Parsed(Option(List(WitnessEp)), F) p = read_slot(s, f_witnesses, "witnesses")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, p.value, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 4) { Parsed(Option(Bool), F) p = read_slot(s, f_unprotected, "unprotected")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, p.value, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 5) { Parsed(Option(Int), F) p = read_slot(s, f_argon_m_kib, "argon_m_kib")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, p.value, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 6) { Parsed(Option(Int), F) p = read_slot(s, f_argon_t, "argon_t")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, p.value, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 7) { Parsed(Option(List(Int)), F) p = read_slot(s, f_salt, "salt")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, p.value, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 8) { Parsed(Option(Int), F) p = read_slot(s, f_tpm_dk, "tpm_dk")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, p.value, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 9) { Parsed(Option(Int), F) p = read_slot(s, f_tpm_unlock_a, "tpm_unlock_a")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, p.value, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 10) { Parsed(Option(Int), F) p = read_slot(s, f_tpm_unlock_b, "tpm_unlock_b")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, p.value, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 11) { Parsed(Option(List(Int)), F) p = read_slot(s, f_party, "party")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, p.value, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 12) { Parsed(Option(List(Int)), F) p = read_slot(s, f_dk_pub, "dk_pub")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, p.value, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 13) { Parsed(Option(List(Int)), F) p = read_slot(s, f_hpke_pub, "hpke_pub")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, p.value, f_log_id, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 14) { Parsed(Option(List(Int)), F) p = read_slot(s, f_log_id, "log_id")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, p.value, f_mbox_next, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 15) { Parsed(Option(Int), F) p = read_slot(s, f_mbox_next, "mbox_next")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, p.value, f_peers, f_sig2_pub, f_kem2_pub); }
+    if (i == 16) { Parsed(Option(List(PartyKeys)), F) p = read_slot(s, f_peers, "peers")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, p.value, f_sig2_pub, f_kem2_pub); }
+    if (i == 17) { Parsed(Option(List(Int)), F) p = read_slot(s, f_sig2_pub, "sig2_pub")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, p.value, f_kem2_pub); }
+    Parsed(Option(List(Int)), F) p = read_slot(s, f_kem2_pub, "kem2_pub")?; return derive_device_config_fields(p.rest, f_relay_host, f_relay_port, f_ca, f_witnesses, f_unprotected, f_argon_m_kib, f_argon_t, f_salt, f_tpm_dk, f_tpm_unlock_a, f_tpm_unlock_b, f_party, f_dk_pub, f_hpke_pub, f_log_id, f_mbox_next, f_peers, f_sig2_pub, p.value);
 }
-Result(Parsed(DeviceConfig, F), SerialError) derive_device_config_done(F s, Option(Str) f_relay_host, Option(Int) f_relay_port, Option(Str) f_ca, Option(List(WitnessEp)) f_witnesses, Option(Bool) f_unprotected, Option(Int) f_argon_m_kib, Option(Int) f_argon_t, Option(List(Int)) f_salt, Option(Int) f_tpm_dk, Option(Int) f_tpm_unlock_a, Option(Int) f_tpm_unlock_b, Option(List(Int)) f_party, Option(List(Int)) f_dk_pub, Option(List(Int)) f_hpke_pub, Option(List(Int)) f_log_id, Option(Int) f_mbox_next, Option(List(PartyKeys)) f_peers) {
+Result(Parsed(DeviceConfig, F), SerialError) derive_device_config_done(F s, Option(Str) f_relay_host, Option(Int) f_relay_port, Option(Str) f_ca, Option(List(WitnessEp)) f_witnesses, Option(Bool) f_unprotected, Option(Int) f_argon_m_kib, Option(Int) f_argon_t, Option(List(Int)) f_salt, Option(Int) f_tpm_dk, Option(Int) f_tpm_unlock_a, Option(Int) f_tpm_unlock_b, Option(List(Int)) f_party, Option(List(Int)) f_dk_pub, Option(List(Int)) f_hpke_pub, Option(List(Int)) f_log_id, Option(Int) f_mbox_next, Option(List(PartyKeys)) f_peers, Option(List(Int)) f_sig2_pub, Option(List(Int)) f_kem2_pub) {
     Str d_relay_host = require(f_relay_host, "relay_host")?;
     Int d_relay_port = require(f_relay_port, "relay_port")?;
     Str d_ca = require(f_ca, "ca")?;
@@ -128,55 +132,67 @@ Result(Parsed(DeviceConfig, F), SerialError) derive_device_config_done(F s, Opti
     List(Int) d_log_id = require(f_log_id, "log_id")?;
     Int d_mbox_next = require(f_mbox_next, "mbox_next")?;
     List(PartyKeys) d_peers = require(f_peers, "peers")?;
-    return parsed(DeviceConfig {.relay_host = d_relay_host, .relay_port = d_relay_port, .ca = d_ca, .witnesses = d_witnesses, .unprotected = d_unprotected, .argon_m_kib = d_argon_m_kib, .argon_t = d_argon_t, .salt = d_salt, .tpm_dk = d_tpm_dk, .tpm_unlock_a = d_tpm_unlock_a, .tpm_unlock_b = d_tpm_unlock_b, .party = d_party, .dk_pub = d_dk_pub, .hpke_pub = d_hpke_pub, .log_id = d_log_id, .mbox_next = d_mbox_next, .peers = d_peers}, s);
+    List(Int) d_sig2_pub_absent = [];
+    List(Int) d_sig2_pub = or_default(f_sig2_pub, d_sig2_pub_absent);
+    List(Int) d_kem2_pub_absent = [];
+    List(Int) d_kem2_pub = or_default(f_kem2_pub, d_kem2_pub_absent);
+    return parsed(DeviceConfig {.relay_host = d_relay_host, .relay_port = d_relay_port, .ca = d_ca, .witnesses = d_witnesses, .unprotected = d_unprotected, .argon_m_kib = d_argon_m_kib, .argon_t = d_argon_t, .salt = d_salt, .tpm_dk = d_tpm_dk, .tpm_unlock_a = d_tpm_unlock_a, .tpm_unlock_b = d_tpm_unlock_b, .party = d_party, .dk_pub = d_dk_pub, .hpke_pub = d_hpke_pub, .log_id = d_log_id, .mbox_next = d_mbox_next, .peers = d_peers, .sig2_pub = d_sig2_pub, .kem2_pub = d_kem2_pub}, s);
 }
 Decode(DeviceConfig, F) = derive_device_config_decode;
 
-// ── StoredEvent (line 29)
+// ── StoredEvent (line 37)
 /// The serialized field names of `StoredEvent`, in declaration order.
-pub List(Str) derive_stored_event_names() { return ["encoded", "sigs", "cosigs"]; }
+pub List(Str) derive_stored_event_names() { return ["encoded", "sigs", "cosigs", "sigs2", "cosigs2"]; }
 /// Encodes a `StoredEvent` through the encoder `s`.
 @needs(Encoder(F))
 pub Result(F, SerialError) derive_stored_event_encode(StoredEvent v, F s) {
-    Int n = 3;
+    Int n = 3 + (if (no_sigs(v.sigs2)) { 0 } else { 1 }) + (if (no_cosigs(v.cosigs2)) { 0 } else { 1 });
     F s0 = write_struct_begin(s, "StoredEvent", n)?;
     F s1 = write_named(s0, "encoded", v.encoded)?;
     F s2 = write_named(s1, "sigs", v.sigs)?;
     F s3 = write_named(s2, "cosigs", v.cosigs)?;
-    return write_struct_end(s3);
+    F s4 = write_named_if(s3, !no_sigs(v.sigs2), "sigs2", v.sigs2)?;
+    F s5 = write_named_if(s4, !no_cosigs(v.cosigs2), "cosigs2", v.cosigs2)?;
+    return write_struct_end(s5);
 }
 Encode(StoredEvent, F) = derive_stored_event_encode;
 /// Decodes a `StoredEvent` from the decoder `s`, with the input left over.
 @needs(Decoder(F))
 pub Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_decode(F s) {
     F s0 = read_struct_begin(s, "StoredEvent", derive_stored_event_names())?;
-    return derive_stored_event_fields(s0, None, None, None);
+    return derive_stored_event_fields(s0, None, None, None, None, None);
 }
 @needs(Decoder(F))
-Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_fields(F s, Option(List(Int)) f_encoded, Option(List(EventSig)) f_sigs, Option(List(WitnessCosignature)) f_cosigs) {
+Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_fields(F s, Option(List(Int)) f_encoded, Option(List(EventSig)) f_sigs, Option(List(WitnessCosignature)) f_cosigs, Option(List(EventSig)) f_sigs2, Option(List(WitnessCosignature)) f_cosigs2) {
     Parsed(FieldKey, F) k = read_field(s, derive_stored_event_names())?;
     FieldKey key = k.value;
     return match key {
-        KnownField(i) => derive_stored_event_field(k.rest, i, f_encoded, f_sigs, f_cosigs),
-        UnknownField(name) => derive_stored_event_fields(skip_unknown(k.rest, name, derive_stored_event_names(), false)?, f_encoded, f_sigs, f_cosigs),
-        EndOfFields => derive_stored_event_done(k.rest, f_encoded, f_sigs, f_cosigs)
+        KnownField(i) => derive_stored_event_field(k.rest, i, f_encoded, f_sigs, f_cosigs, f_sigs2, f_cosigs2),
+        UnknownField(name) => derive_stored_event_fields(skip_unknown(k.rest, name, derive_stored_event_names(), false)?, f_encoded, f_sigs, f_cosigs, f_sigs2, f_cosigs2),
+        EndOfFields => derive_stored_event_done(k.rest, f_encoded, f_sigs, f_cosigs, f_sigs2, f_cosigs2)
     };
 }
 @needs(Decoder(F))
-Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_field(F s, Int i, Option(List(Int)) f_encoded, Option(List(EventSig)) f_sigs, Option(List(WitnessCosignature)) f_cosigs) {
-    if (i == 0) { Parsed(Option(List(Int)), F) p = read_slot(s, f_encoded, "encoded")?; return derive_stored_event_fields(p.rest, p.value, f_sigs, f_cosigs); }
-    if (i == 1) { Parsed(Option(List(EventSig)), F) p = read_slot(s, f_sigs, "sigs")?; return derive_stored_event_fields(p.rest, f_encoded, p.value, f_cosigs); }
-    Parsed(Option(List(WitnessCosignature)), F) p = read_slot(s, f_cosigs, "cosigs")?; return derive_stored_event_fields(p.rest, f_encoded, f_sigs, p.value);
+Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_field(F s, Int i, Option(List(Int)) f_encoded, Option(List(EventSig)) f_sigs, Option(List(WitnessCosignature)) f_cosigs, Option(List(EventSig)) f_sigs2, Option(List(WitnessCosignature)) f_cosigs2) {
+    if (i == 0) { Parsed(Option(List(Int)), F) p = read_slot(s, f_encoded, "encoded")?; return derive_stored_event_fields(p.rest, p.value, f_sigs, f_cosigs, f_sigs2, f_cosigs2); }
+    if (i == 1) { Parsed(Option(List(EventSig)), F) p = read_slot(s, f_sigs, "sigs")?; return derive_stored_event_fields(p.rest, f_encoded, p.value, f_cosigs, f_sigs2, f_cosigs2); }
+    if (i == 2) { Parsed(Option(List(WitnessCosignature)), F) p = read_slot(s, f_cosigs, "cosigs")?; return derive_stored_event_fields(p.rest, f_encoded, f_sigs, p.value, f_sigs2, f_cosigs2); }
+    if (i == 3) { Parsed(Option(List(EventSig)), F) p = read_slot(s, f_sigs2, "sigs2")?; return derive_stored_event_fields(p.rest, f_encoded, f_sigs, f_cosigs, p.value, f_cosigs2); }
+    Parsed(Option(List(WitnessCosignature)), F) p = read_slot(s, f_cosigs2, "cosigs2")?; return derive_stored_event_fields(p.rest, f_encoded, f_sigs, f_cosigs, f_sigs2, p.value);
 }
-Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_done(F s, Option(List(Int)) f_encoded, Option(List(EventSig)) f_sigs, Option(List(WitnessCosignature)) f_cosigs) {
+Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_done(F s, Option(List(Int)) f_encoded, Option(List(EventSig)) f_sigs, Option(List(WitnessCosignature)) f_cosigs, Option(List(EventSig)) f_sigs2, Option(List(WitnessCosignature)) f_cosigs2) {
     List(Int) d_encoded = require(f_encoded, "encoded")?;
     List(EventSig) d_sigs = require(f_sigs, "sigs")?;
     List(WitnessCosignature) d_cosigs = require(f_cosigs, "cosigs")?;
-    return parsed(StoredEvent {.encoded = d_encoded, .sigs = d_sigs, .cosigs = d_cosigs}, s);
+    List(EventSig) d_sigs2_absent = [];
+    List(EventSig) d_sigs2 = or_default(f_sigs2, d_sigs2_absent);
+    List(WitnessCosignature) d_cosigs2_absent = [];
+    List(WitnessCosignature) d_cosigs2 = or_default(f_cosigs2, d_cosigs2_absent);
+    return parsed(StoredEvent {.encoded = d_encoded, .sigs = d_sigs, .cosigs = d_cosigs, .sigs2 = d_sigs2, .cosigs2 = d_cosigs2}, s);
 }
 Decode(StoredEvent, F) = derive_stored_event_decode;
 
-// ── CosignerConfig (line 33)
+// ── CosignerConfig (line 44)
 /// The serialized field names of `CosignerConfig`, in declaration order.
 pub List(Str) derive_cosigner_config_names() { return ["relay_host", "relay_port", "ca", "party", "dk_pub", "hpke_pub", "log_id", "mbox_next", "peers", "accept_inception"]; }
 /// Encodes a `CosignerConfig` through the encoder `s`.

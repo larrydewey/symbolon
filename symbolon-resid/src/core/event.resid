@@ -28,12 +28,16 @@ Option(List(Int)) attestation_ref(AttestationRef a, List(Int) acc) {
     };
 }
 
+// Fields 7 and 8 (the suite-2 LK and KK, SPEC 6.3.3) only when present: a
+// suite-1 party encodes as before.
 pub Option(List(Int)) party_cbor(Party p, List(Int) acc) {
-    List(Int) a = cbe_uint(p.kind, cbe_uint(2, cbe_bytes(p.id, cbe_uint(1, cbe_map(6, acc)))));
+    Bool pq = p.sig2_key.len() > 0 || p.kem2_key.len() > 0;
+    List(Int) a = cbe_uint(p.kind, cbe_uint(2, cbe_bytes(p.id, cbe_uint(1, cbe_map(if (pq) { 8 } else { 6 }, acc)))));
     List(Int) b = cose_key(p.auth_key, cbe_uint(3, a))?;
     List(Int) c = cose_key(p.hpke_key, cbe_uint(4, b))?;
     List(Int) d = cbe_text(p.label, cbe_uint(5, c));
-    return attestation_ref(p.attestation, cbe_uint(6, d));
+    List(Int) e = attestation_ref(p.attestation, cbe_uint(6, d))?;
+    return Some(if (pq) { cbe_bytes(p.kem2_key, cbe_uint(8, cbe_bytes(p.sig2_key, cbe_uint(7, e)))) } else { e });
 }
 
 Option(List(Int)) parties_cbor(List(Party) ps, Int i, List(Int) acc) {
@@ -61,10 +65,26 @@ List(Int) bytes_list(List(List(Int)) xs, Int i, List(Int) acc) {
     return bytes_list(xs, i + 1, cbe_bytes(xs[i], acc));
 }
 
+// Field 3, a witness's suite-2 LK, only when present (SPEC 6.3.3).
 Option(List(Int)) witnesses_cbor(List(WitnessRef) ws, Int i, List(Int) acc) {
     if (i >= ws.len()) { return Some(acc); }
-    List(Int) a = cbe_text(ws[i].url, cbe_uint(1, cbe_map(2, acc)));
-    return witnesses_cbor(ws, i + 1, cose_key(ws[i].key, cbe_uint(2, a))?);
+    Bool pq = ws[i].key2.len() > 0;
+    List(Int) a = cbe_text(ws[i].url, cbe_uint(1, cbe_map(if (pq) { 3 } else { 2 }, acc)));
+    List(Int) b = cose_key(ws[i].key, cbe_uint(2, a))?;
+    return witnesses_cbor(ws, i + 1, if (pq) { cbe_bytes(ws[i].key2, cbe_uint(3, b)) } else { b });
+}
+
+// A migrate's bindings (SPEC 6.3.6): parties as [party-id, lk, kk],
+// witnesses as [COSE_Key, lk].
+List(Int) party_bindings_cbor(List(PqBinding) bs, Int i, List(Int) acc) {
+    if (i >= bs.len()) { return acc; }
+    return party_bindings_cbor(bs, i + 1, cbe_bytes(bs[i].kk, cbe_bytes(bs[i].lk, cbe_bytes(bs[i].id, cbe_array(3, acc)))));
+}
+
+Option(List(Int)) witness_bindings_cbor(List(PqBinding) bs, Int i, List(Int) acc) {
+    if (i >= bs.len()) { return Some(acc); }
+    List(Int) a = cose_key(bs[i].id, cbe_array(2, acc))?;
+    return witness_bindings_cbor(bs, i + 1, cbe_bytes(bs[i].lk, a));
 }
 
 List(Int) cosigner_policy_cbor(CosignerPolicy c, List(Int) acc) {
@@ -73,9 +93,38 @@ List(Int) cosigner_policy_cbor(CosignerPolicy c, List(Int) acc) {
         // Field 2 is reserved (draft 1); it is written false.
         CosignerLimit(n) => cb_bool(false, cbe_uint(2, cbe_uint((Int)n, cbe_uint(1, cbe_map(2, acc))))),
         // Field 3 (SPEC 18.10.4): protected-item evaluations per device per hour.
-        CosignerLimits(l) => cbe_uint((Int)l.eval, cbe_uint(3, cb_bool(false, cbe_uint(2, cbe_uint((Int)l.sign, cbe_uint(1, cbe_map(3, acc)))))))
+        CosignerLimits(l) => limits_cbor(l, acc)
     };
 }
+
+// Field 4 (SPEC 12.5), application grants per purpose, only when present.
+List(Int) limits_cbor(Limits l, List(Int) acc) {
+    Bool pp = l.purposes.len() > 0;
+    List(Int) a = cbe_uint((Int)l.eval, cbe_uint(3, cb_bool(false, cbe_uint(2, cbe_uint((Int)l.sign, cbe_uint(1, cbe_map(if (pp) { 4 } else { 3 }, acc)))))));
+    if (!pp) { return a; }
+    List(PurposeLimit) ps = purposes_sorted(l.purposes);
+    return purposes_cbor(ps, 0, cbe_map(ps.len(), cbe_uint(4, a)));
+}
+
+List(Int) purposes_cbor(List(PurposeLimit) ps, Int i, List(Int) acc) {
+    if (i >= ps.len()) { return acc; }
+    return purposes_cbor(ps, i + 1, cbe_uint((Int)ps[i].per_hour, cbe_text(ps[i].purpose, acc)));
+}
+
+// Deterministic CBOR orders text keys shorter first, then by their bytes.
+pub Bool purpose_before(Str a, Str b) { return str_len(a) < str_len(b) || (str_len(a) == str_len(b) && a < b); }
+
+List(PurposeLimit) insert_purpose(List(PurposeLimit) sorted, PurposeLimit x, Int i) {
+    if (i >= sorted.len() || purpose_before(x.purpose, sorted[i].purpose)) { return sorted[0..i].concat([x]).concat(sorted[i..sorted.len()]); }
+    return insert_purpose(sorted, x, i + 1);
+}
+
+List(PurposeLimit) sort_purposes(List(PurposeLimit) xs, Int i, List(PurposeLimit) acc) {
+    if (i >= xs.len()) { return acc; }
+    return sort_purposes(xs, i + 1, insert_purpose(acc, xs[i], 0));
+}
+
+pub List(PurposeLimit) purposes_sorted(List(PurposeLimit) xs) { return sort_purposes(xs, 0, []); }
 
 pub Option(List(Int)) policy_cbor(Policy p, List(Int) acc) {
     // Field 8 (the sequencing relay, SPEC 20.3) only when there is one.
@@ -117,7 +166,7 @@ pub Option(List(Int)) body_cbor(EventBody b, List(Int) acc) {
         RotateRecoveryBody => Some(cbe_uint(5, cbe_array(1, acc))),
         RecoverBody(r) => recover_body_cbor(r, cbe_uint(6, cbe_array(2, acc))),
         VetoBody(seq) => Some(cbe_uint((Int)seq, cbe_uint(7, cbe_array(2, acc)))),
-        MigrateBody(s) => Some(cbe_uint(s, cbe_uint(10, cbe_array(2, acc)))),
+        MigrateBody(s, pb, wb) => witness_bindings_cbor(wb, 0, cbe_array(wb.len(), party_bindings_cbor(pb, 0, cbe_array(pb.len(), cbe_uint(s, cbe_uint(10, cbe_array(4, acc))))))),
         PartyKeyBody(id, k) => cose_key(k, cbe_bytes(id, cbe_uint(11, cbe_array(3, acc)))),
         ConfirmBody(seq, d) => Some(cbe_bytes(d, cbe_uint((Int)seq, cbe_uint(12, cbe_array(3, acc)))))
     };

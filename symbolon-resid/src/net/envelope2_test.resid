@@ -1,0 +1,100 @@
+// The suite-2 envelope (SPEC 6.3.4): KEM, then sign.
+
+import "envelope2.resid";
+import "proto.resid";
+import "pqhybrid.resid";
+import "crypto.resid";
+import "hash.resid";
+
+List(Int) rep(Int b, Int n, ListBuf(Int) acc) {
+    if (n <= 0) { return acc.finish(); }
+    return rep(b, n - 1, acc.push(b));
+}
+
+List(Secret(UInt(8))) seed(Int n) { Int m = rt n; return secret_bytes(rep(m, 32, ListBuf())); }
+
+@requires(declassify)
+HybridSigKeys lkp(Int n) { return hybrid_sig_keygen_internal(seed(n)); }
+
+@requires(declassify)
+HybridKemKeys kkp(Int n) { return hybrid_kem_keygen_internal(seed(100 + n)); }
+
+List(Int) log() { return sha256_bytes([1]); }
+List(Int) pid(Int n) { return sha256_bytes([n]); }
+
+// From party 2 to party 3.
+@requires(declassify)
+Envelope2 sealed(List(Int) pt) {
+    Option(Envelope2) oe = seal2(log(), pid(2), lkp(2).seed, lkp(2).pk, pid(3), kkp(3).ek, pt);
+    return oe else { Envelope2 {.from = [], .to = [], .kem = [], .ct = [], .sig = []} };
+}
+
+@requires(declassify)
+Option(List(Int)) open_as3(Envelope2 e, List(Int) lk_from) { return open2(e, log(), pid(3), kkp(3).seed, kkp(3).ek, lk_from); }
+
+Bool opened(Option(List(Int)) o, List(Int) want) { return match o { None => false, Some(b) => hex_encode(b) == hex_encode(want) }; }
+Bool refused(Option(List(Int)) o) { return match o { None => true, Some(_) => false }; }
+
+List(Int) flip(List(Int) b, Int at) { return b[0..at].concat([(b[at] + 1) % 256]).concat(b[at + 1..b.len()]); }
+
+Envelope2 with(Envelope2 e, List(Int) from, List(Int) to, List(Int) kem, List(Int) ct, List(Int) sig) {
+    return Envelope2 {.from = from, .to = to, .kem = kem, .ct = ct, .sig = sig};
+}
+
+@requires(declassify)
+test "an envelope opens for its recipient, from its sender" {
+    List(Int) msg = [104, 101, 108, 108, 111];
+    Envelope2 e = sealed(msg);
+    expect(e.kem.len()).toEqual(1600);
+    expect(e.sig.len()).toEqual(4691);
+    expect(opened(open_as3(e, lkp(2).pk), msg)).toBeTrue();
+    // Encoded and decoded, it still opens; a changed byte does not decode.
+    Option(Envelope2) back = envelope2_decode(envelope2_encode(e));
+    expect(match back { None => false, Some(x) => opened(open_as3(x, lkp(2).pk), msg) }).toBeTrue();
+}
+
+@requires(declassify)
+test "another recipient cannot open it" {
+    Envelope2 e = sealed([1, 2, 3]);
+    // Party 4's keys, and e re-addressed to party 4.
+    expect(refused(open2(e, log(), pid(4), kkp(4).seed, kkp(4).ek, lkp(2).pk))).toBeTrue();
+    expect(refused(open2(with(e, e.from, pid(4), e.kem, e.ct, e.sig), log(), pid(4), kkp(4).seed, kkp(4).ek, lkp(2).pk))).toBeTrue();
+    // Party 3 itself, under another log.
+    expect(refused(open2(e, sha256_bytes([2]), pid(3), kkp(3).seed, kkp(3).ek, lkp(2).pk))).toBeTrue();
+}
+
+@requires(declassify)
+test "a tampered KEM ciphertext, ciphertext or signature is refused" {
+    Envelope2 e = sealed([1, 2, 3]);
+    expect(refused(open_as3(with(e, e.from, e.to, flip(e.kem, 10), e.ct, e.sig), lkp(2).pk))).toBeTrue();
+    expect(refused(open_as3(with(e, e.from, e.to, flip(e.kem, 1590), e.ct, e.sig), lkp(2).pk))).toBeTrue();
+    expect(refused(open_as3(with(e, e.from, e.to, e.kem, flip(e.ct, 0), e.sig), lkp(2).pk))).toBeTrue();
+    expect(refused(open_as3(with(e, e.from, e.to, e.kem, e.ct, flip(e.sig, 7)), lkp(2).pk))).toBeTrue();
+    expect(refused(open_as3(with(e, e.from, e.to, e.kem, e.ct, flip(e.sig, 4680)), lkp(2).pk))).toBeTrue();
+}
+
+@requires(declassify)
+test "a sender is who signed: the wrong LK, or a re-signed envelope, is refused" {
+    Envelope2 e = sealed([1, 2, 3]);
+    // Checked under party 5's LK, as if 5 had sent it.
+    expect(refused(open_as3(e, lkp(5).pk))).toBeTrue();
+    // Party 5 strips 2's signature and signs (kem, ct) as its own: the
+    // key schedule names the sender, so it does not open (B-02).
+    List(Int) ctx5 = env2_ctx(log(), pid(5), pid(3), kkp(3).ek, lkp(5).pk);
+    List(Int) sig5 = hybrid_sign(lkp(5).seed, ctx5.concat(e.kem).concat(e.ct), envelope_ctx2());
+    expect(refused(open_as3(with(e, pid(5), e.to, e.kem, e.ct, sig5), lkp(5).pk))).toBeTrue();
+}
+
+@requires(declassify)
+test "a Packet travels in a suite-2 envelope" {
+    Packet w = WRefused([9, 9, 9]);
+    Option(Envelope2) oe = seal2_packet(log(), pid(2), lkp(2).seed, lkp(2).pk, pid(3), kkp(3).ek, w);
+    Envelope2 e = oe else { Envelope2 {.from = [], .to = [], .kem = [], .ct = [], .sig = []} };
+    Option(Packet) back = open2_packet(e, log(), pid(3), kkp(3).seed, kkp(3).ek, lkp(2).pk);
+    expect(match back { Some(x) => match x { WRefused(s) => s.len() == 3, _ => false }, None => false }).toBeTrue();
+}
+
+@requires(declassify)
+test "a malformed recipient key is refused when sealing" {
+    expect(match seal2(log(), pid(2), lkp(2).seed, lkp(2).pk, pid(3), rep(0, 1599, ListBuf()), [1]) { None => true, Some(_) => false }).toBeTrue();
+}

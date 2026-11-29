@@ -1598,7 +1598,7 @@ pub Int claim_margin_secs() { return 300; }
 // cover and which it does not need).
 List(Int) stored_bare(SignedEvent e, List(Int) body) {
     Option(StoredEvent) se = event_of_cbor(body);
-    return match se { None => body, Some(x) => cbor_of_event(StoredEvent {.encoded = x.encoded, .sigs = x.sigs, .cosigs = []}) };
+    return match se { None => body, Some(x) => cbor_of_event(StoredEvent {.encoded = x.encoded, .sigs = x.sigs, .cosigs = [], .sigs2 = x.sigs2, .cosigs2 = []}) };
 }
 
 @requires(filesystem, network, clock(readonly), declassify)
@@ -1638,11 +1638,16 @@ Bool claim_complete(Str ca, WitnessReach r, Store root, List(Int) l, Int seq, Li
     if (ws.len() == 0) { return false; }
     List(List(Int)) shown = raw_events(root, l, 0, seq, []).concat([ev]);
     if (shown.len() != seq + 1) { return false; }
-    List(WitnessCosignature) cs = claim_cosigs(ws, ca, r, l, seq, d, shown, c, 0, [], clock_now_seconds() + witness_deadline_secs());
-    if (cs.len() * 2 <= ws.len()) { return false; }
     Option(StoredEvent) se = event_of_cbor(ev);
-    StoredEvent x = se else { StoredEvent {.encoded = [], .sigs = [], .cosigs = []} };
-    List(Int) full = cbor_of_event(StoredEvent {.encoded = x.encoded, .sigs = x.sigs, .cosigs = cs});
+    StoredEvent x = se else { StoredEvent {.encoded = [], .sigs = [], .cosigs = [], .sigs2 = [], .cosigs2 = []} };
+    Option(EventPayload) op = payload_decode(x.encoded);
+    // The co-signatures' form follows the event (SPEC 6.3.5, B-01).
+    Int form = match op { None => 1, Some(p) => cosig_form(p) };
+    List(WitnessRef) wsx = match op { None => ws, Some(p) => witnesses_of_event(ws, p) };
+    Cs2 got = claim_cosigs(wsx, form, ca, r, l, seq, d, shown, c, 0, Cs2 {.cs = [], .cs2 = []}, clock_now_seconds() + witness_deadline_secs());
+    List(WitnessCosignature) cs = got.cs;
+    if (cs.len() * 2 <= ws.len()) { return false; }
+    List(Int) full = cbor_of_event(StoredEvent {.encoded = x.encoded, .sigs = x.sigs, .cosigs = cs, .sigs2 = x.sigs2, .cosigs2 = got.cs2});
     if (!next_event_ok(root, hex_encode(l), seq, full)) { return false; }
     return st_put_new(root, "log/" + hex_encode(l) + "/" + f"{seq}", full) == 1;
 }
@@ -1659,12 +1664,19 @@ List(List(Int)) raw_events(Store root, List(Int) l, Int i, Int n, List(List(Int)
 // Each witness asked in turn until `until` (R3P-4: the relay's whole time
 // on the witnesses is bounded, however many a log names); the ones left
 // are not asked, and the devices carry the event to them.
+// Both halves: the co-signatures, and in form 2 their composite ones.
+type Cs2 = { List(WitnessCosignature) cs; List(WitnessCosignature) cs2; };
+
 @requires(network, clock(readonly), declassify)
-List(WitnessCosignature) claim_cosigs(List(WitnessRef) ws, Str ca, WitnessReach r, List(Int) l, Int seq, List(Int) d, List(List(Int)) shown, RelayClaim c, Int i, List(WitnessCosignature) acc, Int until) {
+Cs2 claim_cosigs(List(WitnessRef) ws, Int form, Str ca, WitnessReach r, List(Int) l, Int seq, List(Int) d, List(List(Int)) shown, RelayClaim c, Int i, Cs2 acc, Int until) {
     if (i >= ws.len() || clock_now_seconds() > until) { return acc; }
     Option(Endpoint) oe = endpoint_reach(ws[i].url, ca, r);
-    Option(WitnessCosignature) w = match oe { None => None, Some(e) => cosign_try(e, ws[i].key, l, (UInt(64))seq, d, shown, Some(c)).cosig };
-    return claim_cosigs(ws, ca, r, l, seq, d, shown, c, i + 1, match w { None => acc, Some(x) => acc.concat([x]) }, until);
+    CosignOut none = CosignOut {.cosig = None, .cosig2 = None, .other = [], .other_claim = None};
+    CosignOut o = match oe { None => none, Some(e) => cosign_try_f(e, ws[i].key, ws[i].key2, form, l, (UInt(64))seq, d, shown, Some(c)) };
+    Option(WitnessCosignature) w = o.cosig;
+    Option(WitnessCosignature) w2 = o.cosig2;
+    Cs2 next = Cs2 {.cs = match w { None => acc.cs, Some(x) => acc.cs.concat([x]) }, .cs2 = match w2 { None => acc.cs2, Some(x) => acc.cs2.concat([x]) }};
+    return claim_cosigs(ws, form, ca, r, l, seq, d, shown, c, i + 1, next, until);
 }
 
 // A mailbox message is one HPKE envelope of one Packet (net/proto.resid).

@@ -43,7 +43,7 @@ List(Int) lpub(Int n) { return ec_public_key(P256, lpriv(n)); }
 List(Int) lsign(Int n, List(Int) msg) { return ecdsa_raw_of(P256, ecdsa_sign_digest(P256, Sha256, lpriv(n), hash_bytes(Sha256, msg))); }
 List(Int) lid(Int n) { return sha256_bytes(lpub(n)); }
 
-Party lparty(Int n, UInt(8) kind) { return Party {.id = lid(n), .kind = kind, .auth_key = lpub(n), .hpke_key = lpub(n), .label = "p", .attestation = NoAttestation}; }
+Party lparty(Int n, UInt(8) kind) { return Party {.id = lid(n), .kind = kind, .auth_key = lpub(n), .hpke_key = lpub(n), .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
 
 // E0 with devices 2 and 3 and cosigner 4, co-signed by witnesses 7 and 8.
 StoredEvent log_e0() { return log_e0_kit(20); }
@@ -53,16 +53,16 @@ StoredEvent log_e0b() { return log_e0_kit(21); }
 
 StoredEvent log_e0_kit(Int kit) {
     Policy pol = Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
-                         .witnesses = [WitnessRef {.url = "w1", .key = lpub(7)}, WitnessRef {.url = "w2", .key = lpub(8)}, WitnessRef {.url = "w3", .key = lpub(11)}],
+                         .witnesses = [WitnessRef {.url = "w1", .key = lpub(7), .key2 = []}, WitnessRef {.url = "w2", .key = lpub(8), .key2 = []}, WitnessRef {.url = "w3", .key = lpub(11), .key2 = []}],
                          .duress_window_sec = 3600, .sequencer = [], .cosigner_policy = NoCosignerPolicy};
     Quorum q = Quorum {.parties = [lparty(2, party_kind_device()), lparty(3, party_kind_device()), lparty(4, party_kind_cosigner())], .t = 2, .root_pubkey = lpub(9), .epoch = 0, .transcript_digest = lid(99), .kv_commits = []};
     EventPayload p = EventPayload {.log_id = None, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(q, pol),
                                    .next_recovery_key_digests = [sha256_bytes(lpub(kit))], .advisory_time = 0};
     List(Int) enc = payload_cbor(p) else { [] };
     List(Int) l = sha256_bytes(enc);
-    List(WitnessCosignature) cs = [WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(7), .signature = lsign(7, witness_message(l, 0, l)), .witness_time = 1000},
-                                   WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(8), .signature = lsign(8, witness_message(l, 0, l)), .witness_time = 1000}];
-    return StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(2), .sig = lsign(2, enc)}, EventSig {.signer = lid(3), .sig = lsign(3, enc)}, EventSig {.signer = lid(4), .sig = lsign(4, enc)}], .cosigs = cs};
+    List(WitnessCosignature) cs = [WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(7), .signature = lsign(7, witness_message(l, 0, l)), .witness_time = 1000, .signature_t = []},
+                                   WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(8), .signature = lsign(8, witness_message(l, 0, l)), .witness_time = 1000, .signature_t = []}];
+    return StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(2), .sig = lsign(2, enc)}, EventSig {.signer = lid(3), .sig = lsign(3, enc)}, EventSig {.signer = lid(4), .sig = lsign(4, enc)}], .cosigs = cs, .sigs2 = [], .cosigs2 = []};
 }
 
 @requires(filesystem, network, clock(readonly), declassify)
@@ -91,17 +91,17 @@ Str mbox(List(Int) to) { return "/mbox/" + hex_encode(to); }
 // the attacker's key: before, the victim's mailbox took the attacker's mail.
 StoredEvent stolen_id_e0() {
     Policy pol = Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
-                         .witnesses = [WitnessRef {.url = "w1", .key = lpub(7)}, WitnessRef {.url = "w2", .key = lpub(8)}, WitnessRef {.url = "w3", .key = lpub(11)}],
+                         .witnesses = [WitnessRef {.url = "w1", .key = lpub(7), .key2 = []}, WitnessRef {.url = "w2", .key = lpub(8), .key2 = []}, WitnessRef {.url = "w3", .key = lpub(11), .key2 = []}],
                          .duress_window_sec = 3600, .sequencer = [], .cosigner_policy = NoCosignerPolicy};
-    Party victim = Party {.id = lid(5), .kind = party_kind_cosigner(), .auth_key = lpub(4), .hpke_key = lpub(4), .label = "p", .attestation = NoAttestation};
+    Party victim = Party {.id = lid(5), .kind = party_kind_cosigner(), .auth_key = lpub(4), .hpke_key = lpub(4), .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
     Quorum q = Quorum {.parties = [lparty(2, party_kind_device()), lparty(3, party_kind_device()), victim], .t = 2, .root_pubkey = lpub(9), .epoch = 0, .transcript_digest = lid(99), .kv_commits = []};
     EventPayload p = EventPayload {.log_id = None, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(q, pol),
                                    .next_recovery_key_digests = [sha256_bytes(lpub(20))], .advisory_time = 0};
     List(Int) enc = payload_cbor(p) else { [] };
     List(Int) l = sha256_bytes(enc);
-    List(WitnessCosignature) cs = [WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(7), .signature = lsign(7, witness_message(l, 0, l)), .witness_time = 1000},
-                                   WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(8), .signature = lsign(8, witness_message(l, 0, l)), .witness_time = 1000}];
-    return StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(2), .sig = lsign(2, enc)}, EventSig {.signer = lid(3), .sig = lsign(3, enc)}, EventSig {.signer = lid(5), .sig = lsign(4, enc)}], .cosigs = cs};
+    List(WitnessCosignature) cs = [WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(7), .signature = lsign(7, witness_message(l, 0, l)), .witness_time = 1000, .signature_t = []},
+                                   WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(8), .signature = lsign(8, witness_message(l, 0, l)), .witness_time = 1000, .signature_t = []}];
+    return StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(2), .sig = lsign(2, enc)}, EventSig {.signer = lid(3), .sig = lsign(3, enc)}, EventSig {.signer = lid(5), .sig = lsign(4, enc)}], .cosigs = cs, .sigs2 = [], .cosigs2 = []};
 }
 
 @requires(filesystem, network, clock(readonly), declassify)

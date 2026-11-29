@@ -25,12 +25,12 @@ List(Int) sign(Int n, List(Int) msg) { return ecdsa_raw_of(P256, ecdsa_sign_dige
 List(Int) id32(Int n) { return sha256_bytes(pubk(n)); }
 
 Party dev_party(Int n) {
-    return Party {.id = id32(n), .kind = party_kind_device(), .auth_key = pubk(n), .hpke_key = pubk(n), .label = "d", .attestation = NoAttestation};
+    return Party {.id = id32(n), .kind = party_kind_device(), .auth_key = pubk(n), .hpke_key = pubk(n), .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 Policy policy_with(List(Int) wpub) {
     return Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
-                   .witnesses = [WitnessRef {.url = "w1", .key = wpub}, WitnessRef {.url = "w2", .key = pubk(8)}, WitnessRef {.url = "w3", .key = pubk(11)}],
+                   .witnesses = [WitnessRef {.url = "w1", .key = wpub, .key2 = []}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3", .key = pubk(11), .key2 = []}],
                    .duress_window_sec = 3600, .sequencer = [], .cosigner_policy = NoCosignerPolicy};
 }
 
@@ -41,7 +41,7 @@ List(EventSig) sigs(List(Int) who, List(Int) msg, Int i, List(EventSig) acc) {
 
 StoredEvent ev(EventPayload p, List(Int) who) {
     List(Int) enc = payload_cbor(p) else { [] };
-    return StoredEvent {.encoded = enc, .sigs = sigs(who, enc, 0, []), .cosigs = []};
+    return StoredEvent {.encoded = enc, .sigs = sigs(who, enc, 0, []), .cosigs = [], .sigs2 = [], .cosigs2 = []};
 }
 
 List(Int) dig(StoredEvent e) { return sha256_bytes(e.encoded); }
@@ -83,11 +83,11 @@ List(Int) last64(List(Int) b) { return if (b.len() < 64) { [] } else { b[b.len()
 List(WitnessCosignature) completed(HttpReply a, List(Int) wpub, List(Int) l, UInt(64) seq, StoredEvent e) {
     Int t = rd(a.body, 1).val;
     List(Int) d = dig(e);
-    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = wpub, .signature = last64(a.body), .witness_time = (UInt(64))t},
-            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = sign(8, witness_message(l, seq, d)), .witness_time = (UInt(64))t}];
+    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = wpub, .signature = last64(a.body), .witness_time = (UInt(64))t, .signature_t = []},
+            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = sign(8, witness_message(l, seq, d)), .witness_time = (UInt(64))t, .signature_t = []}];
 }
 
-StoredEvent with_cosigs(StoredEvent e, List(WitnessCosignature) cs) { return StoredEvent {.encoded = e.encoded, .sigs = e.sigs, .cosigs = cs}; }
+StoredEvent with_cosigs(StoredEvent e, List(WitnessCosignature) cs) { return StoredEvent {.encoded = e.encoded, .sigs = e.sigs, .cosigs = cs, .sigs2 = [], .cosigs2 = []}; }
 
 Bool answer_verifies(HttpReply a, List(Int) wpub, List(Int) l, UInt(64) seq, StoredEvent e) {
     return a.status == 200 && a.body.len() > 64 && ecdsa_verify_raw(P256, Sha256, wpub, witness_message(l, seq, dig(e)), a.body[a.body.len() - 64..a.body.len()]);
@@ -127,8 +127,8 @@ test "a witness co-signs a device's veto of a pending kit recovery, and refuses 
     // A log that is valid but forks from what this witness co-signed at 1
     // (another recover there, co-signed by witnesses 2 and 3): refused.
     StoredEvent r1x = ev(after(l, 1, e0, kit_recover(6), [id32(51)]), [20]);
-    List(WitnessCosignature) xcs = [WitnessCosignature {.log_id = l, .sequence = 1, .digest = dig(r1x), .witness_key = pubk(8), .signature = sign(8, witness_message(l, 1, dig(r1x))), .witness_time = (UInt(64))rd(a1.body, 1).val},
-                                    WitnessCosignature {.log_id = l, .sequence = 1, .digest = dig(r1x), .witness_key = pubk(11), .signature = sign(11, witness_message(l, 1, dig(r1x))), .witness_time = (UInt(64))rd(a1.body, 1).val}];
+    List(WitnessCosignature) xcs = [WitnessCosignature {.log_id = l, .sequence = 1, .digest = dig(r1x), .witness_key = pubk(8), .signature = sign(8, witness_message(l, 1, dig(r1x))), .witness_time = (UInt(64))rd(a1.body, 1).val, .signature_t = []},
+                                    WitnessCosignature {.log_id = l, .sequence = 1, .digest = dig(r1x), .witness_key = pubk(11), .signature = sign(11, witness_message(l, 1, dig(r1x))), .witness_time = (UInt(64))rd(a1.body, 1).val, .signature_t = []}];
     expect(ask(root, wpriv, l, [e0c, with_cosigs(r1x, xcs), ev(after(l, 2, r1x, VetoBody(1), [sha256_bytes(pubk(20))]), [2])]).status).toEqual(409);
     // The device's veto: co-signed, and again on request.
     HttpReply a2 = ask(root, wpriv, l, [e0c, r1c, veto]);
@@ -200,7 +200,7 @@ test "a witness refuses an event padded with signatures, and requests past its s
     StoredEvent e0 = ev(e0_payload(wpub), [2, 3]);
     List(Int) l = dig(e0);
     // E0 with a thousand bogus entries for device 3 after its real ones.
-    StoredEvent padded = StoredEvent {.encoded = e0.encoded, .sigs = e0.sigs.concat(fake_sigs(3, e0.encoded, 1000, [])), .cosigs = []};
+    StoredEvent padded = StoredEvent {.encoded = e0.encoded, .sigs = e0.sigs.concat(fake_sigs(3, e0.encoded, 1000, [])), .cosigs = [], .sigs2 = [], .cosigs2 = []};
     expect(ask(root, wpriv, l, [padded]).status).toEqual(403);
     // Nothing was taken at sequence 0: the real E0 is co-signed.
     expect(ask(root, wpriv, l, [e0]).status).toEqual(200);
@@ -239,9 +239,10 @@ test "a witness answers how far it co-signed a log, signed for the nonce (R2W-5)
     expect(str_len(heads_problem(hs, 3, 0, dig(e0))) > 0).toBeTrue();
     expect(heads_problem(hs, 3, 1, dig(r1))).toEqual("");
     // Only sequence files count; no temporary file is left behind (R2W-8):
-    // the two sequences and the two events kept beside them (e0, e1, R5-1).
+    // the two sequences, the two events kept beside them (e0, e1, R5-1) and
+    // the other forms of each answer (0.x, 1.x: B-01, SPEC 6.3.5).
     List(Str) names = filesystem.list_dir(root + "/seen/" + hex_encode(l));
-    expect(names.len()).toEqual(4);
+    expect(names.len()).toEqual(6);
     expect(witness_handle(root, wpriv, 0, post("/head", nonce)).status).toEqual(400);
 }
 
@@ -249,12 +250,12 @@ test "a witness answers how far it co-signed a log, signed for the nonce (R2W-5)
 // A log whose policy names a sequencing relay (key 30, "relay:1"); the
 // three witnesses are keys 7, 8 and 11, each over its own directory.
 
-WitnessRef relay_ref() { return WitnessRef {.url = "relay:1", .key = pubk(30)}; }
+WitnessRef relay_ref() { return WitnessRef {.url = "relay:1", .key = pubk(30), .key2 = []}; }
 
 EventPayload e0_seq() {
     Quorum q = Quorum {.parties = [dev_party(2), dev_party(3)], .t = 2, .root_pubkey = pubk(9), .epoch = 0, .transcript_digest = id32(99), .kv_commits = []};
     Policy p = Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
-                       .witnesses = [WitnessRef {.url = "w1", .key = pubk(7)}, WitnessRef {.url = "w2", .key = pubk(8)}, WitnessRef {.url = "w3", .key = pubk(11)}],
+                       .witnesses = [WitnessRef {.url = "w1", .key = pubk(7), .key2 = []}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3", .key = pubk(11), .key2 = []}],
                        .duress_window_sec = 3600, .sequencer = [relay_ref()], .cosigner_policy = NoCosignerPolicy};
     return EventPayload {.log_id = None, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(q, p),
                          .next_recovery_key_digests = [sha256_bytes(pubk(20))], .advisory_time = 0};
@@ -273,8 +274,8 @@ HttpReply ask_claimed(Str root, Int wk, List(Int) l, List(StoredEvent) shown, Op
 // E0 with the co-signatures of witnesses 7 and 8.
 StoredEvent e0_done(StoredEvent e0, List(Int) l) {
     List(Int) d = dig(e0);
-    return with_cosigs(e0, [WitnessCosignature {.log_id = l, .sequence = 0, .digest = d, .witness_key = pubk(7), .signature = sign(7, witness_message(l, 0, d)), .witness_time = 1000},
-                            WitnessCosignature {.log_id = l, .sequence = 0, .digest = d, .witness_key = pubk(8), .signature = sign(8, witness_message(l, 0, d)), .witness_time = 1000}]);
+    return with_cosigs(e0, [WitnessCosignature {.log_id = l, .sequence = 0, .digest = d, .witness_key = pubk(7), .signature = sign(7, witness_message(l, 0, d)), .witness_time = 1000, .signature_t = []},
+                            WitnessCosignature {.log_id = l, .sequence = 0, .digest = d, .witness_key = pubk(8), .signature = sign(8, witness_message(l, 0, d)), .witness_time = 1000, .signature_t = []}]);
 }
 
 @requires(filesystem, clock(readonly), declassify)
@@ -355,7 +356,7 @@ test "a key holder cannot split a sequenced log's next sequence among the witnes
     HttpReply x = ask_claimed(w1, 7, l, [e0c, rb], Some(cb));
     expect(x.status).toEqual(409);
     Held held = held_of(x.body) else { Held {.digest = [], .claim = None} };
-    CosignOut o = CosignOut {.cosig = None, .other = held.digest, .other_claim = held.claim};
+    CosignOut o = CosignOut {.cosig = None, .other = held.digest, .other_claim = held.claim, .cosig2 = None};
     expect(str_len(equivocation_in(relay_ref(), l, 1, dig(rb), cb, [o], 0)) > 0).toBeTrue();
     // An honest relay's single claim is no such proof.
     expect(equivocation_in(relay_ref(), l, 1, dig(ra), ca, [o], 0)).toEqual("");
@@ -365,14 +366,14 @@ test "a key holder cannot split a sequenced log's next sequence among the witnes
 
 Policy policy_seq(List(WitnessRef) sq) {
     return Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
-                   .witnesses = [WitnessRef {.url = "w1", .key = pubk(7)}, WitnessRef {.url = "w2", .key = pubk(8)}, WitnessRef {.url = "w3", .key = pubk(11)}],
+                   .witnesses = [WitnessRef {.url = "w1", .key = pubk(7), .key2 = []}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3", .key = pubk(11), .key2 = []}],
                    .duress_window_sec = 3600, .sequencer = sq, .cosigner_policy = NoCosignerPolicy};
 }
 
 // E0 of a sequenced log with devices 2 and 3 and the kit (key 20) as a
 // party, signed by all three.
 EventPayload e0_kit() {
-    Party kit = Party {.id = id32(20), .kind = party_kind_kit(), .auth_key = pubk(20), .hpke_key = pubk(20), .label = "kit", .attestation = NoAttestation};
+    Party kit = Party {.id = id32(20), .kind = party_kind_kit(), .auth_key = pubk(20), .hpke_key = pubk(20), .label = "kit", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
     Quorum q = Quorum {.parties = [dev_party(2), dev_party(3), kit], .t = 2, .root_pubkey = pubk(9), .epoch = 0, .transcript_digest = id32(99), .kv_commits = []};
     return EventPayload {.log_id = None, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(q, policy_seq([relay_ref()])),
                          .next_recovery_key_digests = [sha256_bytes(pubk(20))], .advisory_time = 0};
@@ -428,7 +429,7 @@ test "a set-policy that changes or drops the relay is co-signed without a claim 
     StoredEvent e0 = ev(e0_seq(), [2, 3]);
     List(Int) l = dig(e0);
     StoredEvent e0c = e0_done(e0, l);
-    WitnessRef other = WitnessRef {.url = "relay:2", .key = pubk(31)};
+    WitnessRef other = WitnessRef {.url = "relay:2", .key = pubk(31), .key2 = []};
     StoredEvent moved1 = ev(after(l, 1, e0, SetPolicyBody(policy_seq([other])), [sha256_bytes(pubk(20))]), [2]);
     expect(ask_claimed(w1, 7, l, [e0c, moved1], None).status).toEqual(403);
     // Another change with it (a shorter duress window) is not an escape.
@@ -454,7 +455,7 @@ test "the kit can drop the relay without its claim, in effect only after the rec
     List(Int) l = dig(e0);
     StoredEvent e0c = e0_done(e0, l);
     // Naming another relay, or with an advisory time: refused.
-    expect(ask_claimed(w1, 7, l, [e0c, ev(after(l, 1, e0, SetPolicyBody(policy_seq([WitnessRef {.url = "relay:2", .key = pubk(31)}])), [sha256_bytes(pubk(20))]), [20])], None).status).toEqual(403);
+    expect(ask_claimed(w1, 7, l, [e0c, ev(after(l, 1, e0, SetPolicyBody(policy_seq([WitnessRef {.url = "relay:2", .key = pubk(31), .key2 = []}])), [sha256_bytes(pubk(20))]), [20])], None).status).toEqual(403);
     expect(ask_claimed(w1, 7, l, [e0c, ev(with_advisory(after(l, 1, e0, SetPolicyBody(policy_seq([])), [sha256_bytes(pubk(20))]), 9), [20])], None).status).toEqual(403);
     StoredEvent esc = ev(after(l, 1, e0, SetPolicyBody(policy_seq([])), [sha256_bytes(pubk(20))]), [20]);
     HttpReply a1 = ask_claimed(w1, 7, l, [e0c, esc], None);
@@ -480,8 +481,8 @@ test "the kit can drop the relay without its claim, in effect only after the rec
 // three) on event `e` at `seq`, at time `t`.
 List(WitnessCosignature) by_8_11(List(Int) l, UInt(64) seq, StoredEvent e, Int t) {
     List(Int) d = dig(e);
-    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = sign(8, witness_message(l, seq, d)), .witness_time = (UInt(64))t},
-            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(11), .signature = sign(11, witness_message(l, seq, d)), .witness_time = (UInt(64))t}];
+    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = sign(8, witness_message(l, seq, d)), .witness_time = (UInt(64))t, .signature_t = []},
+            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(11), .signature = sign(11, witness_message(l, seq, d)), .witness_time = (UInt(64))t, .signature_t = []}];
 }
 
 List(List(Int)) f6() { return [sha256_bytes(pubk(20))]; }
@@ -512,14 +513,14 @@ type Exchange = { HttpReply last; Str trace; };
 
 @requires(filesystem, clock(readonly), declassify)
 Exchange exchange(Str root, List(Secret(UInt(8))) wpriv, List(Int) l, List(List(Int)) shown) {
-    return steps(root, wpriv, l, shown, cosign_first(l, shown, None), "", 0);
+    return steps(root, wpriv, l, shown, cosign_first(l, shown, None, "/cosign"), "", 0);
 }
 
 @requires(filesystem, clock(readonly), declassify)
 Exchange steps(Str root, List(Secret(UInt(8))) wpriv, List(Int) l, List(List(Int)) shown, CoStep s, Str trace, Int k) {
     HttpReply r = post_to(root, wpriv, s.path, s.body);
     Str t = trace + s.path + f" {r.status};";
-    CoStep nx = cosign_next(l, shown, None, s, r.status, r.body);
+    CoStep nx = cosign_next(l, shown, None, s, r.status, r.body, "/cosign");
     return if (nx.done || k > 100) { Exchange {.last = r, .trace = t} } else { steps(root, wpriv, l, shown, nx, t, k + 1) };
 }
 
@@ -626,5 +627,5 @@ test "a log longer than one request gets its next event co-signed, in parts and 
     Exchange y = exchange(root, wpriv, l, shown2);
     expect(y.trace).toEqual("/cosign 200;");
     expect(answer_verifies(y.last, wpub, l, (UInt(64))(n + 1), n2)).toBeTrue();
-    expect(cosign_first(l, shown2, None).body.len() < 4096).toBeTrue();
+    expect(cosign_first(l, shown2, None, "/cosign").body.len() < 4096).toBeTrue();
 }

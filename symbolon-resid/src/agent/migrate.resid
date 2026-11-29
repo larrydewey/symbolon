@@ -428,7 +428,7 @@ Bool ints_same_from(List(Int) a, List(Int) b, Int i) { return i >= a.len() || (a
 List(Remote) other_devices(List(Party) ps, List(Int) me, Int i, List(Remote) acc) {
     if (i >= ps.len()) { return acc; }
     Bool other = ps[i].kind == party_kind_device() && !bytes_eq(ps[i].id, me);
-    return other_devices(ps, me, i + 1, if (other) { acc.concat([Remote {.party = ps[i].id, .cg = 0, .hpke_pub = ps[i].hpke_key}]) } else { acc });
+    return other_devices(ps, me, i + 1, if (other) { acc.concat([Remote {.party = ps[i].id, .cg = 0, .hpke_pub = ps[i].hpke_key, .lk = ps[i].sig2_key, .kk = ps[i].kem2_key}]) } else { acc });
 }
 
 // Whether `me` is the quorum's first device (it leads at once).
@@ -494,7 +494,7 @@ Int reshare_in_force(Str dir, DeviceConfig c, Unlocked u, CgConfig x, LogView v,
     if (mem.rotated_to.len() > 0) { return dfail("a recovery kit replacement is under way: finish it first (`symbolon device kit renew " + dir + "`); its re-share is the key refresh"); }
     List(Remote) others = other_devices(kept_parties(q.parties, mem.removed, 0, []), c.party, 0, []);
     if (others.len() == 0) { return lead(dir, c, u, x, v.vh, q, mem, pin, primes); }
-    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk};
+    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
     Int wait = if (first_device(q.parties, c.party, 0)) { 0 } else { invite_wait_s() };
     if (wait > 0) { println(f"security re-share: waiting up to {wait} s for another of your devices to start it..."); }
     Waited w = wait_wire(mail_ep(dir, c, u), me, others, Cursor {.party = c.party, .next = c.mbox_next}, clock_now_seconds(), wait, 1);
@@ -511,7 +511,7 @@ Int join_refresh(Str dir, DeviceConfig c, Unlocked u, ReshareInvite inv, Waited 
     if (str_len(bad) > 0) { return dfail("security re-share: " + bad); }
     Party rq = party_of_id(q.parties, inv.requester, 0) else { none_party() };
     println("security re-share: joining the refresh another of your devices started...");
-    Int r = join_session(dir, c, u, Remote {.party = rq.id, .cg = 0, .hpke_pub = rq.hpke_key}, inv, w, pin, primes);
+    Int r = join_session(dir, c, u, Remote {.party = rq.id, .cg = 0, .hpke_pub = rq.hpke_key, .lk = rq.sig2_key, .kk = rq.kem2_key}, inv, w, pin, primes);
     return done_or(dir, r);
 }
 

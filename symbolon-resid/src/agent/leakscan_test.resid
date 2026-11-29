@@ -28,7 +28,7 @@ CvPt pt(Str h) { return match cv_dec(cose_hex_decode(h)) { Some(p) => p, None =>
 List(Secret(UInt(8))) chain_code() { return secret_bytes(rt [180, 32, 220, 232, 175, 131, 197, 200, 20, 214, 12, 52, 0, 135, 246, 4, 161, 218, 117, 121, 183, 226, 123, 17, 191, 180, 175, 100, 122, 18, 64, 170]); }
 
 Party party_of(List(Int) id, UInt(8) kind) {
-    return Party { .id = id, .kind = kind, .auth_key = [], .hpke_key = [], .label = "p", .attestation = NoAttestation };
+    return Party { .id = id, .kind = kind, .auth_key = [], .hpke_key = [], .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = [] };
 }
 
 Quorum quorum() {
@@ -212,8 +212,8 @@ List(ThMsg) from_cos(List(ThMsg) ms, Int i, ListBuf(ThMsg) acc) {
 
 @requires(declassify)
 LeakScan scan_dev(Keys k, List(List(Int)) envs, List(CgConfig) held) {
-    Local me = Local {.party = dev(), .cg = 0, .hpke_sk = k.dev.sk};
-    return scan_envelopes(me, [Remote {.party = cos(), .cg = 0, .hpke_pub = k.cos.pk}], envs, held);
+    Local me = Local {.party = dev(), .cg = 0, .hpke_sk = k.dev.sk, .pq = no_pq(), .log_id = []};
+    return scan_envelopes(me, [Remote {.party = cos(), .cg = 0, .hpke_pub = k.cos.pk, .lk = [], .kk = []}], envs, held);
 }
 
 Str counts(LeakScan r) { return f"checked {r.checked} hits {r.hits} unreadable {r.unreadable}"; }

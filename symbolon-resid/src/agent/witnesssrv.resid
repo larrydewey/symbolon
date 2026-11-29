@@ -26,6 +26,19 @@
 //                  and kept, nothing co-signed; answers CBOR [next]; 412,
 //                  409, 403 as for /cosign. A log longer than one request
 //                  reaches the witness this way, in parts.
+//   POST /cosign-x As /cosign, answering CBOR [time, r || s, r || s, r || s,
+//                  composite] when this witness has the timed and suite-2
+//                  forms of its answer (every answer made since this
+//                  version): the second signature as /cosign's; the third
+//                  over ["symbolon v1 witness timed", log, n, H(En), time]
+//                  (B-01, SPEC 20.3); the fourth over ["symbolon v2
+//                  witness", log, n, H(En), time] and the composite under
+//                  its LK over the same (SPEC 6.3.5). One request, one time
+//                  and one once-per-(log, n) rule for every form. An answer
+//                  kept from before this version is given as /cosign's.
+//   GET  /pq       the witness's suite-2 log key LK (SPEC 6.3.2), derived
+//                  from its key, then r || s over ["symbolon v2 witness lk",
+//                  LK] (witness_lk_message)
 //   POST /time     a 32-byte nonce; answers CBOR [time, r || s] over
 //                  ["symbolon v1 witness time", nonce, time] (SPEC 13.4)
 //   POST /head     a 32-byte nonce || a 32-byte log id; answers CBOR
@@ -98,6 +111,8 @@ import "crypto.resid";
 import "cose.resid";
 import "clock.resid";
 import "random.resid";
+import "pqhybrid.resid";
+import "pqkeys.resid";
 
 // `offset` (seconds) is added to the witness's clock: a test witness that
 // claims later times stands for the time passing (a witness majority is
@@ -114,10 +129,15 @@ pub HttpReply witness_handle(Str root, List(Secret(UInt(8))) wpriv, Int offset, 
         return witness_head(root, wpriv, offset, r.body[32..64], r.body[0..32]);
     }
     if (r.method == "POST" && r.path == "/event") {
-        if (r.body.len() != 40 || r.body[32] >= 64) { return http_reply_status(400); }
-        return witness_event(root, r.body[0..32], be_seq(r.body, 32, 0));
+        // A 41st byte 1: the answer in /cosign-x's form.
+        if ((r.body.len() != 40 && r.body.len() != 41) || r.body[32] >= 64 || (r.body.len() == 41 && r.body[40] != 1)) { return http_reply_status(400); }
+        return witness_event(root, r.body[0..32], be_seq(r.body[0..40], 32, 0), r.body.len() == 41);
     }
-    if (r.method != "POST" || (r.path != "/cosign" && r.path != "/catchup")) { return http_reply_status(404); }
+    if (r.method == "GET" && r.path == "/pq") {
+        List(Int) lk = witness_pq(wpriv).lk;
+        return http_reply_bytes(200, "application/octet-stream", lk.concat(ecdsag_sign_raw(P256, Sha256, wpriv, witness_lk_message(lk))));
+    }
+    if (r.method != "POST" || (r.path != "/cosign" && r.path != "/cosign-x" && r.path != "/catchup")) { return http_reply_status(404); }
     if (r.body.len() > max_cosign_bytes()) { return http_reply_status(413); }
     Option(CoReq) oq = parse_cosign(r.body);
     if (r.path == "/catchup") {
@@ -128,8 +148,23 @@ pub HttpReply witness_handle(Str root, List(Secret(UInt(8))) wpriv, Int offset, 
     }
     return match oq {
         None => http_reply_status(400),
-        Some(q) => witness_sign(root, wpriv, offset, q)
+        Some(q) => witness_sign(root, wpriv, offset, q, r.path == "/cosign-x")
     };
+}
+
+// The witness's suite-2 keys, from its key (SPEC 6.3.2).
+@requires(declassify)
+pub PqKeys witness_pq(List(Secret(UInt(8))) wpriv) { return pq_from(wpriv, "witness"); }
+
+// The answer kept at `f` (after its 32-byte digest) as /cosign gives it,
+// or with `ext` as /cosign-x does: the forms kept at f.x appended, when
+// there are any.
+@requires(filesystem)
+HttpReply answer_reply(Str f, List(Int) held, Bool ext) {
+    List(Int) a = held[32..held.len()];
+    List(Int) x = if (ext && filesystem.exists(f + ".x")) { filesystem.read_bytes(f + ".x") } else { [] };
+    if (x.len() == 0 || a.len() < 1 || a[0] != 130) { return http_reply_bytes(200, "application/cbor", a); }
+    return http_reply_bytes(200, "application/cbor", [133].concat(a[1..a.len()]).concat(x));
 }
 
 pub Int max_cosign_bytes() { return cosign_max_bytes(); }
@@ -153,12 +188,13 @@ HttpReply witness_head(Str root, List(Secret(UInt(8))) wpriv, Int offset, List(I
 // The event this witness co-signed at (log `l`, `seq`), as it was shown
 // (POST /event, R5-1): CBOR [event, answer], the event without
 // co-signatures (StoredEvent CBOR) and the answer it gave the co-sign
-// request, [time, r || s]; 404 when it co-signed none there, or did not
+// request, [time, r || s] (with a 41st request byte 1, as /cosign-x
+// gives it); 404 when it co-signed none there, or did not
 // keep it (one larger than max_kept_event(), or co-signed before events
 // were kept). A relay that hides an event from the devices and the
 // cosigner cannot hide it from them: they take it from the witnesses.
 @requires(filesystem)
-HttpReply witness_event(Str root, List(Int) l, Int seq) {
+HttpReply witness_event(Str root, List(Int) l, Int seq, Bool ext) {
     Str dir = root + "/seen/" + hex_encode(l);
     Str f = dir + "/" + f"{seq}";
     Str ef = dir + "/e" + f"{seq}";
@@ -168,14 +204,17 @@ HttpReply witness_event(Str root, List(Int) l, Int seq) {
     Option(StoredEvent) se = event_of_cbor(ev);
     Bool same = held.len() > 32 && match se { None => false, Some(x) => bytes_eq(sha256_bytes(x.encoded), held[0..32]) };
     if (!same) { return http_reply_status(404); }
-    return http_reply_bytes(200, "application/cbor", cbe_bytes(ev, cbe_array(2, [])).concat(held[32..held.len()]));
+    HttpReply a = answer_reply(f, held, ext);
+    return http_reply_bytes(200, "application/cbor", cbe_bytes(ev, cbe_array(2, [])).concat(a.body));
 }
 
 Int be_seq(List(Int) b, Int i, Int acc) { return if (i >= b.len()) { acc } else { be_seq(b, i + 1, acc * 256 + b[i]) }; }
 
 // The largest event a witness keeps to show (POST /event): a veto, a
-// recover or a policy is a few kilobytes at most.
-pub Int max_kept_event() { return 16384; }
+// recover or a policy is a few kilobytes at most in suite 1; in suite 2 a
+// recover carries its new parties' LK and KK and each signer's composite
+// signature (about 30 KiB), and a migrate every party's (about 100 KiB).
+pub Int max_kept_event() { return 262144; }
 
 // The event co-signed at `seq`, kept beside its digest ("e<seq>", not a
 // sequence name), written before the sequence is held. One per sequence,
@@ -183,7 +222,7 @@ pub Int max_kept_event() { return 16384; }
 // amount to what the witness already keeps per co-signed event.
 @requires(filesystem)
 Bool keep_event(Str dir, UInt(64) seq, SignedEvent e) {
-    List(Int) b = cbor_of_event(StoredEvent {.encoded = e.encoded, .sigs = e.sigs, .cosigs = []});
+    List(Int) b = cbor_of_event(StoredEvent {.encoded = e.encoded, .sigs = e.sigs, .cosigs = [], .sigs2 = e.sigs2, .cosigs2 = []});
     if (b.len() == 0 || b.len() > max_kept_event()) { return false; }
     _ = filesystem.create_dir(str_slice(dir, 0, str_len(dir) - 65));
     _ = filesystem.create_dir(dir);
@@ -277,7 +316,7 @@ Option(List(SignedEvent)) events_of(List(List(Int)) xs, Int i, List(SignedEvent)
 }
 
 @requires(filesystem, clock(readonly), declassify)
-HttpReply witness_sign(Str root, List(Secret(UInt(8))) wpriv, Int offset, CoReq q) {
+HttpReply witness_sign(Str root, List(Secret(UInt(8))) wpriv, Int offset, CoReq q, Bool ext) {
     UInt(64) seq = q.e.payload.sequence;
     if ((Int)seq != q.from + q.before.len()) { return http_reply_status(400); }
     List(Int) d = sha256_bytes(q.e.encoded);
@@ -286,14 +325,14 @@ HttpReply witness_sign(Str root, List(Secret(UInt(8))) wpriv, Int offset, CoReq 
     if (filesystem.exists(f)) {
         List(Int) held = filesystem.read_bytes(f);
         if (held.len() <= 32 || !bytes_eq(held[0..32], d)) { return refused_seq(dir, seq, held); }
-        return http_reply_bytes(200, "application/cbor", held[32..held.len()]);
+        return answer_reply(f, held, ext);
     }
     // The log shown must be the one this witness co-signed, where it did.
     if (!seen_agree(dir, q.before, 0, q.from)) { return http_reply_status(409); }
     Int t = clock_now_seconds() + offset;
     if (seq == 0) {
         Result(NextOk, SymbolonError) ok0 = il_next(q.l, [], q.e, t, lambda(p) { false });
-        return next_reply(ok0, f, dir, wpriv, q, seq, d);
+        return next_reply(ok0, f, dir, wpriv, q, seq, d, ext);
     }
     // The state after the log before the event: from E0, or the kept
     // state with the events after it.
@@ -306,14 +345,14 @@ HttpReply witness_sign(Str root, List(Secret(UInt(8))) wpriv, Int offset, CoReq 
     // The time the event was checked at, never earlier than the last
     // event's (il_check_next), is the time signed (R2W-3).
     Result(NextOk, SymbolonError) ok = il_next_from(q.l, s, q.e, t, lambda(p) { false });
-    return next_reply(ok, f, dir, wpriv, q, seq, d);
+    return next_reply(ok, f, dir, wpriv, q, seq, d, ext);
 }
 
 @requires(filesystem, declassify)
-HttpReply next_reply(Result(NextOk, SymbolonError) ok, Str f, Str dir, List(Secret(UInt(8))) wpriv, CoReq q, UInt(64) seq, List(Int) d) {
+HttpReply next_reply(Result(NextOk, SymbolonError) ok, Str f, Str dir, List(Secret(UInt(8))) wpriv, CoReq q, UInt(64) seq, List(Int) d, Bool ext) {
     return match ok {
         Err(e) => refused(e),
-        Ok(at) => witness_claimed(f, dir, wpriv, q, seq, d, at)
+        Ok(at) => witness_claimed(f, dir, wpriv, q, seq, d, at, ext)
     };
 }
 
@@ -427,7 +466,7 @@ LogState no_state() {
     Policy p = Policy {.device_sigs_for_authority = 0, .recovery_delay_sec = 0, .guardians = [], .guardian_threshold = 0, .witnesses = [],
                        .duress_window_sec = 0, .sequencer = [], .cosigner_policy = NoCosignerPolicy};
     return LogState {.quorum = q, .policy = p, .recovery_digests = [], .proposed = [], .removed = [], .pending = [], .vetoes = 0,
-                     .prev_digest = [], .next_seq = 0, .last_time = 0, .last_cosigs = [], .rotated_to = [], .key_times = [], .slots = []};
+                     .prev_digest = [], .next_seq = 0, .last_time = 0, .last_cosigs = [], .rotated_to = [], .key_times = [], .slots = [], .suite = 1, .vetoed = [], .timed = false, .time_signed = false};
 }
 
 // Only the event the log's relay claimed at this sequence (SPEC 20.3,
@@ -447,13 +486,13 @@ LogState no_state() {
 // claim-less event this witness holds. Kept without a claim ("c<seq>" is
 // not written).
 @requires(filesystem, declassify)
-HttpReply witness_claimed(Str f, Str dir, List(Secret(UInt(8))) wpriv, CoReq q, UInt(64) seq, List(Int) d, NextOk at) {
+HttpReply witness_claimed(Str f, Str dir, List(Secret(UInt(8))) wpriv, CoReq q, UInt(64) seq, List(Int) d, NextOk at, Bool ext) {
     Str why = claim_problem(at.sequencer, q.l, (Int)seq, d, q.claim);
     if (str_len(why) > 0 && !at.claimless) { return http_reply_text(403, "text/plain", why); }
     Option(RelayClaim) qc = q.claim;
     List(Int) ck = match qc { None => [], Some(c) => claim_cbor(c) };
     _ = keep_event(dir, seq, q.e);
-    return witness_store(f, dir, wpriv, q.l, seq, d, at.time, if (at.sequencer.len() > 0 && str_len(why) == 0) { ck } else { [] });
+    return witness_store(f, dir, wpriv, q.l, seq, d, at.time, if (at.sequencer.len() > 0 && str_len(why) == 0) { ck } else { [] }, ext);
 }
 
 // 409 for a second digest at a sequence: CBOR [digest, claim] (claim an
@@ -471,9 +510,16 @@ HttpReply refused_seq(Str dir, UInt(64) seq, List(Int) held) {
 }
 
 @requires(filesystem, declassify)
-HttpReply witness_store(Str f, Str dir, List(Secret(UInt(8))) wpriv, List(Int) l, UInt(64) seq, List(Int) d, Int t, List(Int) claim) {
+HttpReply witness_store(Str f, Str dir, List(Secret(UInt(8))) wpriv, List(Int) l, UInt(64) seq, List(Int) d, Int t, List(Int) claim, Bool ext) {
     List(Int) sig = ecdsag_sign_raw(P256, Sha256, wpriv, witness_message(l, seq, d));
     List(Int) answer = cbe_bytes(sig, cbe_uint(t, cbe_array(2, [])));
+    // The other forms, at the same time (B-01: the timed one; SPEC 6.3.5:
+    // the suite-2 one), kept beside it: what /cosign-x adds.
+    List(Int) sig_t = ecdsag_sign_raw(P256, Sha256, wpriv, witness_message_t(l, seq, d, (UInt(64))t));
+    List(Int) m2 = witness_message2(l, seq, d, (UInt(64))t);
+    List(Int) sig2 = ecdsag_sign_raw(P256, Sha256, wpriv, m2);
+    List(Int) comp = hybrid_sign(witness_pq(wpriv).lk_seed, m2, witness_ctx2());
+    List(Int) extra = cbe_bytes(comp, cbe_bytes(sig2, cbe_bytes(sig_t, [])));
     _ = filesystem.create_dir(str_slice(dir, 0, str_len(dir) - 65));
     _ = filesystem.create_dir(dir);
     // The claim first ("c<seq>", not a sequence name): once the sequence
@@ -485,6 +531,13 @@ HttpReply witness_store(Str f, Str dir, List(Secret(UInt(8))) wpriv, List(Int) l
             return http_reply_status(500);
         }
     }
+    // The other forms before the sequence is held, so that a held answer
+    // has them (a stale f.x without f is replaced).
+    Str xtmp = dir + "/." + f"{seq}" + ".x.tmp-" + hex_encode(random_bytes(8));
+    if (!filesystem.write_bytes(xtmp, extra) || !filesystem.rename(xtmp, f + ".x")) {
+        _ = filesystem.remove(xtmp);
+        return http_reply_status(500);
+    }
     // Whole or not at all (R2W-8): a torn seen/ file would hold the
     // sequence with no answer to give.
     Str tmp = dir + "/." + f"{seq}" + ".tmp-" + hex_encode(random_bytes(8));
@@ -492,7 +545,7 @@ HttpReply witness_store(Str f, Str dir, List(Secret(UInt(8))) wpriv, List(Int) l
         _ = filesystem.remove(tmp);
         return http_reply_status(500);
     }
-    return http_reply_bytes(200, "application/cbor", answer);
+    return answer_reply(f, d.concat(answer), ext);
 }
 
 // Whether `es`, the log's events from sequence `from` on, are what this

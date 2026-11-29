@@ -26,9 +26,9 @@ List(Int) priv(Int n) {
 List(Int) pubk(Int n) { return ec_public_key(P256, priv(n)); }
 List(Int) pid(Int n) { return sha256_bytes(pubk(n)); }
 
-Party dev(Int n) { return Party {.id = pid(n), .kind = party_kind_device(), .auth_key = pubk(n), .hpke_key = pubk(n + 40), .label = "d", .attestation = NoAttestation}; }
-Party kit() { return Party {.id = pid(20), .kind = party_kind_kit(), .auth_key = pubk(20), .hpke_key = pubk(21), .label = "k", .attestation = NoAttestation}; }
-Party cos() { return Party {.id = pid(30), .kind = party_kind_cosigner(), .auth_key = pubk(30), .hpke_key = pubk(31), .label = "c", .attestation = NoAttestation}; }
+Party dev(Int n) { return Party {.id = pid(n), .kind = party_kind_device(), .auth_key = pubk(n), .hpke_key = pubk(n + 40), .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
+Party kit() { return Party {.id = pid(20), .kind = party_kind_kit(), .auth_key = pubk(20), .hpke_key = pubk(21), .label = "k", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
+Party cos() { return Party {.id = pid(30), .kind = party_kind_cosigner(), .auth_key = pubk(30), .hpke_key = pubk(31), .label = "c", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
 
 List(Int) logid() { return [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]; }
 List(Int) sid() { return [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]; }
@@ -179,7 +179,7 @@ test "red team: an invitation that adds a party, changes the threshold or the de
     expect(refresh_problem(invite(more, [1, 3], 1, 5, 1, session_proto()), logid(), pid(2), q4(), [])).toEqual("the invitation changes who is in the household: it is not a refresh, refused");
     List(Party) fewer = [dev(1), kit(), cos()];
     expect(refresh_problem(invite(fewer, [1, 3], 1, 5, 1, session_proto()), logid(), pid(2), q4(), [])).toEqual("the invitation changes who is in the household: it is not a refresh, refused");
-    List(Party) swapped = [dev(1), Party {.id = pid(20), .kind = party_kind_kit(), .auth_key = pubk(22), .hpke_key = pubk(23), .label = "k", .attestation = NoAttestation}, cos(), dev(2)];
+    List(Party) swapped = [dev(1), Party {.id = pid(20), .kind = party_kind_kit(), .auth_key = pubk(22), .hpke_key = pubk(23), .label = "k", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}, cos(), dev(2)];
     expect(refresh_problem(invite(swapped, [1, 3], 1, 5, 1, session_proto()), logid(), pid(2), q4(), [])).toEqual("the invitation changes who is in the household: it is not a refresh, refused");
     expect(refresh_problem(invite(q4().parties, [1, 4], 1, 5, 1, session_proto()), logid(), pid(2), q4(), [])).toEqual("the invitation changes the dealers or the threshold: refused");
     expect(refresh_problem(invite(q4().parties, [1, 3], 2, 5, 1, session_proto()), logid(), pid(2), q4(), [])).toEqual("the invitation changes the dealers or the threshold: refused");
@@ -267,7 +267,7 @@ test "MR-7: an unsigned, stale or future clean scan reads as not run; a hit coun
 SignedEvent rs_ev(List(Party) ps, Int t, List(Int) root, Int epoch, Int tn) {
     Quorum nq = Quorum {.parties = ps, .t = (UInt(8))t, .root_pubkey = root, .epoch = (UInt(32))epoch, .transcript_digest = [tn, tn, tn, tn, tn, tn, tn, tn], .kv_commits = []};
     return SignedEvent {.payload = EventPayload {.log_id = None, .sequence = 5, .predecessor_digest = None, .suite = 1, .body = ReshareBody(nq), .next_recovery_key_digests = [], .advisory_time = 0},
-                        .encoded = [], .sigs = [], .cosigs = []};
+                        .encoded = [], .sigs = [], .cosigs = [], .sigs2 = [], .cosigs2 = []};
 }
 
 test "MR-6: the joiner signs only an event with the invitation's parties, threshold, epoch and the log's root" {
@@ -296,7 +296,7 @@ Str sign_dir() {
 
 DeviceConfig no_config() {
     return DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = true, .argon_m_kib = 0, .argon_t = 0, .salt = [], .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0,
-                         .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
+                         .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = [], .sig2_pub = [], .kem2_pub = []};
 }
 
 Unlocked opened(Int kind) {

@@ -84,7 +84,7 @@ List(Int) from_pair(List(CgConfig) cs, Int a, Int b) {
 }
 
 Party party_of(Int n, UInt(8) kind) {
-    return Party { .id = [n, n, n, n], .kind = kind, .auth_key = [], .hpke_key = [], .label = "p", .attestation = NoAttestation };
+    return Party { .id = [n, n, n, n], .kind = kind, .auth_key = [], .hpke_key = [], .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = [] };
 }
 
 type SgP = { CgCtx ctx; ThState st; };

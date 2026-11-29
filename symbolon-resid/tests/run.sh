@@ -8,6 +8,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # The installed Resid (~/.resid, install.sh): one compiler and standard
 # library for every project; RESIDC overrides (CI uses its checkout).
+# Symbolon needs Resid master (2026-11-26 or later): the blind round 7 of
+# lib/cggmp_blind.resid (c9b52e1a), the checked re-share dealer
+# (46488ab9), process.run_with_fds (ca018bab), and for suite 2 (SPEC 6.3)
+# lib/pqhybrid.resid, lib/mldsa.resid, lib/sha3kdf.resid and ML-KEM-1024.
+# An older install (0.14.0) does not build it; set RESIDC to a checkout's.
 RC="${RESIDC:-$(command -v residc || echo "$HOME/.resid/bin/residc")}"
 fail=0
 for t in $(find src -name '*_test.resid' | sort); do
@@ -18,6 +23,8 @@ for t in $(find src -name '*_test.resid' | sort); do
 done
 echo "src/net/net_test.resid (services): $(tests/net_e2e.sh 2>&1 | grep 'Failures:' || echo 'Failures: e2e error')"
 echo "tests/cli_e2e.sh: $(tests/cli_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
+echo "tests/app_e2e.sh: $(tests/app_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
+echo "tests/pq_e2e.sh: $(tests/pq_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/cli_e2e.sh (TLS): $(TLS=1 tests/cli_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/tpm_e2e.sh: $(tests/tpm_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"
 echo "tests/tpm_da_e2e.sh: $(tests/tpm_da_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"

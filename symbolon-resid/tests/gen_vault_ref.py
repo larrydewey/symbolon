@@ -255,7 +255,7 @@ List(Int) ref_dk() {{ return {L(dk_pub_bytes)}; }}
 
 LogHead ref_log_head(UInt(64) seq) {{
     Party p = Party {{ .id = {L(signer_id)}, .kind = party_kind_device(), .auth_key = ref_dk(),
-                      .hpke_key = [], .label = "d", .attestation = NoAttestation }};
+                      .hpke_key = [], .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = [] }};
     return LogHead {{
         .log_id = {L(log_id)}, .sequence = seq, .digest = [],
         .quorum = Quorum {{ .parties = [p], .t = 1, .root_pubkey = [], .epoch = 0, .transcript_digest = [], .kv_commits = [] }},

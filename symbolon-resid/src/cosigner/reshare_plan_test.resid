@@ -10,7 +10,7 @@ import "crypto.resid";
 List(Int) rep(Int b, Int n) { return if (n == 0) { [] } else { [b].concat(rep(b, n - 1)) }; }
 
 Party party_of(Int n, UInt(8) kind) {
-    return Party {.id = rep(n, 32), .kind = kind, .auth_key = rep(n + 100, 65), .hpke_key = rep(n + 50, 65), .label = "p", .attestation = NoAttestation};
+    return Party {.id = rep(n, 32), .kind = kind, .auth_key = rep(n + 100, 65), .hpke_key = rep(n + 50, 65), .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 Party dev1() { return party_of(1, party_kind_device()); }
@@ -42,10 +42,10 @@ test "degree 0, or a changed threshold, is refused: one share would be the key" 
 
 test "a party the log did not propose, or other keys for one, is refused" {
     expect(plan([dev1(), kit(), cos(), dev4()], [1, 3], [1, 3, 4], [2], 1, [])).toEqual("a new party was not proposed in the log");
-    Party fake = Party {.id = rep(4, 32), .kind = party_kind_device(), .auth_key = rep(9, 65), .hpke_key = rep(9, 65), .label = "p", .attestation = NoAttestation};
+    Party fake = Party {.id = rep(4, 32), .kind = party_kind_device(), .auth_key = rep(9, 65), .hpke_key = rep(9, 65), .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
     expect(plan([dev1(), kit(), cos(), fake], [1, 3], [1, 3, 4], [2], 1, [dev4()])).toEqual("a new party was not proposed in the log");
     // The quorum's own parties with other keys, or left out, or reordered.
-    Party dev1b = Party {.id = rep(1, 32), .kind = party_kind_device(), .auth_key = rep(9, 65), .hpke_key = rep(9, 65), .label = "p", .attestation = NoAttestation};
+    Party dev1b = Party {.id = rep(1, 32), .kind = party_kind_device(), .auth_key = rep(9, 65), .hpke_key = rep(9, 65), .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
     expect(plan([dev1b, kit(), cos()], [1, 3], [1, 3], [2], 1, [])).toEqual("the new party set does not keep the quorum less the removed parties");
     expect(plan([dev1(), cos()], [1, 3], [1, 2], [], 1, [])).toEqual("the new party set does not keep the quorum less the removed parties");
     expect(plan([kit(), dev1(), cos()], [1, 3], [2, 3], [1], 1, [])).toEqual("the new party set does not keep the quorum less the removed parties");
@@ -82,7 +82,7 @@ test "the dealers are t distinct online parties of the old quorum; the kit deals
 List(Int) key_n(Int n) { return ec_public_key(P256, rep(0, 31).concat([n])); }
 
 Party kit_with(List(Int) id, List(Int) key) {
-    return Party {.id = id, .kind = party_kind_kit(), .auth_key = key, .hpke_key = key_n(9), .label = "k", .attestation = NoAttestation};
+    return Party {.id = id, .kind = party_kind_kit(), .auth_key = key, .hpke_key = key_n(9), .label = "k", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 Party newkit() { return kit_with(sha256_bytes(key_n(7)), key_n(7)); }
@@ -102,7 +102,7 @@ test "the kit is replaced, in its place, only by the kit an in-force rotate-reco
     // A rotation that names the quorum's own kit replaces nothing.
     expect(swap([dev1(), newkit(), cos()], [2], [kit().id, newkit().id])).toEqual("the new party set does not keep the quorum less the removed parties");
     // Only the kit: not a device or the cosigner, and not moved.
-    Party asdev = Party {.id = newkit().id, .kind = party_kind_device(), .auth_key = key_n(7), .hpke_key = key_n(9), .label = "k", .attestation = NoAttestation};
+    Party asdev = Party {.id = newkit().id, .kind = party_kind_device(), .auth_key = key_n(7), .hpke_key = key_n(9), .label = "k", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
     expect(reshare_plan_problem([asdev, kit(), cos()], [1, 3], [1, 3], [2], 1, q3(), q3(), [], [], rot)).toEqual("the new party set does not keep the quorum less the removed parties");
     expect(reshare_plan_problem([dev1(), cos(), newkit()], [1, 3], [1, 2], [3], 1, q3(), q3(), [], [], rot)).toEqual("the new party set does not keep the quorum less the removed parties");
     // Beside the old kit: an extra party the log never proposed.

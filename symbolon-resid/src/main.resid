@@ -98,6 +98,17 @@
 //   symbolon device share me DIR               prints LOG-ID FINGERPRINT
 //   symbolon device share people DIR           "LOG-ID NAME-HEX FINGERPRINT me|-" per card at the relay
 //   symbolon ssh-agent DIR [SOCKET]            the SSH agent (SPEC 16.1) on a Unix socket
+//   symbolon app serve DIR [SOCKET] [--poll S] [--idle S]   the application socket (SPEC 22.4); a PIN
+//                                              line on stdin unlocks it, an empty one serves it locked
+//   symbolon app allow DIR NAME EXECUTABLE GRANT... [--name-only] [--key PUBKEY]   PIN on stdin; grants: log,
+//                                              duress, grant:PURPOSE; --name-only: also known by its process name
+//                                              when the kernel hides its executable; --key: known by an Ed25519
+//                                              key it proves it holds on each connection (SPEC 22.4.1)
+//   symbolon app keygen FILE                    an application key (Ed25519 seed); prints its public key
+//   symbolon app revoke DIR NAME | app list DIR
+//   symbolon app call SOCKET METHOD [ARG...] [--count N] [--wait S] [--key-file F]   one request (a test and script client):
+//                                              hello, log_head, recovery_status, duress_state,
+//                                              subscribe epoch,recovery, cosign_grant PURPOSE DIGEST-HEX
 //   symbolon ssh-agent-stdio DIR RUNDIR PEER   one agent connection on stdin/stdout (Android's service, SPEC 16.1.1)
 //   symbolon device ssh new|import|list|sign|delete ...   SSH keys in the vault (src/agent/sshcli.resid)
 //   symbolon device ssh ca-new|cas|certify|renew|certs|refresh ...   the SSH certificate authority (SPEC 16.1.2)
@@ -133,6 +144,12 @@
 //   symbolon device join DIR ENROLLER_KEYS [PRIMES] PIN on stdin; joins when that device enrolls this one
 //   symbolon device recover DIR KIT LOG_ID    a new device starts a kit recovery (SPEC 13.2); stdin: the
 //                                              kit's passphrase if it has one, then the new kit's twice
+//   symbolon device migrate DIR KIT             PIN on stdin, then the kit's passphrase if it has one; moves
+//                                              the log to suite 2 (SPEC 6.3.6): every party binds its
+//                                              suite-2 keys; other devices run migrate-join
+//   symbolon device migrate-join DIR            PIN on stdin; this device's part of another's migrate
+//   symbolon device rotate-keys DIR [PRIMES]    PIN on stdin; a new vault key and a refresh of the shares
+//                                              (after a migrate, SPEC 6.3.6)
 //   symbolon device veto DIR                   PIN on stdin; vetoes the latest pending event
 //   symbolon device pending DIR                the log's pending events: SEQ KIND DIGEST, when each takes
 //                                              effect, who signed it, whether it may be confirmed
@@ -195,6 +212,8 @@ import "agent/migrate.resid";
 import "agent/home.resid";
 import "agent/cosseal.resid";
 import "agent/leakscan.resid";
+import "agent/appd.resid";
+import "agent/pqmigrate.resid";
 import "httpserv.resid";
 import "ecdsa.resid";
 import "crypto.resid";
@@ -416,6 +435,23 @@ Bool has_flag(Str f, Int i) {
     return has_flag(f, i + 1);
 }
 
+// `symbolon app ...`: the application socket (SPEC 22.4, src/agent/appd.resid).
+@requires(args, filesystem, device, network, declassify, clock, environment, provision)
+Int app_cmd(Str c, Int n) {
+    Int p = positional(3);
+    Str poll = flag_arg("--poll", 1, p);
+    Str idle = flag_arg("--idle", 1, p);
+    if (c == "serve" && (p == 4 || p == 5)) { return app_serve(args.get(3), if (p == 5) { args.get(4) } else { "" }, if (str_is_int(poll)) { str_parse_int(poll) } else { 0 }, if (str_is_int(idle)) { str_parse_int(idle) } else { 0 }); }
+    if (c == "allow" && p >= 7) { return app_allow(args.get(3), args.get(4), args.get(5), arg_list(6, p, ListBuf()), has_flag("--name-only", p), flag_arg("--key", 1, p)); }
+    if (c == "keygen" && n == 4) { return app_keygen(args.get(3)); }
+    if (c == "revoke" && n == 5) { return app_revoke(args.get(3), args.get(4)); }
+    if (c == "list" && n == 4) { return app_list(args.get(3)); }
+    Str cnt = flag_arg("--count", 1, p);
+    Str wait = flag_arg("--wait", 1, p);
+    if (c == "call" && p >= 5) { return app_call(args.get(3), args.get(4), arg_list(5, p, ListBuf()), if (str_is_int(cnt)) { str_parse_int(cnt) } else { 1 }, if (str_is_int(wait)) { str_parse_int(wait) } else { 60 }, flag_arg("--key-file", 1, p)); }
+    return usage();
+}
+
 // `symbolon device org ...` (src/agent/orgcli.resid).
 @requires(filesystem, network, device, declassify, clock, provision, environment, args)
 Int org_command(Int n) {
@@ -528,6 +564,7 @@ Int main_cmd() {
     // Started by the browser (native messaging); its own arguments follow.
     if (a1 == "ssh-agent-stdio" && n == 5) { return ssh_agent_stdio(args.get(2), args.get(3), args.get(4)); }
     if (a1 == "ssh-agent" && (n == 3 || n == 4)) { return ssh_agent(args.get(2), if (n == 4) { args.get(3) } else { "" }); }
+    if (a1 == "app") { return app_cmd(a2, n); }
     if (a1 == "device" && a2 == "ssh" && args.get(3) == "new" && n == 6) { return ssh_new(args.get(4), args.get(5)); }
     if (a1 == "device" && a2 == "ssh" && args.get(3) == "import" && n == 7) { return ssh_import(args.get(4), args.get(5), args.get(6)); }
     if (a1 == "device" && a2 == "ssh" && args.get(3) == "list" && n == 5) { return ssh_list(args.get(4)); }
@@ -636,6 +673,9 @@ Int main_cmd() {
     if (a1 == "device" && a2 == "share" && args.get(3) == "me" && n == 5) { return share_me(args.get(4)); }
     if (a1 == "device" && a2 == "share" && args.get(3) == "people" && n == 5) { return share_people(args.get(4)); }
     if (a1 == "device" && a2 == "enroll" && (n == 5 || n == 6)) { return device_enroll(args.get(3), args.get(4), if (n == 6) { args.get(5) } else { "" }); }
+    if (a1 == "device" && a2 == "migrate" && n == 5) { return device_migrate(args.get(3), args.get(4)); }
+    if (a1 == "device" && a2 == "migrate-join" && n == 4) { return device_migrate_join(args.get(3)); }
+    if (a1 == "device" && a2 == "rotate-keys" && (n == 4 || n == 5)) { return device_rotate_keys(args.get(3), if (n == 5) { args.get(4) } else { "" }); }
     if (a1 == "device" && a2 == "join" && (n == 5 || n == 6)) { return device_join(args.get(3), args.get(4), if (n == 6) { args.get(5) } else { "" }); }
     if (a1 == "device" && a2 == "recover" && n == 6) { return device_recover(args.get(3), args.get(4), args.get(5)); }
     if (a1 == "device" && a2 == "veto" && n == 4) { return device_veto(args.get(3)); }

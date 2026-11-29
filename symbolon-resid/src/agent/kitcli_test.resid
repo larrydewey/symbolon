@@ -17,8 +17,8 @@ List(Int) key_n(Int n) {
 
 List(Int) dg(Int n) { return recovery_key_digest(key_n(n)); }
 
-Party kitp(Int n) { return Party {.id = dg(n), .kind = party_kind_kit(), .auth_key = key_n(n), .hpke_key = key_n(n + 1), .label = "k", .attestation = NoAttestation}; }
-Party devp(Int n) { return Party {.id = dg(n), .kind = party_kind_device(), .auth_key = key_n(n), .hpke_key = key_n(n + 1), .label = "d", .attestation = NoAttestation}; }
+Party kitp(Int n) { return Party {.id = dg(n), .kind = party_kind_kit(), .auth_key = key_n(n), .hpke_key = key_n(n + 1), .label = "k", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
+Party devp(Int n) { return Party {.id = dg(n), .kind = party_kind_device(), .auth_key = key_n(n), .hpke_key = key_n(n + 1), .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
 
 Quorum quorum_with(Party kit) {
     return Quorum {.parties = [devp(1), kit, devp(3)], .t = 2, .root_pubkey = key_n(9), .epoch = 1, .transcript_digest = [], .kv_commits = []};
@@ -30,7 +30,7 @@ Policy pol() {
 
 SignedEvent ev(UInt(64) seq, EventBody b, List(List(Int)) ds) {
     return SignedEvent {.payload = EventPayload {.log_id = None, .sequence = seq, .predecessor_digest = None, .suite = 1, .body = b, .next_recovery_key_digests = ds, .advisory_time = 0},
-                        .encoded = [], .sigs = [], .cosigs = []};
+                        .encoded = [], .sigs = [], .cosigs = [], .sigs2 = [], .cosigs2 = []};
 }
 
 List(SignedEvent) log_rot() {

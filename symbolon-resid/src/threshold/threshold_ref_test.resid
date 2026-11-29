@@ -55,7 +55,7 @@ test "offline-material info bytes equal the reference" {
 }
 
 Party party_of(List(Int) id, UInt(8) kind) {
-    return Party { .id = id, .kind = kind, .auth_key = [], .hpke_key = [], .label = "p", .attestation = NoAttestation };
+    return Party { .id = id, .kind = kind, .auth_key = [], .hpke_key = [], .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = [] };
 }
 
 Quorum quorum() {

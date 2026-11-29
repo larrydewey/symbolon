@@ -11,16 +11,20 @@ import "../threshold/threshold.resid";
 import "../net/proto.resid";
 import "../net/proto_serial.resid";
 import "../net/envelope.resid";
+import "../net/envelope2.resid";
 import "../net/services.resid";
 import "../core/log.resid";
 import "clock.resid";
 import "crypto.resid";
+import "pqkeys.resid";
 
 // A party this process speaks for: its id, CGGMP id and HPKE secret key.
-pub type Local = { List(Int) party; Int cg; List(Secret(UInt(8))) hpke_sk; };
+// pq and log_id: its suite-2 keys and the log, for suite-2 envelopes (SPEC 6.3.4).
+pub type Local = { List(Int) party; Int cg; List(Secret(UInt(8))) hpke_sk; PqKeys pq; List(Int) log_id; };
 
 // A party behind the relay: its id, CGGMP id and HPKE public key.
-pub type Remote = { List(Int) party; Int cg; List(Int) hpke_pub; };
+// lk and kk: its suite-2 keys from the verified head ([] before suite 2).
+pub type Remote = { List(Int) party; Int cg; List(Int) hpke_pub; List(Int) lk; List(Int) kk; };
 
 // A Packet value received: who sent it, whose mailbox it came from, and
 // the sender's HPKE key that authenticated it (one of the keys `known`
@@ -35,11 +39,24 @@ pub type Cursor = { List(Int) party; Int next; };
 // Sending and receiving
 // ============================================================================
 
-@requires(network, declassify, clock(readonly))
-pub Bool send_to(Endpoint relay, Local me, Remote to, Packet w) {
+// Seals `w` from `me` to `to`: the suite-2 envelope (SPEC 6.3.4) when
+// both have suite-2 keys, which they do once the log has migrated; HPKE
+// mode_auth before.
+@requires(declassify)
+pub Option(List(Int)) seal_to(Local me, Remote to, Packet w) {
+    if (has_pq_keys(me.pq) && to.kk.len() > 0) {
+        Option(Envelope2) e2 = seal2_packet(me.log_id, me.party, me.pq.lk_seed, me.pq.lk, to.party, to.kk, w);
+        return match e2 { None => None, Some(x) => Some(envelope2_encode(x)) };
+    }
     List(Secret(UInt(8))) fresh = [];
     Option(Envelope) oe = seal(me.party, me.hpke_sk, to.party, to.hpke_pub, w, fresh);
-    return match oe { None => false, Some(e) => mbox_put(relay, to.party, envelope_encode(e)) >= 0 };
+    return match oe { None => None, Some(e) => Some(envelope_encode(e)) };
+}
+
+@requires(network, declassify, clock(readonly))
+pub Bool send_to(Endpoint relay, Local me, Remote to, Packet w) {
+    Option(List(Int)) ob = seal_to(me, to, w);
+    return match ob { None => false, Some(b) => mbox_put(relay, to.party, b) >= 0 };
 }
 
 pub Option(Remote) remote_by_party(List(Remote) rs, List(Int) p, Int i) {
@@ -76,9 +93,13 @@ Drained drain_open(Local me, List(Remote) known, List(List(Int)) envs, Int i, Cu
     return drain_open(me, known, envs, i + 1, c, acc2, unknown + (if (unk) { 1 } else { 0 }), unopened + (if (shut) { 1 } else { 0 }));
 }
 
+// From a party not known, or a suite-2 envelope from one known without its
+// suite-2 keys: either way the caller should learn the log's parties again.
 Bool from_unknown(List(Remote) known, List(Int) b) {
-    Option(Envelope) oe = envelope_decode(b);
-    return match oe { None => false, Some(e) => match remote_by_party(known, e.from, 0) { None => true, Some(_) => false } };
+    Option(Envelope2) o2 = envelope2_decode(b);
+    List(Int) from = match o2 { Some(e2) => e2.from, None => match envelope_decode(b) { None => [], Some(e) => e.from } };
+    Bool two = match o2 { Some(_) => true, None => false };
+    return from.len() > 0 && match remote_by_party(known, from, 0) { None => true, Some(_) => two && match pq_remote(known, from, 0) { None => true, Some(_) => false } };
 }
 
 @requires(declassify)
@@ -88,11 +109,43 @@ ListBuf(Got) push_open(ListBuf(Got) acc, Local me, List(Remote) known, List(Int)
     return match og { None => acc, Some(g) => acc.push(g) };
 }
 
+// The first of `rs` for party `p` with suite-2 keys (an LK).
+pub Option(Remote) pq_remote(List(Remote) rs, List(Int) p, Int i) {
+    if (i >= rs.len()) { return None; }
+    if (bytes_eq(rs[i].party, p) && rs[i].lk.len() > 0) { return Some(rs[i]); }
+    return pq_remote(rs, p, i + 1);
+}
+
 @requires(declassify)
 @robust_exempt(reason = "declassifies only envelope plaintext that HPKE mode_auth authenticated under this party's key; nothing is disclosed outward")
 pub Option(Got) open_env(Local me, List(Remote) known, List(Int) b) {
     // A message the relay replaced after 30 days: skipped without a word.
     if (mail_expired(b)) { return None; }
+    Option(Envelope2) o2 = envelope2_decode(b);
+    return match o2 {
+        Some(e2) => open_env2(me, known, e2, b.len()),
+        None => open_env1(me, known, b)
+    };
+}
+
+// A suite-2 envelope, from a party whose LK the verified head gives.
+@requires(declassify)
+Option(Got) open_env2(Local me, List(Remote) known, Envelope2 e, Int n) {
+    return match pq_remote(known, e.from, 0) {
+        None => match remote_by_party(known, e.from, 0) { None => dropped("an envelope from an unknown party"), Some(_) => dropped("a suite-2 envelope before suite 2") },
+        Some(r) => if (!has_pq_keys(me.pq)) { dropped("a suite-2 envelope before suite 2") } else {
+            match open2_packet(e, me.log_id, me.party, me.pq.kk_seed, me.pq.kk, r.lk) {
+                None => dropped(f"a suite-2 envelope that does not verify or open ({n} bytes)"),
+                Some(w) => Some(Got {.from = e.from, .to = me.party, .w = w, .key = r.hpke_pub})
+            }
+        }
+    };
+}
+
+// An HPKE mode_auth envelope.
+@requires(declassify)
+@robust_exempt(reason = "declassifies only envelope plaintext that HPKE mode_auth authenticated under this party's key; nothing is disclosed outward")
+Option(Got) open_env1(Local me, List(Remote) known, List(Int) b) {
     Option(Envelope) oe = envelope_decode(b);
     return match oe {
         None => dropped(f"an envelope that does not decode ({b.len()} bytes)"),
@@ -110,6 +163,16 @@ pub Option(Got) open_env(Local me, List(Remote) known, List(Int) b) {
 Option(Got) open_any(Local me, List(Remote) known, Envelope e, Int i, Int n) {
     if (i >= known.len()) { return dropped(f"an envelope that does not open ({n} bytes)"); }
     if (!bytes_eq(known[i].party, e.from)) { return open_any(me, known, e, i + 1, n); }
+    // A key of a party the verified head gives suite-2 keys (its LK and
+    // KK) does not open HPKE when this party has them too: after a migrate
+    // there is no going back (SPEC 6.3.6). A device's duress transport key
+    // has none, so its duress profile still speaks HPKE (SPEC 14.2);
+    // remotes known from exchanged keys rather than a suite-2 head carry
+    // no KK.
+    if (known[i].lk.len() > 0 && known[i].kk.len() > 0 && has_pq_keys(me.pq)) {
+        _ = dropped("a suite-1 envelope from a party with suite-2 keys");
+        return open_any(me, known, e, i + 1, n);
+    }
     Option(Packet) ow = open(e, me.party, me.hpke_sk, known[i].hpke_pub);
     return match ow {
         None => open_any(me, known, e, i + 1, n),
@@ -249,9 +312,8 @@ Outs outs_join(Outs a, Outs b) { return Outs {.posts = a.posts.concat(b.posts), 
 Outs outs_round(List(Int) sid, Local from, Int round, List(ThMsg) out, List(Remote) remotes, List(Local) locals, Int i, Outs acc) {
     if (i < remotes.len()) {
         Remote r = remotes[i];
-        List(Secret(UInt(8))) fresh = [];
-        Option(Envelope) oe = seal(from.party, from.hpke_sk, r.party, r.hpke_pub, WSession(SessionMsg {.session_id = sid, .round = round, .msgs = for_party(out, r.cg, 0, ListBuf()), .proto = session_proto()}), fresh);
-        Outs next = match oe { None => acc, Some(e) => Outs {.posts = acc.posts.concat([Post {.to = r.party, .envelope = envelope_encode(e)}]), .local = acc.local} };
+        Option(List(Int)) ob = seal_to(from, r, WSession(SessionMsg {.session_id = sid, .round = round, .msgs = for_party(out, r.cg, 0, ListBuf()), .proto = session_proto()}));
+        Outs next = match ob { None => acc, Some(b) => Outs {.posts = acc.posts.concat([Post {.to = r.party, .envelope = b}]), .local = acc.local} };
         return outs_round(sid, from, round, out, remotes, locals, i + 1, next);
     }
     Int j = i - remotes.len();

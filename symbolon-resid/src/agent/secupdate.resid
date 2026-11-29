@@ -128,7 +128,7 @@ pub Int finish_kdf_update(Str dir, Str pin, Str dpin) {
 
 DeviceConfig return_cfg_none_su() {
     return DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = true, .argon_m_kib = 0, .argon_t = 0, .salt = [],
-        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
+        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = [], .sig2_pub = [], .kem2_pub = []};
 }
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
@@ -283,7 +283,7 @@ pub Result(Int, Str) register_keys(Str dir, DeviceConfig c, Unlocked u, List(Int
     VerifiedHead vh = log_or(verified_log_dir(dir, relay_ep(c), c.log_id))?;
     Remote cos = cos_remote(vh);
     if (cos.party.len() == 0) { return Err("no cosigner in the quorum"); }
-    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk};
+    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
     return if (send_to(mail_relay(dir, c), me, cos, WDuressKey(dpub))) { Ok(0) } else { Err("cannot reach the relay; nothing changed") };
 }
 
@@ -301,7 +301,7 @@ Result(DeviceConfig, Str) move_transport(Str dir, DeviceConfig c, Unlocked u) {
     if (c.log_id.len() == 0) {
         if (!save_config(dir, n)) { return Err("cannot store the configuration"); }
         // Not in a log yet: the cosigner's operator pairs with these keys.
-        println(hex_encode(cbor_of_keys(PartyKeys {.party = n.party, .auth_key = n.dk_pub, .hpke_key = n.hpke_pub})));
+        println(hex_encode(cbor_of_keys(PartyKeys {.party = n.party, .auth_key = n.dk_pub, .hpke_key = n.hpke_pub, .sig2_key = [], .kem2_key = []})));
         return Ok(n);
     }
     VerifiedHead vh = log_or(verified_log(relay_ep(c), c.log_id))?;
@@ -315,7 +315,7 @@ Result(DeviceConfig, Str) move_transport(Str dir, DeviceConfig c, Unlocked u) {
         List(Int) enc = payload_cbor(p) else { [] };
         if (enc.len() == 0) { return Err("the party-key event does not encode"); }
         List(Int) sig = dk_sign(c, u.real, u.st, enc)?;
-        VerifiedHead after = prefixed("party-key: ", publish_event(c, p, enc, [EventSig {.signer = c.party, .sig = sig}]))?;
+        VerifiedHead after = prefixed("party-key: ", publish_event2(c, p, enc, [EventSig {.signer = c.party, .sig = sig}], my_sig2(c, u, p, enc)))?;
         Party now = party_in(after.head.quorum.parties, c.party, 0) else { none_party() };
         if (!bytes_eq(now.hpke_key, k2)) { return Err("the log does not hold the new key"); }
     }
@@ -335,7 +335,7 @@ Result(VerifiedHead, Str) prefixed(Str p, Result(VerifiedHead, Str) r) {
 pub DeviceConfig with_transport(DeviceConfig c, List(Int) k) {
     return DeviceConfig {.relay_host = c.relay_host, .relay_port = c.relay_port, .ca = c.ca, .witnesses = c.witnesses, .unprotected = c.unprotected,
         .argon_m_kib = c.argon_m_kib, .argon_t = c.argon_t, .salt = c.salt, .tpm_dk = c.tpm_dk, .tpm_unlock_a = c.tpm_unlock_a, .tpm_unlock_b = c.tpm_unlock_b,
-        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = k, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers};
+        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = k, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers, .sig2_pub = c.sig2_pub, .kem2_pub = c.kem2_pub};
 }
 
 Option(Party) party_in(List(Party) ps, List(Int) id, Int i) {

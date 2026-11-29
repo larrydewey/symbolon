@@ -532,20 +532,20 @@ List(Int) lsign(Int n, List(Int) msg) { return ecdsa_raw_of(P256, ecdsa_sign_dig
 // A party id is SHA-256 of its authentication key (SPEC 20.2.1).
 List(Int) lid(Int n) { return sha256_bytes(lpub(n)); }
 
-Party ldev(Int n) { return Party {.id = lid(n), .kind = party_kind_device(), .auth_key = lpub(n), .hpke_key = lpub(n), .label = "d", .attestation = NoAttestation}; }
+Party ldev(Int n) { return Party {.id = lid(n), .kind = party_kind_device(), .auth_key = lpub(n), .hpke_key = lpub(n), .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
 
 StoredEvent log_e0(Str w1) {
     Policy pol = Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
-                         .witnesses = [WitnessRef {.url = w1, .key = lpub(7)}, WitnessRef {.url = "w2", .key = lpub(8)}, WitnessRef {.url = "w3", .key = lpub(11)}],
+                         .witnesses = [WitnessRef {.url = w1, .key = lpub(7), .key2 = []}, WitnessRef {.url = "w2", .key = lpub(8), .key2 = []}, WitnessRef {.url = "w3", .key = lpub(11), .key2 = []}],
                          .duress_window_sec = 3600, .sequencer = [], .cosigner_policy = NoCosignerPolicy};
     Quorum q = Quorum {.parties = [ldev(2), ldev(3)], .t = 2, .root_pubkey = lpub(9), .epoch = 0, .transcript_digest = lid(99), .kv_commits = []};
     EventPayload p = EventPayload {.log_id = None, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(q, pol),
                                    .next_recovery_key_digests = [sha256_bytes(lpub(20))], .advisory_time = 0};
     List(Int) enc = payload_cbor(p) else { [] };
     List(Int) l = sha256_bytes(enc);
-    List(WitnessCosignature) cs = [WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(7), .signature = lsign(7, witness_message(l, 0, l)), .witness_time = 1000},
-                                   WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(8), .signature = lsign(8, witness_message(l, 0, l)), .witness_time = 1000}];
-    return StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(2), .sig = lsign(2, enc)}, EventSig {.signer = lid(3), .sig = lsign(3, enc)}], .cosigs = cs};
+    List(WitnessCosignature) cs = [WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(7), .signature = lsign(7, witness_message(l, 0, l)), .witness_time = 1000, .signature_t = []},
+                                   WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(8), .signature = lsign(8, witness_message(l, 0, l)), .witness_time = 1000, .signature_t = []}];
+    return StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(2), .sig = lsign(2, enc)}, EventSig {.signer = lid(3), .sig = lsign(3, enc)}], .cosigs = cs, .sigs2 = [], .cosigs2 = []};
 }
 
 // The log stored at the relay; its id.
@@ -911,16 +911,16 @@ test "withdrawing a console passkey ends its sessions" {
 // first witness's URL (to make another log).
 StoredEvent log_e0_seq(Str w1, List(WitnessRef) sq) {
     Policy pol = Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
-                         .witnesses = [WitnessRef {.url = w1, .key = lpub(7)}, WitnessRef {.url = "w2", .key = lpub(8)}, WitnessRef {.url = "w3", .key = lpub(11)}],
+                         .witnesses = [WitnessRef {.url = w1, .key = lpub(7), .key2 = []}, WitnessRef {.url = "w2", .key = lpub(8), .key2 = []}, WitnessRef {.url = "w3", .key = lpub(11), .key2 = []}],
                          .duress_window_sec = 3600, .sequencer = sq, .cosigner_policy = NoCosignerPolicy};
     Quorum q = Quorum {.parties = [ldev(2), ldev(3)], .t = 2, .root_pubkey = lpub(9), .epoch = 0, .transcript_digest = lid(99), .kv_commits = []};
     EventPayload p = EventPayload {.log_id = None, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(q, pol),
                                    .next_recovery_key_digests = [sha256_bytes(lpub(20))], .advisory_time = 0};
     List(Int) enc = payload_cbor(p) else { [] };
     List(Int) l = sha256_bytes(enc);
-    List(WitnessCosignature) cs = [WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(7), .signature = lsign(7, witness_message(l, 0, l)), .witness_time = 1000},
-                                   WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(8), .signature = lsign(8, witness_message(l, 0, l)), .witness_time = 1000}];
-    return StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(2), .sig = lsign(2, enc)}, EventSig {.signer = lid(3), .sig = lsign(3, enc)}], .cosigs = cs};
+    List(WitnessCosignature) cs = [WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(7), .signature = lsign(7, witness_message(l, 0, l)), .witness_time = 1000, .signature_t = []},
+                                   WitnessCosignature {.log_id = l, .sequence = 0, .digest = l, .witness_key = lpub(8), .signature = lsign(8, witness_message(l, 0, l)), .witness_time = 1000, .signature_t = []}];
+    return StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(2), .sig = lsign(2, enc)}, EventSig {.signer = lid(3), .sig = lsign(3, enc)}], .cosigs = cs, .sigs2 = [], .cosigs2 = []};
 }
 
 @requires(filesystem, network, clock(readonly), declassify)
@@ -936,7 +936,7 @@ List(Int) kit_recover_at(List(Int) l, StoredEvent e0, Int dev, Int k) {
     EventPayload p = EventPayload {.log_id = Some(l), .sequence = 1, .predecessor_digest = Some(sha256_bytes(e0.encoded)), .suite = 1, .body = RecoverBody(r),
                                    .next_recovery_key_digests = [lid(51)], .advisory_time = 0};
     List(Int) enc = payload_cbor(p) else { [] };
-    return cbor_of_event(StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(k), .sig = lsign(k, enc)}], .cosigs = []});
+    return cbor_of_event(StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(k), .sig = lsign(k, enc)}], .cosigs = [], .sigs2 = [], .cosigs2 = []});
 }
 
 List(Int) digest_of(List(Int) stored) {
@@ -953,7 +953,7 @@ test "the relay claims each sequence of a log once, and answers another event th
     List(Int) k = cose_hex_decode(str_trim(http_body_text_of(kr.body)));
     expect(k.len()).toEqual(65);
     expect(hex_encode(cose_hex_decode(str_trim(http_body_text_of(relay_serve_handle(g, get("/claim-key")).body))))).toEqual(hex_encode(k));
-    WitnessRef me = WitnessRef {.url = "relay:1", .key = k};
+    WitnessRef me = WitnessRef {.url = "relay:1", .key = k, .key2 = []};
     StoredEvent e0 = log_e0_seq("w1", [me]);
     List(Int) l = put_e0(s, e0);
     List(Int) ra = kit_recover_at(l, e0, 4, 20);
@@ -982,7 +982,7 @@ test "the relay claims each sequence of a log once, and answers another event th
     expect(relay_serve_handle(g, treq("POST", "/claim/" + hex_encode(hl) + "/1", "", kit_recover_at(hl, h0, 4, 20))).status).toEqual(503);
     expect(absent(s, "claim/" + hex_encode(hl) + "/1")).toBeTrue();
     // A log whose policy names another relay: not this relay's to claim.
-    StoredEvent f0 = log_e0_seq("w1b", [WitnessRef {.url = "relay:2", .key = lpub(31)}]);
+    StoredEvent f0 = log_e0_seq("w1b", [WitnessRef {.url = "relay:2", .key = lpub(31), .key2 = []}]);
     List(Int) fl = put_e0(s, f0);
     expect(claim_t(s, fl, 1, kit_recover_at(fl, f0, 4, 20)).status).toEqual(403);
     // A log made before policy field 8: a claim nobody requires, unnamed.
@@ -992,7 +992,7 @@ test "the relay claims each sequence of a log once, and answers another event th
     HttpReply ob = claim_t(s, ol, 1, oa);
     expect(ob.status).toEqual(200);
     ClaimRecord oc = claim_record_of(ob.body) else { ClaimRecord {.event = [], .claim = RelayClaim {.time = 0, .sig = []}} };
-    expect(claim_ok(WitnessRef {.url = "", .key = k}, ol, 1, digest_of(oa), oc.claim)).toBeTrue();
+    expect(claim_ok(WitnessRef {.url = "", .key = k, .key2 = []}, ol, 1, digest_of(oa), oc.claim)).toBeTrue();
 }
 
 // POST /claim/<l>/<n> judged at witness time 5000 (E0's is 1000).
@@ -1007,11 +1007,11 @@ ClaimEnv env_at(Int t) { return ClaimEnv {.ca = "", .private_ok = false, .allowe
 @requires(filesystem, network, clock(readonly), declassify)
 List(Int) put_recover(Store s, List(Int) l, StoredEvent e0, Int t) {
     List(Int) raw = kit_recover_at(l, e0, 4, 20);
-    StoredEvent r = event_of_cbor(raw) else { StoredEvent {.encoded = [], .sigs = [], .cosigs = []} };
+    StoredEvent r = event_of_cbor(raw) else { StoredEvent {.encoded = [], .sigs = [], .cosigs = [], .sigs2 = [], .cosigs2 = []} };
     List(Int) d = sha256_bytes(r.encoded);
-    List(WitnessCosignature) cs = [WitnessCosignature {.log_id = l, .sequence = 1, .digest = d, .witness_key = lpub(7), .signature = lsign(7, witness_message(l, 1, d)), .witness_time = (UInt(64))t},
-                                   WitnessCosignature {.log_id = l, .sequence = 1, .digest = d, .witness_key = lpub(8), .signature = lsign(8, witness_message(l, 1, d)), .witness_time = (UInt(64))t}];
-    _ = st_put(s, "log/" + hex_encode(l) + "/1", cbor_of_event(StoredEvent {.encoded = r.encoded, .sigs = r.sigs, .cosigs = cs}));
+    List(WitnessCosignature) cs = [WitnessCosignature {.log_id = l, .sequence = 1, .digest = d, .witness_key = lpub(7), .signature = lsign(7, witness_message(l, 1, d)), .witness_time = (UInt(64))t, .signature_t = []},
+                                   WitnessCosignature {.log_id = l, .sequence = 1, .digest = d, .witness_key = lpub(8), .signature = lsign(8, witness_message(l, 1, d)), .witness_time = (UInt(64))t, .signature_t = []}];
+    _ = st_put(s, "log/" + hex_encode(l) + "/1", cbor_of_event(StoredEvent {.encoded = r.encoded, .sigs = r.sigs, .cosigs = cs, .sigs2 = [], .cosigs2 = []}));
     return d;
 }
 
@@ -1020,7 +1020,7 @@ List(Int) veto_at(List(Int) l, List(Int) rd) {
     EventPayload p = EventPayload {.log_id = Some(l), .sequence = 2, .predecessor_digest = Some(rd), .suite = 1, .body = VetoBody(1),
                                    .next_recovery_key_digests = [sha256_bytes(lpub(20))], .advisory_time = 0};
     List(Int) enc = payload_cbor(p) else { [] };
-    return cbor_of_event(StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(2), .sig = lsign(2, enc)}], .cosigs = []});
+    return cbor_of_event(StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(2), .sig = lsign(2, enc)}], .cosigs = [], .sigs2 = [], .cosigs2 = []});
 }
 
 @requires(filesystem, network, clock(readonly), declassify)
@@ -1028,7 +1028,7 @@ test "the relay judges a claim at witness time, five minutes on included, not by
     Store s = tmp_store();
     RelayCfg g = cfg_of(s, "");
     List(Int) k = cose_hex_decode(str_trim(http_body_text_of(relay_serve_handle(g, get("/claim-key")).body)));
-    WitnessRef me = WitnessRef {.url = "relay:1", .key = k};
+    WitnessRef me = WitnessRef {.url = "relay:1", .key = k, .key2 = []};
     // The recover was witnessed at w0, long before this relay's clock:
     // by the relay's clock its day of delay ran out long ago, and a veto
     // would be refused. At witness time the window is open: with an hour
@@ -1177,9 +1177,9 @@ List(Int) put_removal(Store s, List(Int) l, StoredEvent e0, Int who) {
                                    .next_recovery_key_digests = [sha256_bytes(lpub(20))], .advisory_time = 0};
     List(Int) enc = payload_cbor(p) else { [] };
     List(Int) d = sha256_bytes(enc);
-    List(WitnessCosignature) cs = [WitnessCosignature {.log_id = l, .sequence = 1, .digest = d, .witness_key = lpub(7), .signature = lsign(7, witness_message(l, 1, d)), .witness_time = 1001},
-                                   WitnessCosignature {.log_id = l, .sequence = 1, .digest = d, .witness_key = lpub(8), .signature = lsign(8, witness_message(l, 1, d)), .witness_time = 1001}];
-    _ = st_put(s, "log/" + hex_encode(l) + "/1", cbor_of_event(StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(2), .sig = lsign(2, enc)}, EventSig {.signer = lid(3), .sig = lsign(3, enc)}], .cosigs = cs}));
+    List(WitnessCosignature) cs = [WitnessCosignature {.log_id = l, .sequence = 1, .digest = d, .witness_key = lpub(7), .signature = lsign(7, witness_message(l, 1, d)), .witness_time = 1001, .signature_t = []},
+                                   WitnessCosignature {.log_id = l, .sequence = 1, .digest = d, .witness_key = lpub(8), .signature = lsign(8, witness_message(l, 1, d)), .witness_time = 1001, .signature_t = []}];
+    _ = st_put(s, "log/" + hex_encode(l) + "/1", cbor_of_event(StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(2), .sig = lsign(2, enc)}, EventSig {.signer = lid(3), .sig = lsign(3, enc)}], .cosigs = cs, .sigs2 = [], .cosigs2 = []}));
     return d;
 }
 
@@ -1214,7 +1214,7 @@ List(Int) rotate_at(List(Int) l, List(Int) rd, Int k) {
     EventPayload p = EventPayload {.log_id = Some(l), .sequence = 2, .predecessor_digest = Some(rd), .suite = 1, .body = RotateRecoveryBody,
                                    .next_recovery_key_digests = [lid(52)], .advisory_time = 0};
     List(Int) enc = payload_cbor(p) else { [] };
-    return cbor_of_event(StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(k), .sig = lsign(k, enc)}], .cosigs = []});
+    return cbor_of_event(StoredEvent {.encoded = enc, .sigs = [EventSig {.signer = lid(k), .sig = lsign(k, enc)}], .cosigs = [], .sigs2 = [], .cosigs2 = []});
 }
 
 ClaimEnv env_heads(Int t, List(Option(WitnessHead)) hs) { return ClaimEnv {.ca = "", .private_ok = false, .allowed = "", .time = t, .heads = hs}; }
@@ -1227,7 +1227,7 @@ test "a claim on an event that can no longer be co-signed lapses, and the next c
     RelayCfg g = cfg_of(s, "");
     List(Int) k = cose_hex_decode(str_trim(http_body_text_of(relay_serve_handle(g, get("/claim-key")).body)));
     expect(hex_encode(k)).toEqual(hex_encode(lpub(30)));
-    WitnessRef me = WitnessRef {.url = "relay:1", .key = k};
+    WitnessRef me = WitnessRef {.url = "relay:1", .key = k, .key2 = []};
     Int w0 = 10000000;
     StoredEvent e0 = log_e0_seq("w1", [me]);
     List(Int) l = put_e0(s, e0);
@@ -1265,7 +1265,7 @@ test "a claim on an event that can no longer be co-signed lapses, and the next c
     // A device holding the new claim, shown the old one by a witness,
     // finds the relay's evidence: no equivocation. Without it, or with
     // claims closer than the margin, it is one.
-    CosignOut o = CosignOut {.cosig = None, .other = digest_of(old), .other_claim = Some(oc)};
+    CosignOut o = CosignOut {.cosig = None, .other = digest_of(old), .other_claim = Some(oc), .cosig2 = None};
     expect(equivocation_after(me, l, 2, digest_of(y), ca.claim, ev, [o], 0)).toEqual("");
     expect(str_len(equivocation_after(me, l, 2, digest_of(y), ca.claim, [], [o], 0)) > 0).toBeTrue();
     RelayClaim soon = RelayClaim {.time = ot + 10, .sig = lsign(30, claim_message("relay:1", l, 2, digest_of(y), ot + 10))};
@@ -1291,7 +1291,7 @@ test "the relay calls no witness for an event it would refuse anyway, nor one at
     Store s = tmp_store();
     RelayCfg g = cfg_of(s, "");
     List(Int) k = cose_hex_decode(str_trim(http_body_text_of(relay_serve_handle(g, get("/claim-key")).body)));
-    WitnessRef me = WitnessRef {.url = "relay:1", .key = k};
+    WitnessRef me = WitnessRef {.url = "relay:1", .key = k, .key2 = []};
     // A log naming a witness at a private address: refused at once (403),
     // where a reachable witness would be asked the time.
     StoredEvent p0 = log_e0_seq("10.0.0.5:9", [me]);
@@ -1408,7 +1408,7 @@ test "a witness whose name resolves to a loopback address is called only when th
     Result(HttpLoopEnd(Int), RegionError) srv = spawn (network(readonly)) {
         return http_state_loop_until(lfd, 0, h, t, keep, lim, 0);
     };
-    List(WitnessRef) ws = [WitnessRef {.url = f"http://localhost:{port}", .key = lpub(7)}];
+    List(WitnessRef) ws = [WitnessRef {.url = f"http://localhost:{port}", .key = lpub(7), .key2 = []}];
     WitnessReach relay = WitnessReach {.private_ok = false, .allowed = ""};
     // Refused: no request reaches it (plain HTTP, and HTTPS, whose TLS
     // would be checked against the name).
@@ -1471,7 +1471,7 @@ test "a relay sends no request to a witness whose name resolves to a loopback ad
         Store s = tmp_store();
         RelayCfg g = cfg_of(s, "");
         List(Int) k = cose_hex_decode(str_trim(http_body_text_of(relay_serve_handle(g, get("/claim-key")).body)));
-        WitnessRef me = WitnessRef {.url = "relay:1", .key = k};
+        WitnessRef me = WitnessRef {.url = "relay:1", .key = k, .key2 = []};
         // Not called: the witnesses give no time (503), and it saw nothing.
         StoredEvent p0 = log_e0_seq(alias + f":{port}", [me]);
         List(Int) pl = put_e0(s, p0);

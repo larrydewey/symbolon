@@ -438,7 +438,7 @@ test "home init needs witnesses outside the box that outnumber the box's own" {
     expect(str_len(witness_problem("pc.lan:47110:abcd", box)) > 0).toBeTrue();
 }
 
-WitnessRef wref(Str url, Int n) { return WitnessRef {.url = url, .key = ec_public_key(P256, key32(n))}; }
+WitnessRef wref(Str url, Int n) { return WitnessRef {.url = url, .key = ec_public_key(P256, key32(n)), .key2 = []}; }
 
 @requires(filesystem, declassify)
 test "a cosigner on the box reaches its one witness locally and the two outside it where they are" {
@@ -524,7 +524,7 @@ Str invited_box() {
 
 Str device_keys() {
     List(Int) p = ec_public_key(P256, key32(50));
-    return hex_encode(cbor_of_keys(PartyKeys {.party = sha256_bytes(p), .auth_key = p, .hpke_key = p}));
+    return hex_encode(cbor_of_keys(PartyKeys {.party = sha256_bytes(p), .auth_key = p, .hpke_key = p, .sig2_key = [], .kem2_key = []}));
 }
 
 @requires(filesystem, declassify, clock(readonly), provision)

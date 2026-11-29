@@ -36,6 +36,7 @@ import "../net/envelope.resid";
 import "../duress/duress.resid";
 import "state.resid";
 import "common.resid";
+import "pqkeys.resid";
 import "session.resid";
 import "device.resid";
 import "alerts.resid";
@@ -51,12 +52,12 @@ import "httpserv.resid";
 // duress profile shares the device's identity; only the request key
 // differs, as run_sign_as does).
 @requires(declassify)
-Local local_of(DeviceConfig c, Unlocked u) {
-    return Local {.party = c.party, .cg = 0, .hpke_sk = if (u.kind == 2) { hpkeg_derive_keypair(16, u.duress.share).sk } else { device_transport(c, u.real.dek).sk }};
+pub Local local_of(DeviceConfig c, Unlocked u) {
+    return Local {.party = c.party, .cg = 0, .hpke_sk = if (u.kind == 2) { hpkeg_derive_keypair(16, u.duress.share).sk } else { device_transport(c, u.real.dek).sk }, .pq = device_pq(u), .log_id = c.log_id};
 }
 
 @requires(device, declassify, network, environment)
-List(Int) sign_as(DeviceConfig c, Unlocked u, List(Int) tbs) {
+pub List(Int) sign_as(DeviceConfig c, Unlocked u, List(Int) tbs) {
     if (u.kind == 2) { return sw_sign(u.duress.subkey, tbs); }
     Result(List(Int), Str) r = dk_sign(c, u.real, u.st, tbs);
     return match r { Ok(v) => v, Err(_) => [] };
@@ -125,7 +126,7 @@ Int beacon_send(Endpoint relay, DeviceConfig c, Unlocked u, Party cos, Int epoch
     Beacon b0 = Beacon {.session_id = random_bytes(32), .log_id = c.log_id, .epoch = epoch, .time = clock_now_seconds(), .location = loc, .requester = c.party, .sig = []};
     List(Int) sig = sign_as(c, u, request_tbs(b0.session_id, beacon_message(b0), (UInt(32))epoch, c.party, request_beacon()));
     Beacon b = Beacon {.session_id = b0.session_id, .log_id = b0.log_id, .epoch = b0.epoch, .time = b0.time, .location = b0.location, .requester = b0.requester, .sig = sig};
-    Bool sent = send_to(relay, local_of(c, u), Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key}, WBeacon(b));
+    Bool sent = send_to(relay, local_of(c, u), Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key}, WBeacon(b));
     if (!sent) { return dfail("cannot reach the relay"); }
     println("ok");
     return 0;
@@ -164,14 +165,14 @@ Bool refused_in(List(Got) gs, List(Int) sid, Int i) {
 Option(AlertState) alert_request(Str dir, DeviceConfig c, Unlocked u, Bool set, Str person, List(AlertContact) cs) {
     Option(Party) ocos = cosigner_party(dir, c);
     Int epoch = epoch_of(dir, c);
-    Party cos = ocos else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation} };
+    Party cos = ocos else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []} };
     if (cos.id.len() == 0) { return None; }
     AlertConfig a0 = AlertConfig {.session_id = random_bytes(32), .log_id = c.log_id, .epoch = epoch, .set = set, .person = person, .contacts = cs, .requester = c.party, .sig = []};
     List(Int) sig = sign_as(c, u, request_tbs(a0.session_id, alert_config_message(a0), (UInt(32))epoch, c.party, request_alert_config()));
     AlertConfig a = AlertConfig {.session_id = a0.session_id, .log_id = a0.log_id, .epoch = a0.epoch, .set = set, .person = person, .contacts = cs, .requester = c.party, .sig = sig};
     Endpoint relay = mail_ep(dir, c, u);
     Local me = local_of(c, u);
-    Remote cr = Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key};
+    Remote cr = Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key};
     Int start = mailbox_end(relay, c.party, c.mbox_next);
     if (!send_to(relay, me, cr, WAlertConfig(a))) { return None; }
     AlertAnswered r = wait_alert(relay, me, cr, Cursor {.party = c.party, .next = start}, a.session_id, clock_now_seconds() + 30);
@@ -271,7 +272,7 @@ Int end_send(Str dir, DeviceConfig c, Unlocked u, AlertState s) {
     Option(Party) cos = cosigner_party(dir, c);
     Bool sent = match cos {
         None => false,
-        Some(p) => send_to(mail_ep(dir, c, u), local_of(c, u), Remote {.party = p.id, .cg = 0, .hpke_pub = p.hpke_key},
+        Some(p) => send_to(mail_ep(dir, c, u), local_of(c, u), Remote {.party = p.id, .cg = 0, .hpke_pub = p.hpke_key, .lk = p.sig2_key, .kk = p.kem2_key},
                            WEndDuress(EndDuressReq {.log_id = c.log_id, .started_at = s.started_at, .signers = [c.party], .sigs = [sig]}))
     };
     if (!sent) { return dfail("cannot reach the relay"); }
@@ -311,7 +312,7 @@ Int register_unlocked(Str dir, DeviceConfig c, Unlocked u) {
     Option(Party) cos = cosigner_party(dir, c);
     return match cos {
         None => dfail("no cosigner"),
-        Some(p) => if (filesystem.write_bytes(dir + "/alert-cos", p.hpke_key) && send_to(mail_ep(dir, c, u), local_of(c, u), Remote {.party = p.id, .cg = 0, .hpke_pub = p.hpke_key}, WAlertKey(kp.pk))) { registered() } else { dfail("cannot reach the relay") }
+        Some(p) => if (filesystem.write_bytes(dir + "/alert-cos", p.hpke_key) && send_to(mail_ep(dir, c, u), local_of(c, u), Remote {.party = p.id, .cg = 0, .hpke_pub = p.hpke_key, .lk = p.sig2_key, .kk = p.kem2_key}, WAlertKey(kp.pk))) { registered() } else { dfail("cannot reach the relay") }
     };
 }
 

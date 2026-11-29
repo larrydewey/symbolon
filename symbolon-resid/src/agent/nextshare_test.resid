@@ -17,7 +17,7 @@ Quorum head_at(Int epoch, Int tn) {
 
 SignedEvent rs_at(Int epoch, Int tn) {
     return SignedEvent {.payload = EventPayload {.log_id = None, .sequence = 5, .predecessor_digest = None, .suite = 1, .body = ReshareBody(head_at(epoch, tn)), .next_recovery_key_digests = [], .advisory_time = 0},
-                        .encoded = [], .sigs = [], .cosigs = []};
+                        .encoded = [], .sigs = [], .cosigs = [], .sigs2 = [], .cosigs2 = []};
 }
 
 @requires(filesystem, declassify)

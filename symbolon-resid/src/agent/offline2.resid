@@ -1,0 +1,40 @@
+// The kit's offline material in a suite-2 log (SPEC 6.3.4, 10.6): what
+// the online parties leave at the relay for the kit goes in a suite-2
+// envelope from the dealing party to the kit's KK, not in HPKE, which a
+// harvesting adversary (A11) could open later. The epoch is bound into the
+// plaintext, as offline_info binds it for HPKE.
+//
+// A wrap is held as WrappedBlob {enc = [2], ct = the envelope's bytes}.
+
+import "../types.resid";
+import "../core/log.resid";
+import "../net/envelope2.resid";
+import "../threshold/threshold.resid";
+import "pqkeys.resid";
+
+pub Bool is_wrap2(Wrapped w) { return w.enc.len() == 1 && w.enc[0] == 2; }
+
+List(Int) be4(UInt(32) e) { Int n = (Int)e; return [(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+
+@requires(declassify)
+pub Option(Wrapped) offline_wrap2(List(Int) log_id, List(Int) from, PqKeys mine, Party kit, UInt(32) epoch, List(Int) pt) {
+    Option(Envelope2) oe = seal2(log_id, from, mine.lk_seed, mine.lk, kit.id, kit.kem2_key, be4(epoch).concat(pt));
+    return match oe { None => None, Some(e) => Some(Wrapped {.enc = [2], .ct = envelope2_encode(e)}) };
+}
+
+Option(Party) sender_of(List(Party) ps, List(Int) id, Int i) {
+    if (i >= ps.len()) { return None; }
+    if (bytes_eq(ps[i].id, id)) { return Some(ps[i]); }
+    return sender_of(ps, id, i + 1);
+}
+
+// Opened with the kit's KK (from its seed); its sender must be one of
+// `senders` (the quorum at that epoch), whose LK checks the signature.
+@requires(declassify)
+pub Option(List(Int)) offline_unwrap2(Wrapped w, List(Int) log_id, Party kit, PqKeys kitpq, UInt(32) epoch, List(Party) senders) {
+    Envelope2 e = envelope2_decode(w.ct)?;
+    Party s = sender_of(senders, e.from, 0)?;
+    List(Int) pt = open2(e, log_id, kit.id, kitpq.kk_seed, kitpq.kk, s.sig2_key)?;
+    if (pt.len() < 4 || !bytes_eq(pt[0..4], be4(epoch))) { return None; }
+    return Some(pt[4..pt.len()]);
+}
