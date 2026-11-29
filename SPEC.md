@@ -354,6 +354,13 @@ The threshold protocol MUST:
   ECDSA public-key recovery from a complete signature would give the
   cosigner the credential's public key and let it link every use of that
   credential (Section 12.2);
+- never release, for one presignature, both a signature share and the
+  openings of an abort: a party that cannot check the abort condition
+  itself (a blind peer, Section 10.3, which cannot check the S points)
+  sends its signature share only after the designated party's verdict,
+  answers one verdict per presignature, and opens only on an "abort"
+  verdict. The signature share and the openings together reveal the
+  party's key share;
 - on an abort that identifies a party, the honest parties MUST NOT run
   another session with it until a refresh that excludes it; on repeated
   aborts that identify no one, they MUST stop and alert, since selective
@@ -525,9 +532,10 @@ In a suite-2 log:
   co-signature with both counts towards the majority of Section 8.3, and
   the time it contributes is the one it signed.
 
-The second rule fixes a flaw of suite 1 (B-01): the suite-1 witness
-message `["symbolon v1 witness", log-id, seq, digest]` does not cover the
-witness time that travels beside it.
+The second rule fixes a flaw of suite 1 (B-01): the original suite-1
+witness message `["symbolon v1 witness", log-id, seq, digest]` does not
+cover the witness time that travels beside it. Suite-1 logs get the timed
+form of Section 20.3 (Appendix B, B-01).
 
 #### 6.3.6 The migrate event
 
@@ -748,8 +756,10 @@ log.
 Delays are measured from an event's **witness time**: the median of the
 times in the co-signatures of the policy's witnesses, which MUST number at
 least a majority of them. Field 7 is advisory and never used for a delay
-(A-07). In suite 1 those times are not covered by the witnesses'
-signatures (B-01); in suite 2 they are (Section 6.3.5).
+(A-07). A delay runs only from a *signed* witness time: in suite 2 every
+co-signature signs its time (Section 6.3.5); in suite 1 a co-signature's
+time is signed when it carries the timed form of Section 20.3, and the
+rules for suite-1 logs that predate it are in Appendix B, B-01.
 
 ### 8.4 Monotonicity
 
@@ -2316,7 +2326,12 @@ plain HTTP.
 ### 20.3 Witnesses
 
 Witnesses co-sign `(log-id, seq, digest)` and refuse a second digest for
-the same `(log-id, seq)`. Agents and the cosigner MUST require a
+the same `(log-id, seq)`. A witness signs each co-signature twice, over
+`["symbolon v1 witness", log-id, seq, digest]` as before and over the
+timed form `["symbolon v1 witness timed", log-id, seq, digest, time]`,
+and answers `[time, signature, timed signature]`; a verifier that knows
+only the first form reads the first two. In a suite-2 log the witness
+signs `["symbolon v2 witness", ...]` (Section 6.3.5) instead. Agents and the cosigner MUST require a
 majority of the policy's witnesses on `recover`, delayed and `reshare`
 events and on heads they release material against, and SHOULD require
 them on all heads. A policy MUST name at least three witnesses run by
@@ -3131,9 +3146,10 @@ it are verified; this table is not a claim of security.
 - Suite 2's LK and KK seeds are software keys on every device; the DK in
   hardware still co-signs log events, but the KK that opens envelopes has
   no hardware protection beyond the sealed profile.
-- Until witnesses run suite 2, a suite-1 log's event witness times are not
-  signed (B-01): a sync service can move a recovery's start back to its
-  predecessor's witness time.
+- A suite-1 log whose witnesses do not yet sign the timed form keeps
+  B-01 until its first timed event or the dated point of Appendix B,
+  whichever comes first: until then a sync service can move an untimed
+  recovery's start back to its predecessor's witness time.
 - An allowed application is trusted with the restricted bit and with
   grants for its purposes; on Linux the allow list does not stop malware
   running as the user, and an application that hardens itself (Hythe) is
@@ -3559,8 +3575,8 @@ compromise rules under which the lemma must hold.
     does not yet exist in a form Section 6.2's requirements allow.
 16. A post-quantum threshold OPRF for protected items (18.10), or a
     second, lattice-based factor beside it.
-17. Fixing B-01 for suite-1 logs without a migrate: a witness message
-    that covers the time, adopted by witnesses and verifiers together.
+17. Choosing the dated point of B-01 (Appendix B) with the operators of
+    independent witnesses, and publishing it before it passes.
 18. Suite-2 keys in hardware once secure elements run ML-DSA and ML-KEM.
 19. A strong local identity for applications that are not dumpable
     (22.4.1): an LSM label, or a launcher the agent trusts that hands the
@@ -3987,7 +4003,7 @@ with the first implementation. Severities as in Appendix A.
 
 | ID | Sev. | Finding | Fix |
 |---|---|---|---|
-| B-01 | High | Found while specifying witness co-signatures: the suite-1 witness message `["symbolon v1 witness", log-id, seq, digest]` does not cover the witness time sent beside it, so whoever relays co-signatures (A1) can rewrite an event's witness time. Set a `recover`'s time back to its predecessor's and its delay has already run; the cosigner's release check (13.4) reads the same times. This undoes A-07 for suite-1 logs. | Suite 2 signs the time (6.3.5). Suite 1 stays exposed until witnesses and verifiers adopt a timed message (Section 28, item 17); recorded as residual (24.2). |
+| B-01 | High | Found while specifying witness co-signatures: the suite-1 witness message `["symbolon v1 witness", log-id, seq, digest]` does not cover the witness time sent beside it, so whoever relays co-signatures (A1) can rewrite an event's witness time. Set a `recover`'s time back to its predecessor's and its delay has already run; the cosigner's release check (13.4) reads the same times. This undoes A-07 for suite-1 logs. | Suite 2 signs the time (6.3.5). Suite 1 gains a timed witness signature beside the old one (20.3) and a delay that runs from signed time only, adopted as below. |
 | B-02 | High | Encrypt-then-sign lets anyone strip the signature from `(ct, c)` and sign it as themselves, so a party could claim another's dealing. | The sender's party id and LK digest are in the KDF info and the AAD (6.3.4); a re-signed envelope does not open. |
 | B-03 | High | A migrate that left the kit classical would let a P-256 breaker reveal the kit's ES256 recovery key (its public key is in the quorum) and file a `recover` under suite 2. | The kit is bound at the migrate and signs it; a suite-2 kit `recover` needs the kit party's composite signature too (6.3.6). |
 | B-04 | High | Downgrade by truncation: a sync service serves the log as it stood before the migrate. | A lower sequence is a rollback to every agent that saw the head (8.4); an application MUST stop on a lower suite (22.4.3); a new device's first head is the enrolling device's (A-14). A party that has seen nothing since before the migrate sees a freeze, which 20.4 warns of; it cannot be shown a forged suite-1 continuation, which needs signatures of the current quorum. |
@@ -4001,7 +4017,38 @@ with the first implementation. Severities as in Appendix A.
 | B-12 | Low | Suite-2 envelopes are not deniable. | Stated (6.3.4); between one principal's parties it costs nothing. |
 | B-13 | Low | `log_head` gives an allowed application the log id and every party's public keys. | Public by design (any holder of the log id can fetch the log); still behind the `log` grant. |
 
+**B-01 for suite-1 logs: compatibility.** Existing logs hold events
+whose co-signatures have only the old, untimed form, and they must go on
+verifying. The fix is adopted in three steps, none of which needs a
+migrate:
+
+1. *Both forms.* From release 0.14 witnesses sign both forms (20.3) and
+   relays store both. Verifiers count a co-signature towards the majority
+   by its old form, as before, so every existing log still verifies. An
+   event's time is *signed* when a majority of the policy's witnesses gave
+   a valid timed signature; the median is then taken over signed times
+   only, and a time not signed by its witness is never used.
+2. *Ratchet.* The first event of a log whose time is signed makes the log
+   *timed*: from then on every event's time must be signed, or the event is
+   refused. A relay that strips timed signatures cannot take a log back.
+3. *Dated point.* A delayed event (`recover`, or an authority event
+   signed by too few devices) takes effect only at a signed time. One
+   whose own time is signed takes effect once a signed time reaches its
+   time plus the delay. One whose own time is not signed (filed before its
+   witnesses signed timed co-signatures) keeps the old rule only until the
+   dated point, witness time 1803859200 (2027-03-01T00:00Z): it takes
+   effect only at a signed time before that point, and after it never; it
+   must be filed again with witnesses that sign the timed form. A veto of
+   it still works.
+
+So the window of B-01 closes for a log as soon as its first event is
+co-signed in the timed form, and for every log at the dated point; an
+attacker who backdates an untimed `recover` gains nothing after it. The
+verifier's `now` is always a signed witness time (the nonce query of
+13.4), so step 3 cannot be argued with a forged clock. Suite-2 logs are
+timed from their migrate on.
+
 Not changed, accepted as residual (24.2, 6.3.7): passkeys, CGGMP21 and the
 threshold OPRF stay classical; material sent before a migrate stays
-exposed; LK and KK seeds live in software; B-01 for logs that stay at
-suite 1.
+exposed; LK and KK seeds live in software; B-01 for untimed suite-1 logs
+until their first timed event or the dated point.
