@@ -1117,11 +1117,17 @@ List(Str) host_ports(List(Str) ws, Int i, List(Str) acc) {
 }
 
 // Starts cmds[i..] concurrently, then watches for new people.
+//
+// A spawn region is joined before the scope that started it ends (Resid
+// spec 19), and keep_running never returns: so the rest runs inside this
+// scope, not as a tail call, which would wait on cmds[i] forever and start
+// nothing after it. One frame per server, never released.
 @requires(filesystem, process, clock, declassify, provision)
 Int run_all(Str dir, Str self, List(Str) cmds, Int i, List(Str) started, HomeCfg c, Str keyfile) {
     if (i >= cmds.len()) { return watch_people(dir, self, started, c, keyfile, 0); }
     Result(Int, RegionError) r = spawn (process, clock) { return keep_running(cmds[i]); };
-    return run_all(dir, self, cmds, i + 1, started, c, keyfile);
+    Int rest = run_all(dir, self, cmds, i + 1, started, c, keyfile);
+    return rest;
 }
 
 @requires(process, clock)
@@ -1141,9 +1147,12 @@ Int watch_people(Str dir, Str self, List(Str) started, HomeCfg c, Str keyfile, I
         _ = clock_sleep_ms(10000);
         return watch_people(dir, self, started, c, keyfile, tick + 1);
     }
+    // As in run_all: the watch goes on inside the scope of the person's
+    // cosigner, one frame per person; the idle ticks above stay tail calls.
     Str cmd = self + " cosigner serve " + dir + "/people/" + fresh[0] + "/cos";
     Result(Int, RegionError) r = spawn (process, clock) { return keep_running(cmd); };
-    return watch_people(dir, self, started.concat([fresh[0]]), c, keyfile, tick);
+    Int rest = watch_people(dir, self, started.concat([fresh[0]]), c, keyfile, tick);
+    return rest;
 }
 
 // A cosigner for each person invited without one yet. The cosigner runs on
