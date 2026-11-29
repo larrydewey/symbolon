@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.CancellationSignal
 import android.service.autofill.AutofillService
+import android.service.autofill.Dataset
 import android.service.autofill.FillCallback
 import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
@@ -39,8 +40,14 @@ class SymbolonAutofillService : AutofillService() {
             .putExtras(AutofillActivity.extrasOf(r, found))
         val sender = PendingIntent.getActivity(this, ++requests, i, PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_MUTABLE).intentSender
         val entry = RemoteViews(packageName, R.layout.autofill_entry)
-        val ids = found.map { it.id }.toTypedArray()
-        val b = FillResponse.Builder().setAuthentication(ids, sender, entry)
+        // The entry is a locked dataset, not a locked response: the fill
+        // screen answers with a Dataset, which the system fills at once.
+        // Locking the whole response would need a FillResponse back, and a
+        // Dataset sent for one is dropped ("invalid index").
+        val d = Dataset.Builder(entry)
+        for (f in found) d.setValue(f.id, null)
+        d.setAuthentication(sender)
+        val b = FillResponse.Builder().addDataset(d.build())
         saveInfo(found)?.let { b.setSaveInfo(it) }
         callback.onSuccess(b.build())
     }

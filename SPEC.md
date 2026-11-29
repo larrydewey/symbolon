@@ -3840,7 +3840,8 @@ interface that shows, as the platform reports it, where it goes.
    the system presents (a dropdown, or an inline suggestion the keyboard
    shows). It names no item, account or site, so neither the requesting
    app nor the keyboard learns what the vault holds. Choosing it opens the
-   fill screen (item 4) through the response's authentication intent; a
+   fill screen (item 4) through the entry's own authentication intent (a
+   locked dataset, so the item chosen there fills at once); a
    tap on the system's entry cannot be made by the requesting app. The
    service answers only for fields it classifies as login, card or
    one-time-code fields (autofill hints, input type, then id and hint
