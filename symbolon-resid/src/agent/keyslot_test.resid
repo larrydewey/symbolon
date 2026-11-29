@@ -68,7 +68,7 @@ Unlocked touched(Str dir, DeviceConfig c, Str pin, Int n) {
     KeyList l = o.list;
     List(Secret(UInt(8))) none = [];
     List(Secret(UInt(8))) w = if (l.keys.len() == 0) { l.w } else { if (n == 0) { none } else { list_w_for(l, cred_of(n), out_of(n)) } };
-    return with_ukey(with_wrap(with_stretched(unlock(f.k, read_blob(dir, o.which, w), []), st), w), f.k);
+    return with_ukey(with_wrap(with_stretched(unlock(f.k, own_blob(dir, o, w), []), st), w), f.k);
 }
 
 // key add's writes, with key `n` (its touches past), under `pin` with key `t` touched.
@@ -100,15 +100,25 @@ Str file_of(Str dir, DeviceConfig c, Str pin) {
     return hex_encode(get_file(profile_file(dir, o.which)));
 }
 
-// The sealed parts (header, list, blob) of the file of the profile PIN
-// `pin` opens: all but its update slot, which a change under the other PIN
-// writes.
+// The sealed parts of the file of the profile PIN `pin` opens: its header
+// and list, which a change under the other PIN copies, and its wblob from
+// under the outer layer, which a change under the other PIN seals afresh
+// (and renews only at the real profile's first key, SPEC 9.4).
 @requires(filesystem, device, declassify, provision, network, environment)
 Str sealed_of(Str dir, DeviceConfig c, Str pin) {
     Found f = find_own(dir, c, stretch(c, pin_bytes(pin)), true);
     OwnList o = f.o;
     List(Int) b = get_file(profile_file(dir, o.which));
-    return if (b.len() == profile_file_len()) { hex_encode(b[0..sealed_len()]) } else { "" };
+    return if (b.len() == profile_file_len()) { hex_encode(b[0..hdr_len() + list_len()]) + hex_encode(inner_of(b, o.which, o.list)) } else { "" };
+}
+
+// The header and list of the file of the profile PIN `pin` opens.
+@requires(filesystem, device, declassify, provision, network, environment)
+Str hl_of(Str dir, DeviceConfig c, Str pin) {
+    Found f = find_own(dir, c, stretch(c, pin_bytes(pin)), true);
+    OwnList o = f.o;
+    List(Int) b = get_file(profile_file(dir, o.which));
+    return if (b.len() == profile_file_len()) { hex_encode(b[0..hdr_len() + list_len()]) } else { "" };
 }
 
 // Which of a profile file's four parts (header, list, blob, slot) differ
@@ -145,7 +155,7 @@ Str pattern_after(Str dir, List(List(Int)) before, Int code) {
 }
 
 @requires(filesystem)
-Str want_pattern(Str dir) { Int n = profile_file_len(); return f"exit 0; writes none; parts 0001 1111; sizes {n} {n}; others " + shape(dir); }
+Str want_pattern(Str dir) { Int n = profile_file_len(); return f"exit 0; writes none; parts 0011 1111; sizes {n} {n}; others " + shape(dir); }
 
 
 // A PIN change (device_pin_with) made with key 5 touched.
@@ -182,12 +192,13 @@ test "a forensic copy before and after a key added under either PIN shows one pa
     Unlocked r0 = unlock_dir(dir, c, "11111111");
     Unlocked d0 = unlock_dir(dir, c, "22222222");
     Str want = want_pattern(dir);
-    Str ds = sealed_of(dir, c, "22222222");
+    Str ds = hl_of(dir, c, "22222222");
     List(List(Int)) b1 = pattern_before(dir);
     expect(pattern_after(dir, b1, add_key(dir, c, "11111111", 0, "main", 5))).toEqual(want);
-    // The duress profile's sealed parts as they were; the key reached it
-    // through its slot.
-    expect(sealed_of(dir, c, "22222222")).toEqual(ds);
+    // The duress profile's header and list as they were (its wblob is
+    // under a new W: the real PIN's first key renews both, SPEC 9.4); the
+    // key reached it through its slot.
+    expect(hl_of(dir, c, "22222222")).toEqual(ds);
     expect(names_under(dir, c, "22222222")).toEqual("main");
     expect(duress_bytes(touched(dir, c, "22222222", 5))).toEqual(duress_bytes(d0));
     Str rs = sealed_of(dir, c, "11111111");

@@ -6,9 +6,11 @@
 //   symbolon device key list DIR --pin        "NAME-HEX" per key of the PIN's profile
 //   symbolon device key remove DIR NAME       PIN on stdin; touch any enrolled key
 //
-// Format 2 (below, "Profile files"): each profile has its own file with
-// its own key list, sealed under a key its PIN gives, and its own wrap key
-// W; each enrolled key keeps W sealed under that key's hmac-secret output
+// Formats 2 and 3 (below, "Profile files"): each profile has its own file
+// with its own key list, sealed under a key its PIN gives, and its own
+// wrap key W (format 3 adds an outer layer under keys both profiles hold,
+// so that either can renew a W); each enrolled key keeps W sealed under
+// that key's hmac-secret output
 // for this device's salt: one credential per key (made on the key, not
 // stored on it), so a backup key is a second entry. Opening a profile asks
 // the key (getAssertion, the list's credentials allowed, a touch), checks
@@ -285,6 +287,8 @@ List(Int) bw_aad(Str which) { return utf8("symbolon v1 wrapped profile " + which
 @requires(filesystem)
 Bool present(Str f) { return filesystem.exists(f) && get_file(f).len() > 0; }
 
+// In format 2 and later this reads a format-2 file only: format 3's blob
+// is under its outer layer, whose key is in the list (own_blob).
 @requires(filesystem, declassify)
 pub List(Int) read_blob(Str dir, Str which, List(Secret(UInt(8))) w) {
     if (keys_v2(dir)) { return open_wblob(w, which, get_file(profile_file(dir, which))); }
@@ -299,7 +303,9 @@ pub List(Int) read_blob(Str dir, Str which, List(Secret(UInt(8))) w) {
 
 // Writes blob_X under W (and empties blob_X), or plain (and empties
 // blob_X.k) when `w` is []. In format 2, the wrapped blob in profile_X
-// (under W always), its header and list as they are.
+// (under W always), its header and list as they are (put_profile: only
+// while both files are of format 2). Format 3 goes through the common
+// write (device.resid write_real_blob).
 @requires(filesystem, declassify)
 pub Bool write_blob(Str dir, Str which, List(Int) blob, List(Secret(UInt(8))) w) {
     if (keys_v2(dir)) {
@@ -315,57 +321,121 @@ pub Bool write_blob(Str dir, Str which, List(Int) blob, List(Secret(UInt(8))) w)
 }
 
 // ============================================================================
-// Profile files, format 2 (SPEC 9.4, 14.2)
+// Profile files, formats 2 and 3 (SPEC 9.4, 14.2)
 // ============================================================================
 // Each profile has one file, profile_a or profile_b (which one is real is
 // not recorded), always profile_file_len() bytes, whether or not keys are
-// enrolled and whether or not a duress PIN exists:
+// enrolled and whether or not a duress PIN exists. Format 3:
 //
-//   hdr   (60)    iv || AES-256-GCM(HKDF(unlock_key, "symbolon v1 key list"), iv, L)
-//   list  (8220)  iv || AES-256-GCM(L, iv, the profile's key list, padded to 8192)
-//   wblob (4152)  iv || AES-256-GCM(W, iv, blob_X)       (blob_X as in SPEC 9.2)
-//   slot  (8305)  enc || HPKE-Seal(P_X, 32 + 8192 bytes)  (the update slot)
+//   hdr     (60)    iv || AES-256-GCM(HKDF(unlock_key, "symbolon v1 key list"), iv, L)
+//   list    (8220)  iv || AES-256-GCM(L, iv, the profile's key list, padded to 8192)
+//   owblob  (4180)  iv || AES-256-GCM(K_X, iv, wblob, outer_aad(X, hdr || list))
+//                   wblob = iv || AES-256-GCM(W, iv, blob_X)   (blob_X as in SPEC 9.2)
+//   slot    (8305)  enc || HPKE-Seal(P_X, 32 + 8192 bytes)  (the update slot)
 //
-// L and W are random, one pair per profile; they stay through PIN changes.
+// Format 2 (20737 bytes) had the wblob itself where format 3 has its outer
+// layer; which format a file is in is read from its size. A device moves
+// to format 3 in `device security-update` (format3.resid), given both
+// PINs; until then nothing changes its profiles but that update (and, on a
+// device whose files are both of format 2, an enrolment or a recovery, as
+// format 2 wrote them).
+//
+// L and W are random, one pair per profile; L stays through PIN changes.
 // The list holds the profile's own security keys, each with W sealed under
 // that key's hmac-secret output, or W itself when it has none: so the PIN
 // alone opens the list (which key to touch), and only a touch of one of
 // the profile's own keys gives W when it has any.
 //
+// The outer layer (format 3) is under K_a in profile_a and K_b in
+// profile_b: two random keys named by file, not by profile, both in both
+// lists ("outer KA KB"), made at `device new` or the update and never
+// renewed. Each profile can take off and put back the other file's outer
+// layer, but under it finds only the other profile's wblob, under that
+// profile's W. So every change, under either PIN, writes both files in one
+// pattern (commit_change): the changing profile's file with all four parts
+// sealed afresh, and in the other file the outer layer sealed afresh over
+// its wblob (a new IV) and the slot replaced, its header and list copied
+// byte for byte (parts 1111 and 0011). That lets a profile's W be renewed
+// whichever PIN made the change: W is replaced when the profile's list
+// goes from no key to one or more (SPEC 9.4 Sealing), so a copy of the
+// files from before the first key no longer opens what is sealed after
+// it. Under the real PIN the duress profile's W is renewed inside the
+// other file's outer layer when the key it mirrors there is that list's
+// first; under the duress PIN the duress profile renews its own and seals
+// the new one to the real profile's slot key in its list ("wfor"), which
+// the real profile takes only when it opens the duress profile's wblob
+// (peer_w_now). The outer AAD names the file and hashes the same file's
+// header and list, so parts spliced from different copies do not open.
+//
 // The update slot (SPEC 9.4, 14.2). Each profile has an HPKE key pair P_X
 // (its seed in its own list, "slot"); each list holds the other profile's
-// public key ("peerpk"). Every key or PIN change, under either PIN, writes
-// both files, a then b, each whole (a new file, synced, renamed): the
-// changing profile's file with all four parts sealed afresh (its own slot
-// emptied), and in the other file the slot alone, a new HPKE ciphertext to
-// the other's key, its other parts as they were. Under the real PIN that
-// ciphertext carries the duress profile's list as it is to be (its L
-// first, so that nothing else can write one it takes); under the duress
-// PIN, zero bytes for the real profile, which never takes anything from
-// its slot. Both are one size under one suite, so a forensic copy before
-// and after a change shows the same files written, the same sizes and the
-// same parts changed whichever PIN made it, and the duress profile can
-// neither read nor alter the real one. The duress profile reads its slot
-// at every opening (its list is the slot's when that opens and starts with
-// its L) and writes it back empty at its next change. A device without a
-// duress PIN has random bytes in the other file's first three parts, and
-// a slot to a key no one holds.
+// public key ("peerpk"). Under the real PIN the slot written carries the
+// duress profile's list as it is to be (its L first, so that nothing else
+// can write one it takes); under the duress PIN, zero bytes for the real
+// profile, which never takes anything from its slot. Both are one size
+// under one suite. The duress profile reads its slot at every opening (its
+// list is the slot's when that opens and starts with its L) and writes it
+// back empty at its next change. A device without a duress PIN has random
+// bytes in the other file's first three parts (its outer layer random
+// again at every change), and a slot to a key no one holds.
 
 pub Int list_plain_len() { return 8192; }
 pub Int hdr_len() { return 12 + 32 + 16; }
 pub Int list_len() { return 12 + list_plain_len() + 16; }
 pub Int wblob_len() { return 12 + blob_len() + 16; }
+pub Int owblob_len() { return 12 + wblob_len() + 16; }
 pub Int pslot_plain_len() { return 32 + list_plain_len(); }
 pub Int pslot_len() { return 65 + pslot_plain_len() + 16; }
-pub Int sealed_len() { return hdr_len() + list_len() + wblob_len(); }
+// Format 3: the three sealed parts, and the whole file (20765 bytes).
+pub Int sealed_len() { return hdr_len() + list_len() + owblob_len(); }
 pub Int profile_file_len() { return sealed_len() + pslot_len(); }
+// Format 2 (20737 bytes): read, never written again once a device is in
+// format 3.
+pub Int v2_file_len() { return hdr_len() + list_len() + wblob_len() + pslot_len(); }
+
+// A profile file's format from its size: 3, 2, or 0 for neither.
+pub Int file_format(List(Int) f) { return if (f.len() == profile_file_len()) { 3 } else { if (f.len() == v2_file_len()) { 2 } else { 0 } }; }
 
 pub Str profile_file(Str dir, Str which) { return dir + "/profile_" + which; }
 
-// Whether this device's profiles are in format 2 (a device made before
-// moves with `device security-update`).
+pub Str other_of(Str which) { return if (which == "a") { "b" } else { "a" }; }
+
+// Whether this device's profiles are in format 2 or later (a device made
+// before moves with `device security-update`).
 @requires(filesystem)
 pub Bool keys_v2(Str dir) { return filesystem.exists(profile_file(dir, "a")); }
+
+// The record of the security update (device.resid security_update_file)
+// says the profiles moved to format 3.
+@requires(filesystem)
+pub Bool keys_v3_recorded(Str dir) {
+    Str f = dir + "/security-update";
+    return filesystem.exists(f) && str_contains(filesystem.read_all(f), "keys-v3");
+}
+
+// The state of a device's profile files: 3 when both are in format 3 and
+// the record says so; 2 when both are in format 2 and the record does not
+// name format 3; 1 before format 2; -1 when the update to format 3 was cut
+// short (both PINs still open; nothing changes them but the update, run
+// again); -2 when the record names format 3 and a file is not in it (files
+// put back from an older copy): nothing opens, under any PIN.
+@requires(filesystem)
+pub Int profiles_state(Str dir) {
+    if (!keys_v2(dir)) { return 1; }
+    Int fa = file_format(get_file(profile_file(dir, "a")));
+    Int fb = file_format(get_file(profile_file(dir, "b")));
+    Bool rec = keys_v3_recorded(dir);
+    if (fa == 3 && fb == 3 && rec) { return 3; }
+    if (rec) { return -2; }
+    if (fa == 2 && fb == 2) { return 2; }
+    return -1;
+}
+
+// What a device whose files are older than its record says, under every
+// PIN and before any PIN is tried (SPEC 9.4).
+pub Str downgrade_refusal() {
+    return "this device's profile files are older than its record of the security update (put back from an older copy?), so they are not opened: put back the files this device last wrote, or recover it from another device or the kit";
+}
 
 // One profile's key list. w: W when no key is enrolled, else []. salt: the
 // hmac-secret salt (the same in both lists). via: [] or W sealed under the
@@ -375,40 +445,69 @@ pub Bool keys_v2(Str dir) { return filesystem.exists(profile_file(dir, "a")); }
 // real profile's only, the other profile's L and W (random without one).
 // fill: the fill policy this profile shows (`key fills`, SPEC 22.7 item 2,
 // 14.2), "keys" or "any", or "" when it never set one (then the device's
-// fill-policy file is what it shows).
+// fill-policy file is what it shows). ka, kb: the outer layers' keys of
+// profile_a and profile_b (format 3), the same in both lists. wfor: the
+// duress profile's only, its W sealed to the real profile's slot key since
+// it last renewed it (wfor_len() bytes, or []).
 pub type KeyList = { List(Secret(UInt(8))) w; List(Int) salt; List(Int) via; Str mine;
                      List(Secret(UInt(8))) peer_l; List(Secret(UInt(8))) peer_w; List(SecKey) keys;
-                     List(Secret(UInt(8))) sk; List(Int) peer_pk; Str fill; };
+                     List(Secret(UInt(8))) sk; List(Int) peer_pk; Str fill;
+                     List(Secret(UInt(8))) ka; List(Secret(UInt(8))) kb; List(Int) wfor; };
 
-pub KeyList no_list() { return KeyList {.w = [], .salt = [], .via = [], .mine = "", .peer_l = [], .peer_w = [], .keys = [], .sk = [], .peer_pk = [], .fill = ""}; }
+pub KeyList key_list_of(List(Secret(UInt(8))) w, List(Int) salt, List(Int) via, Str mine, List(Secret(UInt(8))) peer_l, List(Secret(UInt(8))) peer_w,
+                        List(SecKey) keys, List(Secret(UInt(8))) sk, List(Int) peer_pk, Str fill, List(Secret(UInt(8))) ka, List(Secret(UInt(8))) kb, List(Int) wfor) {
+    return KeyList {.w = w, .salt = salt, .via = via, .mine = mine, .peer_l = peer_l, .peer_w = peer_w, .keys = keys, .sk = sk, .peer_pk = peer_pk, .fill = fill,
+                    .ka = ka, .kb = kb, .wfor = wfor};
+}
+
+pub KeyList no_list() { return key_list_of([], [], [], "", [], [], [], [], [], "", [], [], []); }
 
 // The list with keys `ks`: W kept in it (`w`) when there are none.
 pub KeyList list_with_keys(KeyList l, List(SecKey) ks, List(Secret(UInt(8))) w) {
     List(Secret(UInt(8))) none = [];
-    return KeyList {.w = if (ks.len() == 0) { w } else { none }, .salt = l.salt, .via = if (ks.len() == 0) { [] } else { l.via }, .mine = l.mine,
-                    .peer_l = l.peer_l, .peer_w = l.peer_w, .keys = ks, .sk = l.sk, .peer_pk = l.peer_pk, .fill = l.fill};
+    return key_list_of(if (ks.len() == 0) { w } else { none }, l.salt, if (ks.len() == 0) { [] } else { l.via }, l.mine, l.peer_l, l.peer_w, ks, l.sk, l.peer_pk, l.fill, l.ka, l.kb, l.wfor);
 }
 
 pub KeyList list_with_peer(KeyList l, List(Secret(UInt(8))) pl, List(Secret(UInt(8))) pw) {
-    return KeyList {.w = l.w, .salt = l.salt, .via = l.via, .mine = l.mine, .peer_l = pl, .peer_w = pw, .keys = l.keys, .sk = l.sk, .peer_pk = l.peer_pk, .fill = l.fill};
+    return key_list_of(l.w, l.salt, l.via, l.mine, pl, pw, l.keys, l.sk, l.peer_pk, l.fill, l.ka, l.kb, l.wfor);
 }
 
 pub KeyList list_with_mine(KeyList l, Str mine) {
-    return KeyList {.w = l.w, .salt = l.salt, .via = l.via, .mine = mine, .peer_l = l.peer_l, .peer_w = l.peer_w, .keys = l.keys, .sk = l.sk, .peer_pk = l.peer_pk, .fill = l.fill};
+    return key_list_of(l.w, l.salt, l.via, mine, l.peer_l, l.peer_w, l.keys, l.sk, l.peer_pk, l.fill, l.ka, l.kb, l.wfor);
 }
 
 pub KeyList list_with_fill(KeyList l, Str fill) {
-    return KeyList {.w = l.w, .salt = l.salt, .via = l.via, .mine = l.mine, .peer_l = l.peer_l, .peer_w = l.peer_w, .keys = l.keys, .sk = l.sk, .peer_pk = l.peer_pk, .fill = fill};
+    return key_list_of(l.w, l.salt, l.via, l.mine, l.peer_l, l.peer_w, l.keys, l.sk, l.peer_pk, fill, l.ka, l.kb, l.wfor);
 }
+
+pub KeyList list_with_outer(KeyList l, List(Secret(UInt(8))) ka, List(Secret(UInt(8))) kb) {
+    return key_list_of(l.w, l.salt, l.via, l.mine, l.peer_l, l.peer_w, l.keys, l.sk, l.peer_pk, l.fill, ka, kb, l.wfor);
+}
+
+pub KeyList list_with_wfor(KeyList l, List(Int) wfor) {
+    return key_list_of(l.w, l.salt, l.via, l.mine, l.peer_l, l.peer_w, l.keys, l.sk, l.peer_pk, l.fill, l.ka, l.kb, wfor);
+}
+
+pub KeyList list_with_via(KeyList l, List(Int) via) {
+    return key_list_of(l.w, l.salt, via, l.mine, l.peer_l, l.peer_w, l.keys, l.sk, l.peer_pk, l.fill, l.ka, l.kb, l.wfor);
+}
+
+pub KeyList list_with_w(KeyList l, List(Secret(UInt(8))) w) {
+    return key_list_of(w, l.salt, l.via, l.mine, l.peer_l, l.peer_w, l.keys, l.sk, l.peer_pk, l.fill, l.ka, l.kb, l.wfor);
+}
+
+// The outer layer's key of file `which` in a list.
+pub List(Secret(UInt(8))) outer_key(KeyList l, Str which) { return if (which == "a") { l.ka } else { l.kb }; }
 
 pub List(Str) list_names(KeyList l) { return key_names(l.keys, 0, ListBuf()); }
 
 // How many keys a list holds, and how many of its bytes they may take: the
 // same for either profile, whatever else its list carries (the real one's
-// "peer" line, a "w" or "via" line, "fill"), so that whether an add fits
-// says nothing about which profile made it (SPEC 14.2). The reserve covers
-// every other line at its longest: w 67, salt 70, via 125, mine 7, peer
-// 135, slot 70, peerpk 138, fill 10 (622 bytes).
+// "peer" line, a "w" or "via" line, "fill", the duress one's "wfor"), so
+// that whether an add fits says nothing about which profile made it (SPEC
+// 14.2). The reserve covers every other line at its longest: w 67, salt
+// 70, via 125, mine 7, peer 135, slot 70, peerpk 138, fill 10, outer 136,
+// wfor 232 (990 bytes; format3_test checks it).
 pub Int max_keys() { return 8; }
 pub Int list_reserve() { return 1024; }
 
@@ -420,11 +519,11 @@ List(Str) key_names(List(SecKey) ks, Int i, ListBuf(Str) acc) {
 }
 
 // The list's text: "w HEX", "salt HEX", "via HEX", "mine X", "peer L W",
-// "slot SEED", "peerpk POINT", "fill keys|any", then "key NAME CRED POINT SEALED" per key; zero bytes to
-// list_plain_len(). [] when it does not fit.
+// "slot SEED", "peerpk POINT", "fill keys|any", "outer KA KB", "wfor HEX",
+// then "key NAME CRED POINT SEALED" per key.
 @requires(declassify)
-pub List(Int) list_plain(KeyList l) {
-    Str t = (if (l.w.len() == 32) { "w " + hex_encode(reveal(l.w)) + "\n" } else { "" })
+pub Str list_text(KeyList l) {
+    return (if (l.w.len() == 32) { "w " + hex_encode(reveal(l.w)) + "\n" } else { "" })
           + "salt " + hex_encode(l.salt) + "\n"
           + (if (l.via.len() > 0) { "via " + hex_encode(l.via) + "\n" } else { "" })
           + "mine " + l.mine + "\n"
@@ -432,8 +531,15 @@ pub List(Int) list_plain(KeyList l) {
           + (if (l.sk.len() == 32) { "slot " + hex_encode(reveal(l.sk)) + "\n" } else { "" })
           + (if (l.peer_pk.len() == 65) { "peerpk " + hex_encode(l.peer_pk) + "\n" } else { "" })
           + (if (l.fill == "keys" || l.fill == "any") { "fill " + l.fill + "\n" } else { "" })
+          + (if (l.ka.len() == 32 && l.kb.len() == 32) { "outer " + hex_encode(reveal(l.ka)) + " " + hex_encode(reveal(l.kb)) + "\n" } else { "" })
+          + (if (l.wfor.len() == wfor_len()) { "wfor " + hex_encode(l.wfor) + "\n" } else { "" })
           + key_entries(l.keys, 0, "");
-    List(Int) b = utf8(t);
+}
+
+// The list's text, zero bytes to list_plain_len(). [] when it does not fit.
+@requires(declassify)
+pub List(Int) list_plain(KeyList l) {
+    List(Int) b = utf8(list_text(l));
     if (b.len() > list_plain_len()) { return []; }
     return b.concat(zero_bytes(list_plain_len() - b.len(), ListBuf()));
 }
@@ -464,17 +570,19 @@ KeyList list_lines(List(Str) ls, Int i, KeyList l) {
 }
 
 KeyList list_line(List(Str) f, Str tag, KeyList l) {
-    if (tag == "w") { return KeyList {.w = secret_bytes(hex_field(f, 1)), .salt = l.salt, .via = l.via, .mine = l.mine, .peer_l = l.peer_l, .peer_w = l.peer_w, .keys = l.keys, .sk = l.sk, .peer_pk = l.peer_pk, .fill = l.fill}; }
-    if (tag == "salt") { return KeyList {.w = l.w, .salt = hex_field(f, 1), .via = l.via, .mine = l.mine, .peer_l = l.peer_l, .peer_w = l.peer_w, .keys = l.keys, .sk = l.sk, .peer_pk = l.peer_pk, .fill = l.fill}; }
-    if (tag == "via") { return KeyList {.w = l.w, .salt = l.salt, .via = hex_field(f, 1), .mine = l.mine, .peer_l = l.peer_l, .peer_w = l.peer_w, .keys = l.keys, .sk = l.sk, .peer_pk = l.peer_pk, .fill = l.fill}; }
+    if (tag == "w") { return list_with_w(l, secret_bytes(hex_field(f, 1))); }
+    if (tag == "salt") { return key_list_of(l.w, hex_field(f, 1), l.via, l.mine, l.peer_l, l.peer_w, l.keys, l.sk, l.peer_pk, l.fill, l.ka, l.kb, l.wfor); }
+    if (tag == "via") { return list_with_via(l, hex_field(f, 1)); }
     if (tag == "mine" && f.len() == 2) { return list_with_mine(l, f[1]); }
     if (tag == "fill" && f.len() == 2 && (f[1] == "keys" || f[1] == "any")) { return list_with_fill(l, f[1]); }
     if (tag == "peer") { return list_with_peer(l, secret_bytes(hex_field(f, 1)), secret_bytes(hex_field(f, 2))); }
-    if (tag == "slot") { return KeyList {.w = l.w, .salt = l.salt, .via = l.via, .mine = l.mine, .peer_l = l.peer_l, .peer_w = l.peer_w, .keys = l.keys, .sk = secret_bytes(hex_field(f, 1)), .peer_pk = l.peer_pk, .fill = l.fill}; }
-    if (tag == "peerpk") { return KeyList {.w = l.w, .salt = l.salt, .via = l.via, .mine = l.mine, .peer_l = l.peer_l, .peer_w = l.peer_w, .keys = l.keys, .sk = l.sk, .peer_pk = hex_field(f, 1), .fill = l.fill}; }
+    if (tag == "slot") { return key_list_of(l.w, l.salt, l.via, l.mine, l.peer_l, l.peer_w, l.keys, secret_bytes(hex_field(f, 1)), l.peer_pk, l.fill, l.ka, l.kb, l.wfor); }
+    if (tag == "peerpk") { return key_list_of(l.w, l.salt, l.via, l.mine, l.peer_l, l.peer_w, l.keys, l.sk, hex_field(f, 1), l.fill, l.ka, l.kb, l.wfor); }
+    if (tag == "outer") { return list_with_outer(l, secret_bytes(hex_field(f, 1)), secret_bytes(hex_field(f, 2))); }
+    if (tag == "wfor") { return list_with_wfor(l, hex_field(f, 1)); }
     if (tag == "key" && f.len() == 5 && hexy(f[1]) && hexy(f[2]) && hexy(f[3]) && hexy(f[4])) {
         SecKey k = SecKey {.name = http_text(cose_hex_decode(f[1]), 0, str_len(f[1]) / 2), .cred_id = cose_hex_decode(f[2]), .cred_point = cose_hex_decode(f[3]), .sealed = cose_hex_decode(f[4])};
-        return KeyList {.w = l.w, .salt = l.salt, .via = l.via, .mine = l.mine, .peer_l = l.peer_l, .peer_w = l.peer_w, .keys = l.keys.concat([k]), .sk = l.sk, .peer_pk = l.peer_pk, .fill = l.fill};
+        return key_list_of(l.w, l.salt, l.via, l.mine, l.peer_l, l.peer_w, l.keys.concat([k]), l.sk, l.peer_pk, l.fill, l.ka, l.kb, l.wfor);
     }
     return l;
 }
@@ -493,10 +601,10 @@ pub List(Int) seal_hdr(List(Secret(UInt(8))) unlock_k, List(Secret(UInt(8))) l) 
     return iv.concat(reveal(aes_gcmg_seal(list_key_of(unlock_k), iv, l, hdr_aad())));
 }
 
-// L from a profile file, when `unlock_k` opens its header.
+// L from a profile file (either format), when `unlock_k` opens its header.
 @requires(declassify)
 pub Option(List(Secret(UInt(8)))) open_hdr(List(Secret(UInt(8))) unlock_k, List(Int) file) {
-    if (file.len() != profile_file_len() || unlock_k.len() != 32) { return None; }
+    if (file_format(file) == 0 || unlock_k.len() != 32) { return None; }
     return aes_gcmg_decrypt(list_key_of(unlock_k), file[0..12], file[12..hdr_len()], hdr_aad());
 }
 
@@ -511,13 +619,14 @@ pub List(Int) seal_list(List(Secret(UInt(8))) l, KeyList kl) {
 
 @requires(declassify)
 pub Option(KeyList) open_list(List(Secret(UInt(8))) l, List(Int) file) {
-    if (file.len() != profile_file_len() || l.len() != 32) { return None; }
+    if (file_format(file) == 0 || l.len() != 32) { return None; }
     Int s = hdr_len();
     Option(List(Secret(UInt(8)))) p = aes_gcmg_decrypt(l, file[s..s + 12], file[s + 12..s + list_len()], list_aad());
     return match p { None => None, Some(x) => Some(list_of_plain(reveal(x))) };
 }
 
-// blob_X wrapped under W: wblob_len() bytes.
+// blob_X wrapped under W: wblob_len() bytes (format 3's inner layer, format
+// 2's third part).
 @requires(declassify)
 pub List(Int) seal_wblob(List(Secret(UInt(8))) w, Str which, List(Int) blob) {
     if (w.len() != 32 || blob.len() != blob_len()) { return []; }
@@ -525,27 +634,81 @@ pub List(Int) seal_wblob(List(Secret(UInt(8))) w, Str which, List(Int) blob) {
     return iv.concat(reveal(aes_gcmg_seal(w, iv, secret_bytes(blob), bw_aad(which))));
 }
 
+// blob_X from a wblob under W; [] when W does not open it.
 @requires(declassify)
-pub List(Int) open_wblob(List(Secret(UInt(8))) w, Str which, List(Int) file) {
-    if (file.len() != profile_file_len() || w.len() != 32) { return []; }
-    Int s = hdr_len() + list_len();
-    Option(List(Secret(UInt(8)))) p = aes_gcmg_decrypt(w, file[s..s + 12], file[s + 12..s + wblob_len()], bw_aad(which));
+pub List(Int) open_inner(List(Secret(UInt(8))) w, Str which, List(Int) wb) {
+    if (wb.len() != wblob_len() || w.len() != 32) { return []; }
+    Option(List(Secret(UInt(8)))) p = aes_gcmg_decrypt(w, wb[0..12], wb[12..wb.len()], bw_aad(which));
     return match p { None => [], Some(x) => reveal(x) };
 }
 
-// A profile file's four parts.
-pub List(Int) hdr_part(List(Int) file) { return if (file.len() == profile_file_len()) { file[0..hdr_len()] } else { [] }; }
-pub List(Int) list_part(List(Int) file) { return if (file.len() == profile_file_len()) { file[hdr_len()..hdr_len() + list_len()] } else { [] }; }
-pub List(Int) wblob_part(List(Int) file) { return if (file.len() == profile_file_len()) { file[hdr_len() + list_len()..sealed_len()] } else { [] }; }
-pub List(Int) pslot_part(List(Int) file) { return if (file.len() == profile_file_len()) { file[sealed_len()..file.len()] } else { [] }; }
+// blob_X from a file of format 2 under W.
+@requires(declassify)
+pub List(Int) open_wblob(List(Secret(UInt(8))) w, Str which, List(Int) file) {
+    if (file_format(file) != 2) { return []; }
+    List(Int) b = open_inner(w, which, wblob_part(file));
+    return b;
+}
+
+// The outer layer's AAD: the file's name and a hash of the same file's
+// header and list, so that an outer layer opens only beside the header
+// and list it was sealed with.
+pub List(Int) outer_aad(Str which, List(Int) hdr_and_list) {
+    return utf8("symbolon v3 profile outer " + which + " ").concat(sha256_bytes(hdr_and_list));
+}
+
+// A wblob under file `which`'s outer key K, beside `hdr_and_list`:
+// owblob_len() bytes, or [].
+@requires(declassify)
+pub List(Int) seal_outer(List(Secret(UInt(8))) k, Str which, List(Int) hdr_and_list, List(Int) inner) {
+    if (k.len() != 32 || inner.len() != wblob_len() || hdr_and_list.len() != hdr_len() + list_len()) { return []; }
+    List(Int) iv = random_bytes(12);
+    return iv.concat(reveal(aes_gcmg_seal(k, iv, secret_bytes(inner), outer_aad(which, hdr_and_list))));
+}
+
+// The wblob under a format-3 file's outer layer, when K opens it.
+@requires(declassify)
+pub Option(List(Int)) open_outer(List(Secret(UInt(8))) k, Str which, List(Int) file) {
+    if (file_format(file) != 3 || k.len() != 32) { return None; }
+    Int s = hdr_len() + list_len();
+    Option(List(Secret(UInt(8)))) p = aes_gcmg_decrypt(k, file[s..s + 12], file[s + 12..s + owblob_len()], outer_aad(which, file[0..s]));
+    Option(List(Int)) out = match p { None => None, Some(x) => Some(reveal(x)) };
+    return out;
+}
+
+// A file's wblob: format 2's third part as it is, format 3's from under
+// its outer layer with the key `l` names for it; [] when it does not open.
+@requires(declassify)
+pub List(Int) inner_of(List(Int) file, Str which, KeyList l) {
+    if (file_format(file) == 2) { return wblob_part(file); }
+    Option(List(Int)) i = open_outer(outer_key(l, which), which, file);
+    List(Int) none = [];
+    List(Int) out = i else { none };
+    return out;
+}
+
+// A profile file's four parts (either format; the third is the wblob in
+// format 2 and its outer layer in format 3).
+pub List(Int) hdr_part(List(Int) file) { return if (file_format(file) != 0) { file[0..hdr_len()] } else { [] }; }
+pub List(Int) list_part(List(Int) file) { return if (file_format(file) != 0) { file[hdr_len()..hdr_len() + list_len()] } else { [] }; }
+pub List(Int) wblob_part(List(Int) file) { return if (file_format(file) != 0) { file[hdr_len() + list_len()..file.len() - pslot_len()] } else { [] }; }
+pub List(Int) pslot_part(List(Int) file) { return if (file_format(file) != 0) { file[file.len() - pslot_len()..file.len()] } else { [] }; }
 
 // A profile file written whole: a new file, synced, renamed over the old
 // one, the directory synced (where the file system can). Nothing else is
 // written: no trace of which file was written when (a test sees the order
-// by making the second write fail).
+// by making the second write fail). Format 3, except for the rewrite of a
+// format-2 file by an enrolment or a recovery on a device not yet moved
+// (put_profile).
 @requires(filesystem)
 pub Bool put_whole(Str dir, Str which, List(Int) bytes) {
     if (bytes.len() != profile_file_len()) { return false; }
+    Bool ok = put_file(dir, which, bytes);
+    return ok;
+}
+
+@requires(filesystem)
+Bool put_file(Str dir, Str which, List(Int) bytes) {
     Str f = profile_file(dir, which);
     Str tmp = f + ".new";
     Bool ok = filesystem.write_secret(tmp, bytes) && filesystem.sync(tmp) && filesystem.rename(tmp, f);
@@ -555,14 +718,19 @@ pub Bool put_whole(Str dir, Str which, List(Int) bytes) {
     return true;
 }
 
-// A profile file from its parts, written whole, its slot as it is now (a
-// rewrite of the real profile's blob: enroll, recover, the update).
+// A format-2 file from its parts, written whole, its slot as it is now: an
+// enrolment's or a recovery's rewrite of the real profile's blob on a
+// device whose files are both still of format 2 (profiles_state 2), as
+// format 2 wrote it. In format 3 those go through the common write
+// (device.resid write_real_blob).
 @requires(filesystem)
 pub Bool put_profile(Str dir, Str which, List(Int) hdr, List(Int) list, List(Int) wblob) {
+    if (profiles_state(dir) != 2) { return false; }
     if (hdr.len() != hdr_len() || list.len() != list_len() || wblob.len() != wblob_len()) { return false; }
     List(Int) sl = pslot_part(get_file(profile_file(dir, which)));
-    if (sl.len() != pslot_len()) { return false; }
-    Bool ok = put_whole(dir, which, hdr.concat(list).concat(wblob).concat(sl));
+    List(Int) bytes = hdr.concat(list).concat(wblob).concat(sl);
+    if (bytes.len() != v2_file_len()) { return false; }
+    Bool ok = put_file(dir, which, bytes);
     return ok;
 }
 
@@ -601,6 +769,38 @@ pub Option(List(Int)) open_pslot(List(Secret(UInt(8))) seed, List(Int) file) {
     return out;
 }
 
+// "wfor" (format 3): a W sealed to the real profile's slot key, 65 + 32 +
+// 16 bytes, under its own info.
+pub Int wfor_len() { return 65 + 32 + 16; }
+
+List(Int) wfor_info() { return utf8("symbolon v3 profile wfor"); }
+
+@requires(declassify)
+pub List(Int) seal_wfor(List(Int) pk, List(Secret(UInt(8))) w) {
+    if (pk.len() != 65 || w.len() != 32) { return []; }
+    List(Secret(UInt(8))) none = [];
+    HpkeSenderG(Secret(UInt(8))) s = hpkeg_setup_sender_full(slot_suite(), pk, wfor_info(), none, [], none, random_secret(32));
+    if (!s.ctx.ok) { return []; }
+    HpkeSealedG(Secret(UInt(8))) sealed = hpkeg_seal(s.ctx, [], w);
+    List(Int) out = s.enc.concat(reveal(sealed.ct));
+    return if (out.len() == wfor_len()) { out } else { [] };
+}
+
+// The W in `wfor`, opened with the slot key's seed; [] when it does not
+// open. When `wfor` is not one, a ciphertext of its size to the point
+// `fake_enc` is tried, so the work is the same.
+@requires(declassify)
+pub List(Secret(UInt(8))) open_wfor(List(Secret(UInt(8))) seed, List(Int) wfor, List(Int) fake_enc) {
+    List(Secret(UInt(8))) none = [];
+    List(Int) enc_pt = if (fake_enc.len() == 65) { fake_enc } else { slot_pub(random_secret(32)) };
+    List(Int) c = if (wfor.len() == wfor_len()) { wfor } else { enc_pt.concat(random_bytes(wfor_len() - 65)) };
+    List(Secret(UInt(8))) s = if (seed.len() == 32) { seed } else { random_secret(32) };
+    HpkeKeyPairG(Secret(UInt(8))) kp = hpkeg_derive_keypair(16, s);
+    Option(List(Secret(UInt(8)))) p = hpkeg_open_with(slot_suite(), c[0..65], kp.sk, wfor_info(), [], c[65..c.len()]);
+    List(Secret(UInt(8))) w = p else { none };
+    return if (w.len() == 32 && wfor.len() == wfor_len() && seed.len() == 32) { w } else { none };
+}
+
 // An empty slot's plaintext, and one carrying list `kl` for the profile
 // whose list key is `l`.
 pub List(Int) empty_update() { return zero_bytes(pslot_plain_len(), ListBuf()); }
@@ -615,7 +815,8 @@ pub List(Int) list_update(List(Secret(UInt(8))) l, KeyList kl) {
 // The list `x` (opened with L = `l` from `file`) as it reads with its
 // slot: the real profile's (it holds the other's L) as it is, whatever its
 // slot holds; the other's, the list its slot carries when the slot opens
-// and starts with its L.
+// and starts with its L (with the outer keys of its own file's list: they
+// are the file's, not the slot's to change).
 // Both profiles do the same work here, so that how long an unlock takes
 // does not say which PIN was entered (SPEC 14.2): the slot is opened and
 // what it holds read as a list, also for the real profile, which then
@@ -630,20 +831,25 @@ pub KeyList with_pending(List(Secret(UInt(8))) l, KeyList x, List(Int) file) {
     KeyList n = list_of_plain(if (full) { b[32..b.len()] } else { empty_update() });
     Bool carries = full && hex_encode(b[0..32]) == hex_encode(reveal(l));
     if (x.peer_l.len() == 32 || x.sk.len() != 32 || !carries) { return x; }
-    return n;
+    KeyList kept = list_with_outer(n, x.ka, x.kb);
+    return kept;
 }
 
-// A profile's file with all four parts sealed afresh: its header under
-// unlock key `k`, its list `kl` under its L, its blob under its W, and its
-// own slot empty. [] when a part does not seal (a list that does not fit).
+// A profile's file with all four parts sealed afresh (format 3): its
+// header under unlock key `k`, its list `kl` under its L, its blob under
+// its W inside the outer layer under its file's key from `kl`, and its own
+// slot empty. [] when a part does not seal (a list that does not fit, no
+// outer keys).
 @requires(declassify)
 pub List(Int) own_file(List(Secret(UInt(8))) k, List(Secret(UInt(8))) l, KeyList kl, List(Secret(UInt(8))) w, Str which, List(Int) blob) {
     List(Int) h = seal_hdr(k, l);
     List(Int) b = seal_list(l, kl);
     List(Int) wb = seal_wblob(w, which, blob);
+    if (h.len() != hdr_len() || b.len() != list_len() || wb.len() != wblob_len()) { return []; }
+    List(Int) ob = seal_outer(outer_key(kl, which), which, h.concat(b), wb);
     List(Int) sl = seal_pslot(slot_pub(kl.sk), empty_update());
-    if (h.len() != hdr_len() || b.len() != list_len() || wb.len() != wblob_len() || sl.len() != pslot_len()) { return []; }
-    return h.concat(b).concat(wb).concat(sl);
+    if (ob.len() != owblob_len() || sl.len() != pslot_len()) { return []; }
+    return h.concat(b).concat(ob).concat(sl);
 }
 
 // The slot a change writes into the other profile's file. Under the real
@@ -660,30 +866,113 @@ pub List(Int) peer_slot(KeyList own, Option(KeyList) next) {
     return s;
 }
 
-// A change made by the profile in file `own`: both files written whole, a
-// then b, the own one as `own_bytes` (own_file), the other with its slot
-// replaced by `slot` (peer_slot) and its other parts as they are.
+// The other file `of` (file `ow`) as a change writes it: its header and
+// list as they are; its outer layer sealed afresh, under the key list `kl`
+// names for it, over its wblob, or, when `nw` is a key, over its blob
+// opened under `old_w` and wrapped again under `nw` (the real profile
+// renewing the duress profile's W); `slot` last. A decoy file (`live`
+// false and its outer layer does not open) gets random bytes there
+// instead. [] when a live file's outer layer, or its blob under `old_w`,
+// does not open. The same work is done whichever it is: the blob opened
+// and wrapped again under random keys when W stays.
+@requires(declassify)
+pub List(Int) other_bytes(List(Int) of, Str ow, KeyList kl, Bool live, List(Secret(UInt(8))) old_w, List(Secret(UInt(8))) nw, List(Int) slot) {
+    if (file_format(of) != 3 || slot.len() != pslot_len()) { return []; }
+    Option(List(Int)) oi = open_outer(outer_key(kl, ow), ow, of);
+    Bool opened = match oi { None => false, Some(_) => true };
+    List(Int) inner0 = oi else { random_bytes(wblob_len()) };
+    Bool rot = nw.len() == 32;
+    List(Int) blob = open_inner(if (rot) { old_w } else { random_secret(32) }, ow, inner0);
+    List(Int) ni = seal_wblob(if (rot) { nw } else { random_secret(32) }, ow, if (blob.len() == blob_len()) { blob } else { random_bytes(blob_len()) });
+    if (live && (!opened || (rot && blob.len() != blob_len()))) { return []; }
+    List(Int) inner1 = if (rot) { ni } else { inner0 };
+    List(Int) hl = of[0..hdr_len() + list_len()];
+    List(Int) outer = seal_outer(if (opened) { outer_key(kl, ow) } else { random_secret(32) }, ow, hl, inner1);
+    List(Int) ob = if (opened) { outer } else { random_bytes(owblob_len()) };
+    if (ob.len() != owblob_len()) { return []; }
+    return hl.concat(ob).concat(slot);
+}
+
+// Both files written whole, a then b: file `own` as `own_bytes`, the other
+// as `other`.
 @requires(filesystem)
-pub Bool commit_change(Str dir, Str own, List(Int) own_bytes, List(Int) slot) {
-    Str other = if (own == "a") { "b" } else { "a" };
-    List(Int) of = get_file(profile_file(dir, other));
-    if (own_bytes.len() != profile_file_len() || of.len() != profile_file_len() || slot.len() != pslot_len()) { return false; }
-    List(Int) ob = of[0..sealed_len()].concat(slot);
-    Bool ok = put_whole(dir, "a", if (own == "a") { own_bytes } else { ob }) && put_whole(dir, "b", if (own == "a") { ob } else { own_bytes });
+pub Bool commit_change(Str dir, Str own, List(Int) own_bytes, List(Int) other) {
+    if (own_bytes.len() != profile_file_len() || other.len() != profile_file_len()) { return false; }
+    Bool ok = put_whole(dir, "a", if (own == "a") { own_bytes } else { other }) && put_whole(dir, "b", if (own == "a") { other } else { own_bytes });
     return ok;
 }
 
-// The writes of a key or PIN change under the PIN whose profile list is
-// `o`: its file sealed afresh with list `nl`, header under unlock key `k`,
-// blob `blob` (blob_X, under the unlock key) under W `w`; in the other
-// file the slot, carrying under the real PIN the duress profile's list
-// `next` (duress_list; None without a duress PIN), and nothing under the
-// duress PIN. False when the list does not fit or a file is not written.
+// The W the duress profile's blob is under, as the real profile (list
+// o.list) finds it: the one sealed to its slot key in the duress list
+// (`dl`, wfor: the duress profile renewed it), else the duress list's own
+// "w" (no key there), else its own list's peer_w; whichever first opens
+// the duress profile's wblob (peeled with the outer key `dl` names, its
+// own file's), and peer_w when none does. [] under the duress PIN and
+// without a duress PIN (`dl` None). The same work is done whichever it is
+// (SPEC 14.2): the slot key's opening of a wfor-sized ciphertext and three
+// tries at the wblob.
+@requires(filesystem, declassify)
+pub List(Secret(UInt(8))) peer_w_now(Str dir, OwnList o, Option(KeyList) dl) {
+    KeyList ol = o.list;
+    Bool real = ol.peer_l.len() == 32 && match dl { None => false, Some(_) => true };
+    KeyList x = dl else { ol };
+    Str ow = other_of(o.which);
+    List(Int) of = get_file(profile_file(dir, ow));
+    List(Int) i0 = inner_of(of, ow, x);
+    List(Int) inner = if (i0.len() == wblob_len()) { i0 } else { random_bytes(wblob_len()) };
+    List(Secret(UInt(8))) c1 = open_wfor(ol.sk, if (real) { x.wfor } else { [] }, ol.peer_pk);
+    List(Secret(UInt(8))) c2 = if (real) { x.w } else { [] };
+    List(Secret(UInt(8))) c3 = ol.peer_w;
+    Bool o1 = opens_inner(c1, ow, inner);
+    Bool o2 = opens_inner(c2, ow, inner);
+    Bool o3 = opens_inner(c3, ow, inner);
+    List(Secret(UInt(8))) none = [];
+    if (!real) { return none; }
+    return if (o1) { c1 } else { if (o2) { c2 } else { c3 } };
+}
+
+// Whether W opens the wblob (a random key is tried when W is none).
+@requires(declassify)
+Bool opens_inner(List(Secret(UInt(8))) w, Str which, List(Int) inner) {
+    Bool ok = open_inner(if (w.len() == 32) { w } else { random_secret(32) }, which, inner).len() == blob_len();
+    return ok && w.len() == 32;
+}
+
+// The writes of a key or PIN change (format 3) under the PIN whose profile
+// is `o`: its file sealed afresh with list `nl` (its wfor, when `wf` is a
+// key, `wf` sealed to the real profile's slot key: the duress profile's
+// new W), header under unlock key `k`, blob `blob` (blob_X, under the
+// unlock key) under W `w`; in the other file the outer layer sealed afresh
+// (its W renewed from `old_dw` to `new_dw` when that is a key: the real
+// profile's own first key), the header and list as they are, and the slot,
+// carrying under the real PIN the duress profile's list `next` (None
+// without a duress PIN), and nothing under the duress PIN. One HPKE seal
+// is made at every change, a wfor or not. False when the list does not
+// fit, a file does not seal, or a file is not written.
+@requires(filesystem, declassify)
+pub Bool write_change_w(Str dir, OwnList o, KeyList nl, List(Secret(UInt(8))) k, List(Secret(UInt(8))) w, List(Int) blob, Option(KeyList) next,
+                        List(Secret(UInt(8))) old_dw, List(Secret(UInt(8))) new_dw, List(Secret(UInt(8))) wf) {
+    if (o.which == "" || profiles_state(dir) != 3) { return false; }
+    List(Int) sealed = seal_wfor(nl.peer_pk, if (wf.len() == 32) { wf } else { random_secret(32) });
+    KeyList nl2 = if (wf.len() == 32) { list_with_wfor(nl, sealed) } else { nl };
+    List(Int) mine = own_file(k, o.l, nl2, w, o.which, blob);
+    if (mine.len() != profile_file_len()) { return false; }
+    Str ow = other_of(o.which);
+    Bool live = o.list.peer_l.len() != 32 || match next { None => false, Some(_) => true };
+    List(Int) ob = other_bytes(get_file(profile_file(dir, ow)), ow, o.list, live, old_dw, new_dw, peer_slot(nl2, next));
+    Bool ok = commit_change(dir, o.which, mine, ob);
+    return ok;
+}
+
+// A change that renews no W (a PIN change, a fill policy, a key removed or
+// added past the first): the real profile's peer_w as it finds it now
+// (peer_w_now), the rest as write_change_w.
 @requires(filesystem, declassify)
 pub Bool write_change(Str dir, OwnList o, KeyList nl, List(Secret(UInt(8))) k, List(Secret(UInt(8))) w, List(Int) blob, Option(KeyList) next) {
-    List(Int) mine = own_file(k, o.l, nl, w, o.which, blob);
-    if (mine.len() != profile_file_len()) { return false; }
-    Bool ok = commit_change(dir, o.which, mine, peer_slot(nl, next));
+    List(Secret(UInt(8))) dw = peer_w_now(dir, o, next);
+    KeyList n = if (dw.len() == 32) { list_with_peer(nl, nl.peer_l, dw) } else { nl };
+    List(Secret(UInt(8))) none = [];
+    Bool ok = write_change_w(dir, o, n, k, w, blob, next, dw, none, none);
     return ok;
 }
 
@@ -699,21 +988,21 @@ pub Option(KeyList) duress_list(Str dir, OwnList o) {
     if (o.which == "") { return None; }
     Bool real = ol.peer_l.len() == 32;
     List(Secret(UInt(8))) lk = if (real) { ol.peer_l } else { random_secret(32) };
-    List(Int) f = get_file(profile_file(dir, if (o.which == "a") { "b" } else { "a" }));
+    List(Int) f = get_file(profile_file(dir, other_of(o.which)));
     Option(KeyList) l = open_list(lk, f);
-    KeyList dummy = KeyList {.w = [], .salt = [], .via = [], .mine = "", .peer_l = [], .peer_w = [], .keys = [], .sk = random_secret(32), .peer_pk = [], .fill = ""};
+    KeyList dummy = key_list_of([], [], [], "", [], [], [], random_secret(32), [], "", [], [], []);
     KeyList x = l else { dummy };
     KeyList y = with_pending(lk, x, f);
     Option(KeyList) out = match l { None => None, Some(_) => if (real) { Some(y) } else { None } };
     return out;
 }
 
-// A new device's two files (device new, the update to format 2): the
-// other one first, then profile_a, whose presence marks format 2.
+// A new device's two files (device new, the update): the other one first,
+// then profile_a.
 @requires(filesystem)
-pub Bool put_new_pair(Str dir, Str rw, List(Int) real_bytes, List(Int) other_bytes) {
-    List(Int) fa = if (rw == "a") { real_bytes } else { other_bytes };
-    List(Int) fb = if (rw == "a") { other_bytes } else { real_bytes };
+pub Bool put_new_pair(Str dir, Str rw, List(Int) real_bytes, List(Int) other_b) {
+    List(Int) fa = if (rw == "a") { real_bytes } else { other_b };
+    List(Int) fb = if (rw == "a") { other_b } else { real_bytes };
     Bool ok = put_whole(dir, "b", fb) && put_whole(dir, "a", fa);
     return ok;
 }
@@ -728,7 +1017,9 @@ pub List(Int) decoy_file(List(Int) peer_pk) {
 }
 
 // The profile a PIN's unlock key opens: which file, its L and its list
-// (which is "" when neither opens). Both headers are always tried.
+// (which is "" when neither opens). Both headers are always tried. On a
+// device whose record names format 3 and whose files are not all in it
+// (profiles_state -2), none opens.
 pub type OwnList = { Str which; List(Secret(UInt(8))) l; KeyList list; };
 
 pub OwnList no_own() { return OwnList {.which = "", .l = [], .list = no_list()}; }
@@ -743,6 +1034,7 @@ pub OwnList open_own(Str dir, List(Secret(UInt(8))) unlock_k) {
         Some(l) => own_in("a", l, fa),
         None => match lb { Some(l) => own_in("b", l, fb), None => no_own() }
     };
+    if (profiles_state(dir) == -2) { return no_own(); }
     return o;
 }
 
@@ -751,6 +1043,16 @@ OwnList own_in(Str which, List(Secret(UInt(8))) l, List(Int) file) {
     Option(KeyList) kl = open_list(l, file);
     OwnList o = match kl { None => no_own(), Some(x) => OwnList {.which = which, .l = l, .list = with_pending(l, x, file)} };
     return o;
+}
+
+// The opened profile's blob_X under W: format 2's from its third part,
+// format 3's from under its outer layer; [] when it does not open.
+@requires(filesystem, declassify)
+pub List(Int) own_blob(Str dir, OwnList o, List(Secret(UInt(8))) w) {
+    if (o.which == "") { return []; }
+    List(Int) f = get_file(profile_file(dir, o.which));
+    List(Int) b = open_inner(w, o.which, inner_of(f, o.which, o.list));
+    return b;
 }
 
 // W from a list: the list's own when no key is enrolled; else from a touch

@@ -984,10 +984,10 @@ Int joined(Str dir, DeviceConfig c, Unlocked u, Str pin, CgConfig ncfg, EnrollSe
     if (!kept) { return dfail("cannot keep the new share"); }
     List(Secret(UInt(8))) k = u.ukey;
     List(Secret(UInt(8))) rp = encode_real(real) else { [] };
-    // Which file held the real profile: the one this key opens.
-    Bool a_real = unlock(k, read_blob(dir, "a", u.wrap), []).kind == 1;
     List(Int) blob = seal_blob(k, random_bytes(12), rp);
-    Bool ok = write_blob(dir, if (a_real) { "a" } else { "b" }, blob, u.wrap)
+    // The real profile's file sealed afresh, written as every change
+    // writes both files (device.resid write_real_blob, SPEC 14.2).
+    Bool ok = write_real_blob(dir, u, blob)
         && send_duress_key(dir, mail_ep(dir, c, u), Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk}, cos_remote(vh))
         && save_config(dir, with_log(c, eps_of(vh.head.policy.witnesses, 0, []), c.log_id, cur.next, c.peers));
     if (!ok) { return dfail("cannot store the enrollment"); }

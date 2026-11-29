@@ -1,0 +1,244 @@
+// The move of a device's profile files to format 3 (SPEC 9.4; D7-2), the
+// last step of `device security-update` (secupdate.resid), which has both
+// PINs: the PIN first (it opened `u`), then the duress PIN or an empty
+// line. Under the duress PIN the update is refused before this, as every
+// step of it is.
+//
+// Format 3 (fidokey.resid) wraps each file's wblob in an outer layer under
+// a key of its file's own (K_a, K_b), held by both profiles, so that every
+// change writes both files in one pattern under either PIN and a
+// profile's W can be renewed when its list gets its first security key.
+// The move:
+//   - opens both profiles' lists (the duress one with the duress PIN, on
+//     the unlock key the real profile's list names for it: on a TPM no
+//     wrong-key try, so no lockout count, and the unlock order is as it
+//     was) and both blobs (the duress one under the W the real profile
+//     holds for it, checked against the duress profile);
+//   - makes new K_a and K_b, and both W new only when every security key
+//     enrolled in either list was touched now (each entry is sealed again
+//     to its new W), else neither, with a warning (owner's decision): a
+//     copy of the files from before the first key then still opens what
+//     they hold, until the keys are removed and enrolled again;
+//   - builds both files in memory, each with its pending list taken in
+//     and its slot empty, and checks each against its PIN's unlock key;
+//   - writes each whole (a new file, synced, renamed, the directory
+//     synced), the duress profile's first, then the record ("keys-v3")
+//     last.
+// Cut short, both PINs still open (each file is read in its own format),
+// no change is made but this update (profiles_state -1), and running it
+// again finishes it: the duress list carries its W sealed to the real
+// profile's slot key (wfor), so that the real profile finds it again even
+// when only the duress file was written. Nothing else changes: no unlock
+// key, handle, authValue or unlock order, no Argon2id parameter (an
+// unprotected device still on the legacy ones moves after this, in
+// finish_kdf_update, through the common write).
+
+import "../duress/duress.resid";
+import "state.resid";
+import "common.resid";
+import "device.resid";
+import "fidokey.resid";
+import "crypto.resid";
+import "word.resid";
+
+// A security key's hmac-secret output, as a touch of it gave it.
+pub type Touched = { List(Int) cred_id; List(Secret(UInt(8))) out; };
+
+// Both profiles opened for the move: the real one's list (r), the duress
+// one's (d: no_own() without a duress PIN) and the unlock key that opened
+// it.
+pub type Mig3 = { OwnList r; OwnList d; List(Secret(UInt(8))) kd; Bool has; };
+
+// The move, its touches asked of the security keys present (one for each
+// credential enrolled in either list, in turn).
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Result(Int, Str) to_format3(Str dir, DeviceConfig c, Unlocked u, Str dpin, Bool dropped) {
+    Result(Mig3, Str) rm = mig3_open(dir, c, u, dpin, dropped);
+    return match rm {
+        Err(m) => Err(m),
+        Ok(m) => mig3_finish(dir, m, u, touch_every(mig3_creds(m), m.r.list.salt, 0, ListBuf()))
+    };
+}
+
+// The move with the touches given (tests: no security key answers there).
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Result(Int, Str) to_format3_with(Str dir, DeviceConfig c, Unlocked u, Str dpin, Bool dropped, List(Touched) ts) {
+    Result(Mig3, Str) rm = mig3_open(dir, c, u, dpin, dropped);
+    return match rm {
+        Err(m) => Err(m),
+        Ok(m) => mig3_finish(dir, m, u, ts)
+    };
+}
+
+@requires(filesystem, declassify, provision)
+Result(Int, Str) mig3_finish(Str dir, Mig3 m, Unlocked u, List(Touched) ts) {
+    Result(Int, Str) r = mig3_write(dir, m, u, ts);
+    return match r {
+        Err(e) => Err(e),
+        Ok(n) => mig3_done(dir, n, mig3_creds(m).len())
+    };
+}
+
+@requires(filesystem)
+Result(Int, Str) mig3_done(Str dir, Int renewed, Int creds) {
+    if (!record_whole(dir, "transport-v2 duress-transport keys-v2 keys-v3\n")) { return Err("cannot record the update (the profile files are written: run the update again)"); }
+    if (renewed == 1) {
+        println("security update: the profiles are in format 3, each under a new wrap key");
+    } else {
+        println("security update: the profiles are in format 3");
+        println(f"security update: warning: not every security key was touched ({creds} enrolled), so each profile keeps its wrap key: a copy of this device's files from before its first security key still opens what they hold. To renew the wrap keys, remove this device's security keys and enrol them again.");
+    }
+    return Ok(0);
+}
+
+// Both lists, opened with both PINs. The duress PIN is asked of the
+// duress profile's own unlock key (the real list names which: `mine`), so
+// on a TPM a correct duress PIN costs no lockout count and a mistyped one
+// a single count (SPEC 9.1); on an unprotected device still moving off
+// the legacy Argon2id parameters, under both.
+@requires(filesystem, device, declassify, provision, network, environment)
+pub Result(Mig3, Str) mig3_open(Str dir, DeviceConfig c, Unlocked u, Str dpin, Bool dropped) {
+    if (u.kind != 1) { return Err("wrong PIN"); }
+    if (profiles_state(dir) == -2) { return Err(downgrade_refusal()); }
+    Bool has = str_len(dpin) > 0;
+    if (!has && !dropped && u.real.duress_hpke_pub.len() == 65) { return Err("this device has a duress PIN: give it second (it is kept)"); }
+    OwnList ro = open_own(dir, u.ukey);
+    KeyList rl = ro.list;
+    if (ro.which == "" || rl.peer_l.len() != 32) { return Err("the profile does not open again under the PIN; nothing changed"); }
+    Bool real_on_a = rl.mine == "a";
+    List(Secret(UInt(8))) none = [];
+    List(Secret(UInt(8))) k1 = if (has) { unlock_key_at(c, stretch(c, pin_bytes(dpin)), !real_on_a) } else { none };
+    OwnList o1 = if (k1.len() == 32) { open_own(dir, k1) } else { no_own() };
+    Bool again = has && o1.which == "" && kdf_dual(c);
+    List(Secret(UInt(8))) k2 = if (again) { unlock_key_at(c, seal_stretch(dir, c, pin_bytes(dpin)), !real_on_a) } else { k1 };
+    OwnList od = if (again && k2.len() == 32) { open_own(dir, k2) } else { o1 };
+    KeyList dl = od.list;
+    if (has && (od.which == "" || od.which == ro.which || dl.peer_l.len() == 32)) { return Err("that is not this device's duress PIN (an empty line if it has none); nothing changed"); }
+    return Ok(Mig3 {.r = ro, .d = if (has) { od } else { no_own() }, .kd = if (has) { k2 } else { none }, .has = has});
+}
+
+// Every credential in either list, once each (by credential ID).
+pub List(SecKey) mig3_creds(Mig3 m) {
+    KeyList dl = m.d.list;
+    KeyList rl = m.r.list;
+    List(SecKey) out = creds_union(dl.keys, 0, creds_union(rl.keys, 0, []));
+    return out;
+}
+
+List(SecKey) creds_union(List(SecKey) ks, Int i, List(SecKey) acc) {
+    if (i >= ks.len()) { return acc; }
+    Option(SecKey) have = key_with_cred(acc, ks[i].cred_id, 0);
+    Bool known = match have { None => false, Some(_) => true };
+    return creds_union(ks, i + 1, if (known) { acc } else { acc.concat([ks[i]]) });
+}
+
+Option(SecKey) key_with_cred(List(SecKey) ks, List(Int) id, Int i) {
+    if (i >= ks.len()) { return None; }
+    if (hex_encode(ks[i].cred_id) == hex_encode(id)) { return Some(ks[i]); }
+    return key_with_cred(ks, id, i + 1);
+}
+
+// One touch per credential, of whichever key holds it; a key not present
+// gives none.
+@requires(network, environment, declassify, device)
+List(Touched) touch_every(List(SecKey) ks, List(Int) salt, Int i, ListBuf(Touched) acc) {
+    if (i >= ks.len()) { return acc.finish(); }
+    eprintln("device: to renew this device's wrap keys, touch the security key " + ks[i].name);
+    Touch t = touch_key([ks[i]], salt, random_bytes(32));
+    if (!t.ok) { eprintln("device: " + t.why); }
+    return touch_every(ks, salt, i + 1, if (t.ok) { acc.push(Touched {.cred_id = t.cred_id, .out = t.out}) } else { acc });
+}
+
+// The touch's output for credential `id`, or [].
+List(Secret(UInt(8))) out_for(List(Touched) ts, List(Int) id, Int i) {
+    List(Secret(UInt(8))) none = [];
+    if (i >= ts.len()) { return none; }
+    if (hex_encode(ts[i].cred_id) == hex_encode(id)) { return ts[i].out; }
+    return out_for(ts, id, i + 1);
+}
+
+// Whether every key of list `l` has a touch whose output opens its entry
+// to W `w` (through `via` for one enrolled before format 2).
+@requires(declassify)
+Bool all_open(KeyList l, List(Touched) ts, List(Secret(UInt(8))) w, Int i) {
+    if (i >= l.keys.len()) { return true; }
+    List(Secret(UInt(8))) got = list_w_for(l, l.keys[i].cred_id, out_for(ts, l.keys[i].cred_id, 0));
+    if (got.len() != 32 || hex_encode(reveal(got)) != hex_encode(reveal(w))) { return false; }
+    return all_open(l, ts, w, i + 1);
+}
+
+// The keys of a list, each sealed again to W `w` with its touch's output.
+@requires(declassify)
+List(SecKey) resealed(List(SecKey) ks, List(Touched) ts, List(Secret(UInt(8))) w, Int i, ListBuf(SecKey) acc) {
+    if (i >= ks.len()) { return acc.finish(); }
+    SecKey k = ks[i];
+    return resealed(ks, ts, w, i + 1, acc.push(key_entry(k.name, k.cred_id, k.cred_point, out_for(ts, k.cred_id, 0), w)));
+}
+
+// A list as format 3 has it: W `w` (in it when it has no key; its keys
+// sealed to it again, without `via`, when `renew`), the outer keys, the
+// other's W `pw` for the real list, `wfor`.
+@requires(declassify)
+KeyList list3(KeyList l, Bool renew, List(Touched) ts, List(Secret(UInt(8))) w, List(Secret(UInt(8))) ka, List(Secret(UInt(8))) kb, List(Secret(UInt(8))) pw, List(Int) wfor) {
+    List(SecKey) ks = if (renew) { resealed(l.keys, ts, w, 0, ListBuf()) } else { l.keys };
+    KeyList a = list_with_keys(l, ks, w);
+    KeyList b = if (renew || ks.len() == 0) { list_with_via(a, []) } else { list_with_via(a, l.via) };
+    KeyList c = list_with_wfor(list_with_outer(b, ka, kb), wfor);
+    KeyList d = if (l.peer_l.len() == 32) { list_with_peer(c, l.peer_l, pw) } else { c };
+    return d;
+}
+
+// The profile file `f` opens under unlock key `k` as a profile of `kind`
+// with W `w`: its list, its outer layer, its blob.
+@requires(declassify, provision)
+Bool file_opens(List(Int) f, Str which, List(Secret(UInt(8))) k, List(Secret(UInt(8))) w, Int kind) {
+    Option(List(Secret(UInt(8)))) l = open_hdr(k, f);
+    List(Secret(UInt(8))) none = [];
+    List(Secret(UInt(8))) lk = l else { none };
+    Option(KeyList) kl = open_list(lk, f);
+    KeyList x = kl else { no_list() };
+    List(Int) b = open_inner(w, which, inner_of(f, which, x));
+    return file_format(f) == 3 && x.ka.len() == 32 && b.len() == blob_len() && unlock(k, b, []).kind == kind;
+}
+
+// The files built, checked and written: 1 when both W are new, 0 when
+// neither is.
+@requires(filesystem, declassify, provision)
+Result(Int, Str) mig3_write(Str dir, Mig3 m, Unlocked u, List(Touched) ts) {
+    OwnList ro = m.r;
+    KeyList rl = ro.list;
+    Str rw = ro.which;
+    Str dw = other_of(rw);
+    List(Int) fr = get_file(profile_file(dir, rw));
+    List(Int) fd = get_file(profile_file(dir, dw));
+    // The real blob, under the real W: the list's own without a key, else
+    // the touched key's (u.wrap).
+    List(Secret(UInt(8))) wr = if (rl.keys.len() == 0) { rl.w } else { u.wrap };
+    List(Int) br = open_inner(wr, rw, inner_of(fr, rw, rl));
+    if (br.len() != blob_len() || unlock(u.ukey, br, []).kind != 1) { return Err("the profile does not open again under the PIN; nothing changed"); }
+    KeyList dl = m.d.list;
+    // The duress blob under the W the real profile finds for it (a wfor,
+    // the duress list's own, or peer_w), checked under the duress PIN.
+    List(Secret(UInt(8))) wd = if (m.has) { peer_w_now(dir, ro, Some(dl)) } else { rl.peer_w };
+    List(Int) bd = if (m.has) { open_inner(wd, dw, inner_of(fd, dw, dl)) } else { [] };
+    if (m.has && (bd.len() != blob_len() || unlock(m.kd, bd, []).kind != 2)) { return Err("the duress profile does not open again; nothing changed"); }
+    // Both W renewed only when every key of either list was touched.
+    Bool renew = all_open(rl, ts, wr, 0) && (!m.has || all_open(dl, ts, wd, 0));
+    List(Secret(UInt(8))) wr2 = if (renew) { random_secret(32) } else { wr };
+    List(Secret(UInt(8))) wd2 = if (renew && m.has) { random_secret(32) } else { wd };
+    List(Secret(UInt(8))) ka = random_secret(32);
+    List(Secret(UInt(8))) kb = random_secret(32);
+    KeyList rl3 = list3(rl, renew, ts, wr2, ka, kb, if (m.has) { wd2 } else { rl.peer_w }, []);
+    List(Int) rf = own_file(u.ukey, ro.l, rl3, wr2, rw, br);
+    if (rf.len() != profile_file_len()) { return Err("too many security keys for one list; remove one first"); }
+    // The duress list with its W sealed to the real profile's slot key, so
+    // that a run cut short after its file is written finds it again.
+    KeyList dl3 = list3(dl, renew, ts, wd2, ka, kb, [], seal_wfor(slot_pub(rl.sk), wd2));
+    List(Int) df = if (m.has) { own_file(m.kd, m.d.l, dl3, wd2, dw, bd) } else { decoy_file(rl.peer_pk) };
+    if (df.len() != profile_file_len()) { return Err("too many security keys for one list; remove one first"); }
+    if (!file_opens(rf, rw, u.ukey, wr2, 1) || (m.has && !file_opens(df, dw, m.kd, wd2, 2))) { return Err("the new profile files do not open; nothing changed"); }
+    // The duress profile's file first (see above), then the real one's.
+    if (!put_whole(dir, dw, df)) { return Err("cannot write the profile files; nothing changed"); }
+    if (!put_whole(dir, rw, rf)) { return Err("cannot write the profile files (one is written: run the update again)"); }
+    return Ok(if (renew) { 1 } else { 0 });
+}

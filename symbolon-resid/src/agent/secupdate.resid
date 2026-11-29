@@ -39,6 +39,7 @@ import "device.resid";
 import "fidokey.resid";
 import "duresscli.resid";
 import "enroll.resid";
+import "format3.resid";
 import "migrate.resid";
 import "orgcore.resid";
 import "sharecli.resid";
@@ -72,6 +73,8 @@ pub Int update_then_refresh(Str dir, DeviceConfig c, Str pin, Str dpin, Str prim
 // legacy Argon2id parameters (finish_kdf_update).
 @requires(filesystem, network, device, declassify, clock, provision, environment)
 pub Int update_with(Str dir, DeviceConfig c, Str pin, Str dpin) {
+    // Files older than the record: nothing opens them, under any PIN.
+    if (profiles_state(dir) == -2) { return dfail(downgrade_refusal()); }
     Bool keys_due = security_update_due(dir);
     if (!keys_due && !kdf_update_due(dir)) { println("security update: done already"); return 0; }
     if (keys_due) {
@@ -350,9 +353,10 @@ Option(Party) party_in(List(Party) ps, List(Int) id, Int i) {
 //     longer moves with the PIN), which unlock key is the real one becomes
 //     random in the configuration, and both unlock keys move to a random
 //     pair of handles (place_unlock_keys), so the handles no longer say.
-// The old files are removed. Each step can run again. Last, on a TPM, the
+// The old files are removed. Each step can run again. Then, on a TPM, the
 // unlock order (order_update), which a device whose profiles are in format
-// 2 already (keys-v2 recorded) runs alone.
+// 2 already (keys-v2 recorded) runs alone; last, format 3 (to_format3,
+// format3.resid), which a device with its order runs alone.
 @requires(filesystem, network, device, declassify, clock, provision, environment)
 Int keys_update(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped) {
     if (keys_update_done(dir)) { Int o = order_then_done(dir, c0, u, dpin, dropped); return o; }
@@ -376,7 +380,7 @@ Int keys_update(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped) {
     _ = filesystem.remove(dir + "/blob_b.k");
     _ = filesystem.remove(dir + "/security-keys");
     _ = filesystem.remove(dir + "/security-keys.view");
-    if (!security_update_done(dir)) { return dfail("cannot record the update"); }
+    if (!keys_v2_record(dir)) { return dfail("cannot record the update"); }
     println("security update: each profile has its own sealed list of security keys");
     Int o = order_then_done(dir, c3, u, dpin, dropped);
     return o;
@@ -388,6 +392,12 @@ Int order_then_done(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped
     DeviceConfig c = oc else { c0 };
     Result(Int, Str) r = order_update(dir, c, u, dpin, dropped);
     if (match r { Err(_) => true, Ok(_) => false }) { return dfail(match r { Err(m) => m, Ok(_) => "" }); }
+    // Then the profiles to format 3 (format3.resid), with the order in
+    // place: the duress PIN is asked of its own unlock key alone.
+    if (!keys_v3_done(dir)) {
+        Result(Int, Str) f = to_format3(dir, c, u, dpin, dropped);
+        if (match f { Err(_) => true, Ok(_) => false }) { return dfail(match f { Err(m) => m, Ok(_) => "" }); }
+    }
     println("security update: done");
     return 0;
 }
@@ -450,15 +460,19 @@ pub Result(Int, Str) to_format2(Str dir, DeviceConfig c, Unlocked u, Str dpin, B
     List(Secret(UInt(8))) ld = random_secret(32);
     List(Secret(UInt(8))) sr = random_secret(32);
     List(Secret(UInt(8))) sd = random_secret(32);
+    List(Secret(UInt(8))) ka = random_secret(32);
+    List(Secret(UInt(8))) kb = random_secret(32);
     List(Secret(UInt(8))) none = [];
-    KeyList rl = KeyList {.w = if (keyed) { none } else { wr }, .salt = salt, .via = [], .mine = if (real_on_a) { "a" } else { "b" }, .peer_l = ld, .peer_w = wd, .keys = ks.keys,
-                          .sk = sr, .peer_pk = slot_pub(sd), .fill = ""};
-    KeyList dl = KeyList {.w = if (keyed) { none } else { wd }, .salt = salt, .via = if (keyed) { seal_via(wd, u.wrap) } else { [] }, .mine = if (real_on_a) { "b" } else { "a" },
-                          .peer_l = none, .peer_w = none, .keys = ks.keys, .sk = sd, .peer_pk = slot_pub(sr), .fill = ""};
+    KeyList rl = key_list_of(if (keyed) { none } else { wr }, salt, [], if (real_on_a) { "a" } else { "b" }, ld, wd, ks.keys, sr, slot_pub(sd), "", ka, kb, []);
+    KeyList dl = key_list_of(if (keyed) { none } else { wd }, salt, if (keyed) { seal_via(wd, u.wrap) } else { [] }, if (real_on_a) { "b" } else { "a" },
+                             none, none, ks.keys, sd, slot_pub(sr), "", ka, kb, []);
     List(Int) rf = own_file(u.ukey, lr, rl, wr, rw, rb);
     if (rf.len() == 0) { return Err("too many security keys for one list; remove one first"); }
     List(Int) df = if (has) { own_file(kd, ld, dl, wd, dw, db) } else { decoy_file(rl.peer_pk) };
-    // The other first: profile_a marks format 2.
+    // The other first: profile_a marks format 2 or later. The files are
+    // written in format 3 already (both lists hold the outer keys); the
+    // update's last step (to_format3) seals them again with new outer keys
+    // and records format 3.
     return if (put_new_pair(dir, rw, rf, df)) { Ok(0) } else { Err("cannot write the profile files") };
 }
 

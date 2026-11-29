@@ -68,7 +68,7 @@ Unlocked touched(Str dir, DeviceConfig c, Str pin, Int n) {
     KeyList l = o.list;
     List(Secret(UInt(8))) none = [];
     List(Secret(UInt(8))) w = if (l.keys.len() == 0) { l.w } else { if (n == 0) { none } else { list_w_for(l, cred_of(n), out_of(n)) } };
-    return with_ukey(with_wrap(with_stretched(unlock(f.k, read_blob(dir, o.which, w), []), st), w), f.k);
+    return with_ukey(with_wrap(with_stretched(unlock(f.k, own_blob(dir, o, w), []), st), w), f.k);
 }
 
 // key add's writes, with key `n` (its touches past), under `pin` with key `t` touched.
@@ -100,15 +100,16 @@ Str file_of(Str dir, DeviceConfig c, Str pin) {
     return hex_encode(get_file(profile_file(dir, o.which)));
 }
 
-// The sealed parts (header, list, blob) of the file of the profile PIN
-// `pin` opens: all but its update slot, which a change under the other PIN
-// writes.
+// The sealed parts of the file of the profile PIN `pin` opens: its header
+// and list, which a change under the other PIN copies, and its wblob from
+// under the outer layer, which a change under the other PIN seals afresh
+// (and renews only at the real profile's first key, SPEC 9.4).
 @requires(filesystem, device, declassify, provision, network, environment)
 Str sealed_of(Str dir, DeviceConfig c, Str pin) {
     Found f = find_own(dir, c, stretch(c, pin_bytes(pin)), true);
     OwnList o = f.o;
     List(Int) b = get_file(profile_file(dir, o.which));
-    return if (b.len() == profile_file_len()) { hex_encode(b[0..sealed_len()]) } else { "" };
+    return if (b.len() == profile_file_len()) { hex_encode(b[0..hdr_len() + list_len()]) + hex_encode(inner_of(b, o.which, o.list)) } else { "" };
 }
 
 // Which files a device directory has, with their sizes.
@@ -214,7 +215,7 @@ test "a key added under the duress PIN is asked for at the next duress unlock, o
     List(Secret(UInt(8))) wd = list_w_for(od.list, cred_of(6), out_of(6));
     expect(wd.len()).toEqual(32);
     Str rw = if (od.which == "a") { "b" } else { "a" };
-    expect(read_blob(dir, rw, wd).len()).toEqual(0);
+    expect(open_inner(wd, rw, inner_of(get_file(profile_file(dir, rw)), rw, od.list)).len()).toEqual(0);
     // Removed under the duress PIN (with its touch): not asked for any more.
     expect(remove_key(dir, c, "22222222", 6, "coerced")).toEqual(0);
     expect(unlock_dir(dir, c, "22222222").kind).toEqual(2);
@@ -337,7 +338,7 @@ Unlocked touched_long(Str dir, DeviceConfig c, Str pin, Int n) {
     KeyList l = o.list;
     List(Secret(UInt(8))) none = [];
     List(Secret(UInt(8))) w = if (l.keys.len() == 0) { l.w } else { if (n == 0) { none } else { list_w_for(l, long_cred(n), out_of(n)) } };
-    return with_ukey(with_wrap(with_stretched(unlock(f.k, read_blob(dir, o.which, w), []), st), w), f.k);
+    return with_ukey(with_wrap(with_stretched(unlock(f.k, own_blob(dir, o, w), []), st), w), f.k);
 }
 
 @requires(filesystem, device, declassify, provision, network, environment)

@@ -144,7 +144,7 @@ Bool to_legacy(Str dir, Bool duress) {
     OwnList o = fr.o;
     Str rw = o.which;
     Str dw = if (rw == "a") { "b" } else { "a" };
-    List(Int) rb = read_blob(dir, rw, o.list.w);
+    List(Int) rb = own_blob(dir, o, o.list.w);
     List(Int) db = if (duress) { duress_blob(dir, c, dw) } else { random_bytes(blob_len()) };
     Bool gone = filesystem.remove(profile_file(dir, "a")) && filesystem.remove(profile_file(dir, "b"));
     return rb.len() == blob_len() && db.len() == blob_len() && gone && filesystem.write_bytes(dir + "/blob_" + rw, rb) && filesystem.write_bytes(dir + "/blob_" + dw, db);
@@ -154,7 +154,7 @@ Bool to_legacy(Str dir, Bool duress) {
 List(Int) duress_blob(Str dir, DeviceConfig c, Str dw) {
     Found fd = find_own(dir, c, stretch(c, pin_bytes(dpin())), true);
     OwnList o = fd.o;
-    List(Int) b = read_blob(dir, dw, o.list.w);
+    List(Int) b = own_blob(dir, o, o.list.w);
     return b;
 }
 
@@ -221,6 +221,7 @@ test "an old device after the security update: no device key under the duress PI
     expect(opened(unwrap_with(duress_material(d1.duress), 0, info(), other.pk, old_wrap))).toBeFalse();
     // The profiles are in format 2: each in its own file, no plain list.
     expect(keys_v2(dir)).toBeTrue();
+    expect(profiles_state(dir)).toEqual(3);
     expect(filesystem.exists(dir + "/blob_a") || filesystem.exists(dir + "/blob_b") || filesystem.exists(dir + "/security-keys")).toBeFalse();
     expect(get_file(profile_file(dir, "a")).len()).toEqual(profile_file_len());
     expect(get_file(profile_file(dir, "b")).len()).toEqual(profile_file_len());
@@ -241,7 +242,7 @@ Unlocked touched(Str dir, DeviceConfig c, Str p, Int n) {
     if (o.which == "") { return unlocked_none(); }
     KeyList l = o.list;
     List(Secret(UInt(8))) w = if (l.keys.len() == 0) { l.w } else { list_w_for(l, cred_of(n), out_of(n)) };
-    return with_ukey(with_wrap(with_stretched(unlock(f.k, read_blob(dir, o.which, w), []), st), w), f.k);
+    return with_ukey(with_wrap(with_stretched(unlock(f.k, own_blob(dir, o, w), []), st), w), f.k);
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)
@@ -260,6 +261,11 @@ test "a device with a security key, moved to format 2: each profile asks for the
     Str before = hex_encode(reveal(u.real.dek));
     expect(match to_format2(dir, c, u, dpin(), false) { Ok(_) => true, Err(_) => false }).toBeTrue();
     expect(keys_v2(dir)).toBeTrue();
+    // to_format2 writes the files in format 3 already; the update's last
+    // step (to_format3, format3_test) records it. Recorded here, so that
+    // changes are taken.
+    expect(security_update_done(dir)).toBeTrue();
+    expect(profiles_state(dir)).toEqual(3);
     // Each profile asks for the key, and opens with its touch only.
     expect(open_as(dir, pin()).kind).toEqual(0);
     expect(open_as(dir, dpin()).kind).toEqual(0);
@@ -277,8 +283,10 @@ test "a device with a security key, moved to format 2: each profile asks for the
     OwnList od = fd.o;
     List(Secret(UInt(8))) wd = list_w_for(od.list, cred_of(6), out_of(6));
     expect(wd.len()).toEqual(32);
-    expect(read_blob(dir, if (od.which == "a") { "b" } else { "a" }, wd).len()).toEqual(0);
-    expect(read_blob(dir, if (od.which == "a") { "b" } else { "a" }, w).len()).toEqual(blob_len());
+    Str rw = if (od.which == "a") { "b" } else { "a" };
+    List(Int) inner = inner_of(get_file(profile_file(dir, rw)), rw, od.list);
+    expect(open_inner(wd, rw, inner).len()).toEqual(0);
+    expect(open_inner(w, rw, inner).len()).toEqual(blob_len());
 }
 
 @requires(filesystem, device, declassify, provision, network, environment, clock)

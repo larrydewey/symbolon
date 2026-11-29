@@ -1,0 +1,572 @@
+// Profile file format 3 (fidokey.resid, format3.resid; SPEC 9.4, 14.2;
+// D7-2): a profile's W is renewed at its list's first security key, under
+// either PIN, inside an outer layer both profiles can seal again, so that
+// a copy of the files from before the first key no longer opens what is
+// sealed after it, and the answer is the same whichever PIN opens the
+// copy. Every change writes both files in one pattern; the move from
+// format 2 runs in `device security-update` only, with both PINs.
+//
+// Fast-KDF unprotected devices under target/test-format3/ (a fresh
+// directory per test). No authenticator answers here: a key's touches are
+// past (key_add_commit takes their output), and an unlock that needs a
+// touch is made with the key's known hmac-secret output (touched).
+
+import "../types.resid";
+import "../duress/duress.resid";
+import "state.resid";
+import "common.resid";
+import "device.resid";
+import "fidokey.resid";
+import "keycli.resid";
+import "secupdate.resid";
+import "format3.resid";
+import "crypto.resid";
+import "word.resid";
+
+List(Int) rep(Int b, Int n) { return if (n <= 0) { [] } else { [b].concat(rep(b, n - 1)) }; }
+
+@requires(filesystem)
+Str fresh_dir() {
+    _ = filesystem.create_dir("target");
+    _ = filesystem.create_dir("target/test-format3");
+    Str d = "target/test-format3/" + hex_encode(random_bytes(8));
+    _ = filesystem.create_dir(d);
+    return d;
+}
+
+DeviceConfig cfg_none() {
+    return DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = true, .argon_m_kib = 0, .argon_t = 0, .salt = [],
+        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
+}
+
+DeviceConfig with_params(DeviceConfig c, Int m, Int t) {
+    return DeviceConfig {.relay_host = c.relay_host, .relay_port = c.relay_port, .ca = c.ca, .witnesses = c.witnesses, .unprotected = c.unprotected,
+        .argon_m_kib = m, .argon_t = t, .salt = c.salt, .tpm_dk = c.tpm_dk, .tpm_unlock_a = c.tpm_unlock_a, .tpm_unlock_b = c.tpm_unlock_b,
+        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = c.hpke_pub, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers};
+}
+
+@requires(filesystem)
+DeviceConfig cfg(Str dir) { return load_config(dir) else { cfg_none() }; }
+
+Str pin() { return "11111111"; }
+Str dpin() { return "22222222"; }
+
+// A device with PIN 11111111 and duress PIN `d` ("" for none), its log id set (no relay is asked).
+@requires(filesystem, device, declassify, provision, network, environment)
+DeviceConfig made_with(Str dir, Str d) {
+    _ = device_new_pins(dir, "127.0.0.1", 1, true, false, true, "", pin(), d);
+    DeviceConfig c = with_log(cfg(dir), [], rep(9, 32), 0, []);
+    _ = save_config(dir, c);
+    return c;
+}
+
+@requires(filesystem, device, declassify, provision, network, environment)
+DeviceConfig made(Str dir) { return made_with(dir, dpin()); }
+
+List(Secret(UInt(8))) out_of(Int n) { return secret_bytes(rep(n, 32)); }
+List(Int) cred_of(Int n) { return rep(n, 16); }
+
+@requires(filesystem, device, declassify, provision, network, environment)
+OwnList own_under(Str dir, DeviceConfig c, Str p) {
+    Found f = find_own(dir, c, stretch(c, pin_bytes(p)), true);
+    OwnList o = f.o;
+    return o;
+}
+
+// An unlock as unlock_v2 makes it, with key `n` touched (0: none present).
+@requires(filesystem, device, declassify, provision, network, environment)
+Unlocked touched(Str dir, DeviceConfig c, Str p, Int n) {
+    List(Secret(UInt(8))) st = stretch(c, pin_bytes(p));
+    Found f = find_own(dir, c, st, true);
+    OwnList o = f.o;
+    if (o.which == "") { return unlocked_none(); }
+    KeyList l = o.list;
+    List(Secret(UInt(8))) none = [];
+    List(Secret(UInt(8))) w = if (l.keys.len() == 0) { l.w } else { if (n == 0) { none } else { list_w_for(l, cred_of(n), out_of(n)) } };
+    return with_ukey(with_wrap(with_stretched(unlock(f.k, own_blob(dir, o, w), []), st), w), f.k);
+}
+
+// key add's writes, with key `n` (its touches past), under `p` with key `t` touched.
+@requires(filesystem, device, declassify, provision, network, environment)
+Int add_key(Str dir, DeviceConfig c, Str p, Int t, Str name, Int n) {
+    Int r = key_add_commit(dir, c, touched(dir, c, p, t), name, cred_of(n), [4].concat(rep(2, 64)), out_of(n));
+    return r;
+}
+
+@requires(filesystem, device, declassify, provision, network, environment)
+Int remove_key(Str dir, DeviceConfig c, Str p, Int t, Str name) {
+    Unlocked u = touched(dir, c, p, t);
+    if (u.kind == 0) { return 1; }
+    Int r = key_remove_commit(dir, u, name);
+    return r;
+}
+
+@requires(filesystem, device, declassify, provision, network, environment)
+Str names_under(Str dir, DeviceConfig c, Str p) { return str_join(shown_names(dir, c, stretch(c, pin_bytes(p))), ","); }
+
+@requires(filesystem, declassify)
+Str real_bytes(Unlocked u) { return hex_encode(reveal(u.real.share)) + hex_encode(reveal(u.real.cc)) + hex_encode(reveal(u.real.vault_key)) + hex_encode(reveal(u.real.dek)); }
+
+@requires(filesystem, declassify)
+Str duress_bytes(Unlocked u) { return hex_encode(reveal(u.duress.share)) + hex_encode(reveal(u.duress.subkey)) + hex_encode(reveal(u.duress.vault_key)) + hex_encode(reveal(u.duress.hpke_priv)); }
+
+// A copy of the device's profile files (and its record), as a forensic
+// image would hold them.
+@requires(filesystem)
+Str copy_of(Str dir) {
+    Str d = fresh_dir();
+    _ = filesystem.write_bytes(d + "/profile_a", get_file(profile_file(dir, "a")));
+    _ = filesystem.write_bytes(d + "/profile_b", get_file(profile_file(dir, "b")));
+    _ = filesystem.write_bytes(d + "/security-update", get_file(dir + "/security-update"));
+    return d;
+}
+
+@requires(filesystem)
+Bool put_back(Str dir, Str copy) {
+    return filesystem.write_bytes(profile_file(dir, "a"), get_file(copy + "/profile_a")) && filesystem.write_bytes(profile_file(dir, "b"), get_file(copy + "/profile_b"));
+}
+
+// What a copy's W opens in a file now: its wblob, from under its outer
+// layer (the PIN's list now, `cur`, names the outer key, which is never
+// renewed: a copy's is the same), under W `w` from the copy.
+@requires(declassify)
+Bool copy_opens(KeyList cur, Str which, List(Secret(UInt(8))) w, List(Int) now) {
+    if (w.len() != 32) { return false; }
+    return open_inner(w, which, inner_of(now, which, cur)).len() == blob_len();
+}
+
+// What a copy of the files taken before the first key, opened with PIN
+// `p`, gives against the files now: whether its W opens the current blob
+// of that PIN's profile.
+@requires(filesystem, device, declassify, provision, network, environment)
+Bool old_w_opens(Str dir, Str copy, DeviceConfig c, Str p) {
+    OwnList old = own_under(copy, c, p);
+    OwnList cur = own_under(dir, c, p);
+    KeyList l = old.list;
+    return copy_opens(cur.list, old.which, l.w, get_file(profile_file(dir, old.which)));
+}
+
+// The same under the real PIN for the other profile: whether the copy's
+// peer_w (the duress W the real profile held then) opens the duress blob now.
+@requires(filesystem, device, declassify, provision, network, environment)
+Bool old_peer_w_opens(Str dir, Str copy, DeviceConfig c) {
+    OwnList old = own_under(copy, c, pin());
+    OwnList cur = own_under(dir, c, pin());
+    KeyList l = old.list;
+    Str ow = other_of(old.which);
+    return copy_opens(cur.list, ow, l.peer_w, get_file(profile_file(dir, ow)));
+}
+
+// The oracle a copy gives a PIN's holder: "the copy's W opens the blob now".
+// Under either PIN it must follow what that PIN's own list shows (it says
+// yes only while the list shown has had no key since the copy), never
+// which PIN it is.
+@requires(filesystem, device, declassify, provision, network, environment)
+Str oracle(Str dir, Str copy, DeviceConfig c, Str p) {
+    Bool opens = old_w_opens(dir, copy, c, p);
+    Bool keyless = names_under(dir, c, p) == "";
+    return if (opens == keyless) { "follows the list" } else { "tells the PIN" };
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "a pre-enrolment copy no longer opens the post-enrolment blob, under either PIN" {
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir);
+    Str copy = copy_of(dir);
+    expect(old_w_opens(dir, copy, c, pin())).toBeTrue();
+    expect(old_w_opens(dir, copy, c, dpin())).toBeTrue();
+    expect(add_key(dir, c, pin(), 0, "main", 5)).toEqual(0);
+    // Neither PIN's copy opens its profile's blob, nor the real profile's
+    // copy the duress blob through the peer_w it held.
+    expect(old_w_opens(dir, copy, c, pin())).toBeFalse();
+    expect(old_w_opens(dir, copy, c, dpin())).toBeFalse();
+    expect(old_peer_w_opens(dir, copy, c)).toBeFalse();
+    // Both profiles open with the key, as they did.
+    expect(touched(dir, c, pin(), 5).kind).toEqual(1);
+    expect(touched(dir, c, dpin(), 5).kind).toEqual(2);
+    expect(touched(dir, c, pin(), 0).kind).toEqual(0);
+    expect(touched(dir, c, dpin(), 0).kind).toEqual(0);
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "the copy's answer follows the list the PIN shows, never the PIN, with the first key under either PIN" {
+    // The real PIN's key first, then one under the duress PIN.
+    Str d1 = fresh_dir();
+    DeviceConfig c1 = made(d1);
+    Str k1 = copy_of(d1);
+    expect(add_key(d1, c1, pin(), 0, "main", 5)).toEqual(0);
+    expect(oracle(d1, k1, c1, pin())).toEqual("follows the list");
+    expect(oracle(d1, k1, c1, dpin())).toEqual("follows the list");
+    expect(add_key(d1, c1, dpin(), 5, "coerced", 6)).toEqual(0);
+    expect(oracle(d1, k1, c1, pin())).toEqual("follows the list");
+    expect(oracle(d1, k1, c1, dpin())).toEqual("follows the list");
+    // The duress PIN's key first: its W renewed alone; the real list has
+    // no key, and its copy's W still opens its blob, as its W is in its
+    // list for the PIN alone anyway.
+    Str d2 = fresh_dir();
+    DeviceConfig c2 = made(d2);
+    Str k2 = copy_of(d2);
+    expect(add_key(d2, c2, dpin(), 0, "coerced", 6)).toEqual(0);
+    expect(oracle(d2, k2, c2, pin())).toEqual("follows the list");
+    expect(oracle(d2, k2, c2, dpin())).toEqual("follows the list");
+    expect(old_w_opens(d2, k2, c2, dpin())).toBeFalse();
+    expect(old_peer_w_opens(d2, k2, c2)).toBeFalse();
+    expect(add_key(d2, c2, pin(), 0, "main", 5)).toEqual(0);
+    expect(oracle(d2, k2, c2, pin())).toEqual("follows the list");
+    expect(oracle(d2, k2, c2, dpin())).toEqual("follows the list");
+    expect(old_w_opens(d2, k2, c2, pin())).toBeFalse();
+    // The real key reached the duress list sealed to the duress profile's
+    // renewed W (wfor): the duress PIN opens with either key.
+    expect(names_under(d2, c2, dpin())).toEqual("coerced,main");
+    expect(touched(d2, c2, dpin(), 5).kind).toEqual(2);
+    expect(touched(d2, c2, dpin(), 6).kind).toEqual(2);
+    expect(touched(d2, c2, pin(), 5).kind).toEqual(1);
+    expect(touched(d2, c2, pin(), 6).kind).toEqual(0);
+}
+
+// Which of a profile file's four parts (header, list, outer layer, slot)
+// differ between two copies, as "1"/"0", with the two files in a fixed
+// order (the changing one's is a or b at random), and their sizes.
+Str parts_changed(List(Int) x, List(Int) y) {
+    if (x.len() != profile_file_len() || y.len() != profile_file_len()) { return f"size {x.len()} {y.len()}"; }
+    return bit(hdr_part(x), hdr_part(y)) + bit(list_part(x), list_part(y)) + bit(wblob_part(x), wblob_part(y)) + bit(pslot_part(x), pslot_part(y));
+}
+
+Str bit(List(Int) x, List(Int) y) { return if (hex_encode(x) == hex_encode(y)) { "0" } else { "1" }; }
+
+@requires(filesystem)
+List(List(Int)) before_of(Str dir) { return [get_file(profile_file(dir, "a")), get_file(profile_file(dir, "b"))]; }
+
+@requires(filesystem)
+Str pattern_after(Str dir, List(List(Int)) before, Int code) {
+    List(Int) fa = get_file(profile_file(dir, "a"));
+    List(Int) fb = get_file(profile_file(dir, "b"));
+    Str pa = parts_changed(before[0], fa);
+    Str pb = parts_changed(before[1], fb);
+    Str lo = if (pa == "1111") { pb } else { pa };
+    Str hi = if (pa == "1111") { pa } else { pb };
+    return f"exit {code}; parts " + lo + " " + hi + f"; sizes {fa.len()} {fb.len()}";
+}
+
+Str want() { Int n = profile_file_len(); return f"exit 0; parts 0011 1111; sizes {n} {n}"; }
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "the first key, a later key, a removal and a PIN change show one pattern under either PIN, with or without a duress PIN" {
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir);
+    expect(profile_file_len()).toEqual(20765);
+    List(List(Int)) b1 = before_of(dir);
+    expect(pattern_after(dir, b1, add_key(dir, c, dpin(), 0, "coerced", 6))).toEqual(want());
+    List(List(Int)) b2 = before_of(dir);
+    expect(pattern_after(dir, b2, add_key(dir, c, pin(), 0, "main", 5))).toEqual(want());
+    List(List(Int)) b3 = before_of(dir);
+    expect(pattern_after(dir, b3, add_key(dir, c, pin(), 5, "backup", 7))).toEqual(want());
+    List(List(Int)) b4 = before_of(dir);
+    expect(pattern_after(dir, b4, remove_key(dir, c, dpin(), 6, "coerced"))).toEqual(want());
+    List(List(Int)) b5 = before_of(dir);
+    expect(pattern_after(dir, b5, device_pin_unlocked(dir, c, touched(dir, c, dpin(), 5), "44444444"))).toEqual(want());
+    List(List(Int)) b6 = before_of(dir);
+    expect(pattern_after(dir, b6, device_pin_unlocked(dir, c, touched(dir, c, pin(), 5), "33333333"))).toEqual(want());
+    expect(touched(dir, c, "33333333", 7).kind).toEqual(1);
+    expect(touched(dir, c, "44444444", 7).kind).toEqual(2);
+    // Without a duress PIN: the decoy's outer layer is random again at
+    // every change, and the decoy stays a decoy.
+    Str d2 = fresh_dir();
+    DeviceConfig c2 = made_with(d2, "");
+    List(List(Int)) b7 = before_of(d2);
+    expect(pattern_after(d2, b7, add_key(d2, c2, pin(), 0, "main", 5))).toEqual(want());
+    List(List(Int)) b9 = before_of(d2);
+    expect(pattern_after(d2, b9, device_pin_unlocked(d2, c2, touched(d2, c2, pin(), 5), "33333333"))).toEqual(want());
+    expect(touched(d2, c2, "33333333", 5).kind).toEqual(1);
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "the other file's blob under its outer layer is as it was, unless the real profile renewed its W" {
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir);
+    OwnList r0 = own_under(dir, c, pin());
+    KeyList rl0 = r0.list;
+    Str dw = other_of(r0.which);
+    Str rw = r0.which;
+    List(Int) ri0 = inner_of(get_file(profile_file(dir, rw)), rw, rl0);
+    expect(ri0.len()).toEqual(wblob_len());
+    // A fill change under the duress PIN: the real file's wblob as it was.
+    expect(key_fills_pin(dir, "keys", dpin())).toEqual(0);
+    expect(hex_encode(inner_of(get_file(profile_file(dir, rw)), rw, rl0)) == hex_encode(ri0)).toBeTrue();
+    // Under the real PIN: the duress wblob as it was.
+    List(Int) di0 = inner_of(get_file(profile_file(dir, dw)), dw, rl0);
+    expect(key_fills_pin(dir, "any", pin())).toEqual(0);
+    expect(hex_encode(inner_of(get_file(profile_file(dir, dw)), dw, rl0)) == hex_encode(di0)).toBeTrue();
+    // The real PIN's first key renews the duress W too: its wblob is new,
+    // and the real profile's list names the W it is under.
+    expect(add_key(dir, c, pin(), 0, "main", 5)).toEqual(0);
+    List(Int) di1 = inner_of(get_file(profile_file(dir, dw)), dw, rl0);
+    expect(hex_encode(di1) == hex_encode(di0)).toBeFalse();
+    OwnList r1 = own_under(dir, c, pin());
+    KeyList rl1 = r1.list;
+    expect(open_inner(rl1.peer_w, dw, di1).len()).toEqual(blob_len());
+    expect(open_inner(rl0.peer_w, dw, di1).len()).toEqual(0);
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "an enrolment's or recovery's write of the real blob shows the change pattern and keeps the duress profile" {
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir);
+    expect(add_key(dir, c, pin(), 0, "main", 5)).toEqual(0);
+    Unlocked u = touched(dir, c, pin(), 5);
+    Unlocked d0 = touched(dir, c, dpin(), 5);
+    List(Secret(UInt(8))) rp = encode_real(u.real) else { [] };
+    List(List(Int)) b = before_of(dir);
+    expect(pattern_after(dir, b, if (write_real_blob(dir, u, seal_blob(u.ukey, random_bytes(12), rp))) { 0 } else { 1 })).toEqual(want());
+    expect(real_bytes(touched(dir, c, pin(), 5))).toEqual(real_bytes(u));
+    expect(duress_bytes(touched(dir, c, dpin(), 5))).toEqual(duress_bytes(d0));
+    expect(names_under(dir, c, dpin())).toEqual("main");
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "a wfor that does not open the duress blob is ignored; the real profile keeps sealing to the duress profile's W" {
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir);
+    expect(add_key(dir, c, dpin(), 0, "coerced", 6)).toEqual(0);
+    OwnList r = own_under(dir, c, pin());
+    OwnList d = own_under(dir, c, dpin());
+    KeyList dl = d.list;
+    // The duress list's wfor opens to the W its blob is under.
+    expect(dl.wfor.len()).toEqual(wfor_len());
+    List(Secret(UInt(8))) wd = peer_w_now(dir, r, duress_list(dir, r));
+    expect(touched(dir, c, dpin(), 6).kind).toEqual(2);
+    expect(hex_encode(reveal(wd))).toEqual(hex_encode(reveal(list_w_for(dl, cred_of(6), out_of(6)))));
+    // A change under the real PIN keeps it as its peer_w from then on.
+    expect(key_fills_pin(dir, "any", pin())).toEqual(0);
+    // A forged wfor (any W sealed to the real slot key) in the duress list,
+    // written as the duress profile writes its file.
+    KeyList forged = list_with_wfor(dl, seal_wfor(dl.peer_pk, random_secret(32)));
+    Unlocked du = touched(dir, c, dpin(), 6);
+    List(Int) blob = own_blob(dir, d, du.wrap);
+    List(Int) f = own_file(du.ukey, d.l, forged, du.wrap, d.which, blob);
+    expect(put_whole(dir, d.which, f)).toBeTrue();
+    OwnList r2 = own_under(dir, c, pin());
+    expect(hex_encode(reveal(peer_w_now(dir, r2, duress_list(dir, r2))))).toEqual(hex_encode(reveal(wd)));
+    // A real key still reaches the duress profile sealed to its W.
+    expect(add_key(dir, c, pin(), 0, "main", 5)).toEqual(0);
+    expect(touched(dir, c, dpin(), 5).kind).toEqual(2);
+    expect(touched(dir, c, dpin(), 6).kind).toEqual(2);
+    // Under the duress PIN there is no peer W to find.
+    OwnList d2 = own_under(dir, c, dpin());
+    expect(peer_w_now(dir, d2, duress_list(dir, d2)).len()).toEqual(0);
+}
+
+@requires(declassify)
+test "a list's lines other than its keys fit the reserve at their longest, so one key limit holds for either list" {
+    SecKey k = SecKey {.name = "n", .cred_id = rep(1, 16), .cred_point = [4].concat(rep(2, 64)), .sealed = rep(3, 60)};
+    KeyList l = key_list_of(secret_bytes(rep(1, 32)), rep(2, 32), rep(3, 60), "a", secret_bytes(rep(4, 32)), secret_bytes(rep(5, 32)), [], secret_bytes(rep(6, 32)),
+                            [4].concat(rep(7, 64)), "keys", secret_bytes(rep(8, 32)), secret_bytes(rep(9, 32)), rep(10, wfor_len()));
+    Int n = str_len(list_text(l));
+    expect(n).toEqual(990);
+    expect(n <= list_reserve()).toBeTrue();
+    // Read back as written.
+    KeyList back = list_of_plain(list_plain(list_with_keys(l, [k], [])));
+    expect(hex_encode(reveal(back.ka)) + hex_encode(reveal(back.kb)) + hex_encode(back.wfor)).toEqual(hex_encode(rep(8, 32)) + hex_encode(rep(9, 32)) + hex_encode(rep(10, wfor_len())));
+    expect(back.keys.len()).toEqual(1);
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "parts spliced from different copies do not open, under either PIN" {
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir);
+    Str old = copy_of(dir);
+    expect(add_key(dir, c, pin(), 0, "main", 5)).toEqual(0);
+    expect(add_key(dir, c, dpin(), 5, "coerced", 6)).toEqual(0);
+    // Each file: the old header and list with the new outer layer, and the
+    // new header and list with the old outer layer.
+    Str x = fresh_dir();
+    List(Int) na = get_file(profile_file(dir, "a"));
+    List(Int) nb = get_file(profile_file(dir, "b"));
+    List(Int) oa = get_file(old + "/profile_a");
+    List(Int) ob = get_file(old + "/profile_b");
+    Int s = hdr_len() + list_len();
+    _ = filesystem.write_bytes(x + "/profile_a", oa[0..s].concat(wblob_part(na)).concat(pslot_part(na)));
+    _ = filesystem.write_bytes(x + "/profile_b", ob[0..s].concat(wblob_part(nb)).concat(pslot_part(nb)));
+    _ = filesystem.write_bytes(x + "/security-update", get_file(dir + "/security-update"));
+    expect(unlock_dir(x, c, pin()).kind).toEqual(0);
+    expect(unlock_dir(x, c, dpin()).kind).toEqual(0);
+    Str y = fresh_dir();
+    _ = filesystem.write_bytes(y + "/profile_a", na[0..s].concat(wblob_part(oa)).concat(pslot_part(na)));
+    _ = filesystem.write_bytes(y + "/profile_b", nb[0..s].concat(wblob_part(ob)).concat(pslot_part(nb)));
+    _ = filesystem.write_bytes(y + "/security-update", get_file(dir + "/security-update"));
+    expect(touched(y, c, pin(), 5).kind).toEqual(0);
+    expect(touched(y, c, dpin(), 6).kind).toEqual(0);
+    expect(touched(dir, c, pin(), 5).kind).toEqual(1);
+    expect(touched(dir, c, dpin(), 6).kind).toEqual(2);
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "a change whose other file's outer layer does not open is refused under either PIN, and nothing is written" {
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir);
+    // The outer layer of each file damaged in turn: a change under the
+    // PIN of the other file is refused the same way.
+    OwnList r = own_under(dir, c, pin());
+    Str rw = r.which;
+    Str dw = other_of(rw);
+    List(Int) fd = get_file(profile_file(dir, dw));
+    Int s = hdr_len() + list_len();
+    List(Int) bad_d = fd[0..s + 20].concat([fd[s + 20] ^ 1]).concat(fd[s + 21..fd.len()]);
+    expect(filesystem.write_bytes(profile_file(dir, dw), bad_d)).toBeTrue();
+    List(List(Int)) b1 = before_of(dir);
+    expect(pattern_after(dir, b1, key_fills_pin(dir, "keys", pin()))).toEqual("exit 1; parts 0000 0000; sizes 20765 20765");
+    expect(filesystem.write_bytes(profile_file(dir, dw), fd)).toBeTrue();
+    List(Int) fr = get_file(profile_file(dir, rw));
+    List(Int) bad_r = fr[0..s + 20].concat([fr[s + 20] ^ 1]).concat(fr[s + 21..fr.len()]);
+    expect(filesystem.write_bytes(profile_file(dir, rw), bad_r)).toBeTrue();
+    List(List(Int)) b2 = before_of(dir);
+    expect(pattern_after(dir, b2, key_fills_pin(dir, "keys", dpin()))).toEqual("exit 1; parts 0000 0000; sizes 20765 20765");
+}
+
+// ─── The move from format 2 ─────────────────────────────────────
+
+// The device's files as format 2 had them (a test-only way back): each
+// profile's header as it is, its own list (not its slot's) without the
+// outer keys, its wblob from under the outer layer, its slot as it is; a
+// decoy random. The record without format 3.
+@requires(filesystem, device, declassify, provision, network, environment)
+Bool make_v2(Str dir, DeviceConfig c, Bool has) {
+    OwnList r = own_under(dir, c, pin());
+    OwnList d = if (has) { own_under(dir, c, dpin()) } else { no_own() };
+    Str dw = other_of(r.which);
+    Bool a = v2_file(dir, r);
+    Bool b = if (has) { v2_file(dir, d) } else { random_v2(dir, dw) };
+    return a && b && keys_v2_record(dir);
+}
+
+@requires(filesystem, declassify)
+Bool v2_file(Str dir, OwnList o) {
+    List(Int) f = get_file(profile_file(dir, o.which));
+    Option(KeyList) raw = open_list(o.l, f);
+    KeyList l = raw else { no_list() };
+    List(Int) inner = inner_of(f, o.which, l);
+    List(Int) lst = seal_list(o.l, list_with_outer(l, [], []));
+    List(Int) v2 = hdr_part(f).concat(lst).concat(inner).concat(pslot_part(f));
+    return v2.len() == v2_file_len() && filesystem.write_bytes(profile_file(dir, o.which), v2);
+}
+
+@requires(filesystem)
+Bool random_v2(Str dir, Str which) {
+    List(Int) f = get_file(profile_file(dir, which));
+    return filesystem.write_bytes(profile_file(dir, which), random_bytes(v2_file_len() - pslot_len()).concat(pslot_part(f)));
+}
+
+@requires(filesystem)
+Str sizes(Str dir) {
+    Int na = get_file(profile_file(dir, "a")).len();
+    Int nb = get_file(profile_file(dir, "b")).len();
+    return f"{na} {nb}";
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "a format-2 device: both PINs open, every change is refused alike, and the update moves it with both PINs" {
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir);
+    Unlocked r0 = unlock_dir(dir, c, pin());
+    Unlocked d0 = unlock_dir(dir, c, dpin());
+    expect(make_v2(dir, c, true)).toBeTrue();
+    expect(sizes(dir)).toEqual("20737 20737");
+    expect(profiles_state(dir)).toEqual(2);
+    expect(security_update_due(dir)).toBeTrue();
+    expect(real_bytes(unlock_dir(dir, c, pin()))).toEqual(real_bytes(r0));
+    expect(duress_bytes(unlock_dir(dir, c, dpin()))).toEqual(duress_bytes(d0));
+    // Every change refused, the same under either PIN; nothing written.
+    List(List(Int)) b = before_of(dir);
+    expect(key_fills_pin(dir, "keys", pin())).toEqual(1);
+    expect(key_fills_pin(dir, "keys", dpin())).toEqual(1);
+    expect(device_pin_with(dir, c, pin(), "33333333")).toEqual(1);
+    expect(device_pin_with(dir, c, dpin(), "33333333")).toEqual(1);
+    expect(add_key(dir, c, pin(), 0, "main", 5)).toEqual(1);
+    expect(add_key(dir, c, dpin(), 0, "main", 5)).toEqual(1);
+    expect(hex_encode(get_file(profile_file(dir, "a")))).toEqual(hex_encode(b[0]));
+    expect(hex_encode(get_file(profile_file(dir, "b")))).toEqual(hex_encode(b[1]));
+    expect(update_first(dir)).toEqual("finish the security update first: symbolon device security-update " + dir);
+    // The update under the duress PIN first is refused, and writes nothing.
+    expect(update_with(dir, c, dpin(), pin()) == 0).toBeFalse();
+    expect(update_with(dir, c, pin(), "99999999") == 0).toBeFalse();
+    expect(update_with(dir, c, pin(), "") == 0).toBeFalse();
+    expect(sizes(dir)).toEqual("20737 20737");
+    // With both PINs: format 3, recorded, the profiles as they were.
+    expect(update_with(dir, c, pin(), dpin())).toEqual(0);
+    expect(sizes(dir)).toEqual("20765 20765");
+    expect(profiles_state(dir)).toEqual(3);
+    expect(security_update_due(dir)).toBeFalse();
+    expect(real_bytes(unlock_dir(dir, c, pin()))).toEqual(real_bytes(r0));
+    expect(duress_bytes(unlock_dir(dir, c, dpin()))).toEqual(duress_bytes(d0));
+    // Changes work again, and the first key renews W.
+    Str copy = copy_of(dir);
+    expect(add_key(dir, c, pin(), 0, "main", 5)).toEqual(0);
+    expect(old_w_opens(dir, copy, c, pin())).toBeFalse();
+    expect(old_w_opens(dir, copy, c, dpin())).toBeFalse();
+    expect(update_with(dir, c, pin(), dpin())).toEqual(0);
+    // Without a duress PIN.
+    Str d2 = fresh_dir();
+    DeviceConfig c2 = made_with(d2, "");
+    Unlocked s0 = unlock_dir(d2, c2, pin());
+    expect(make_v2(d2, c2, false)).toBeTrue();
+    expect(profiles_state(d2)).toEqual(2);
+    expect(update_with(d2, c2, pin(), dpin()) == 0).toBeFalse();
+    expect(update_with(d2, c2, pin(), "")).toEqual(0);
+    expect(profiles_state(d2)).toEqual(3);
+    expect(real_bytes(unlock_dir(d2, c2, pin()))).toEqual(real_bytes(s0));
+    expect(unlock_dir(d2, c2, dpin()).kind).toEqual(0);
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "a format-2 device with keys and a pending duress list: both W renewed when every key is touched, neither otherwise" {
+    // Keys and a pending list: a real key reached the duress list through
+    // its slot only.
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir);
+    expect(add_key(dir, c, dpin(), 0, "coerced", 6)).toEqual(0);
+    expect(add_key(dir, c, pin(), 0, "main", 5)).toEqual(0);
+    expect(make_v2(dir, c, true)).toBeTrue();
+    Str copy = copy_of(dir);
+    Unlocked u = touched(dir, c, pin(), 5);
+    expect(u.kind).toEqual(1);
+    // Only key 5 touched: neither W renewed; format 3 all the same.
+    expect(match to_format3_with(dir, c, u, dpin(), false, [Touched {.cred_id = cred_of(5), .out = out_of(5)}]) { Ok(_) => true, Err(_) => false }).toBeTrue();
+    expect(profiles_state(dir)).toEqual(3);
+    expect(names_under(dir, c, dpin())).toEqual("coerced,main");
+    expect(touched(dir, c, pin(), 5).kind).toEqual(1);
+    expect(touched(dir, c, dpin(), 5).kind).toEqual(2);
+    expect(touched(dir, c, dpin(), 6).kind).toEqual(2);
+    // The same answer under either PIN: the W a copy held still opens.
+    OwnList cr = own_under(copy, c, pin());
+    OwnList cd = own_under(copy, c, dpin());
+    OwnList nr = own_under(dir, c, pin());
+    OwnList nd = own_under(dir, c, dpin());
+    Bool real_old = copy_opens(nr.list, cr.which, list_w_for(cr.list, cred_of(5), out_of(5)), get_file(profile_file(dir, cr.which)));
+    Bool dur_old = copy_opens(nd.list, cd.which, list_w_for(cd.list, cred_of(5), out_of(5)), get_file(profile_file(dir, cd.which)));
+    expect(real_old).toBeTrue();
+    expect(dur_old).toBeTrue();
+    // Run again (the record dropped) with every key touched: both renewed.
+    expect(keys_v2_record(dir)).toBeTrue();
+    Unlocked u2 = touched(dir, c, pin(), 5);
+    List(Touched) all = [Touched {.cred_id = cred_of(5), .out = out_of(5)}, Touched {.cred_id = cred_of(6), .out = out_of(6)}];
+    expect(match to_format3_with(dir, c, u2, dpin(), false, all) { Ok(_) => true, Err(_) => false }).toBeTrue();
+    OwnList mr = own_under(dir, c, pin());
+    OwnList md = own_under(dir, c, dpin());
+    Bool real_new = copy_opens(mr.list, cr.which, list_w_for(cr.list, cred_of(5), out_of(5)), get_file(profile_file(dir, cr.which)));
+    Bool dur_new = copy_opens(md.list, cd.which, list_w_for(cd.list, cred_of(5), out_of(5)), get_file(profile_file(dir, cd.which)));
+    expect(real_new).toBeFalse();
+    expect(dur_new).toBeFalse();
+    expect(touched(dir, c, pin(), 5).kind).toEqual(1);
+    expect(touched(dir, c, dpin(), 5).kind).toEqual(2);
+    expect(touched(dir, c, dpin(), 6).kind).toEqual(2);
+    expect(touched(dir, c, pin(), 6).kind).toEqual(0);
+    // A touch whose output is not the key's counts as none.
+    expect(keys_v2_record(dir)).toBeTrue();
+    List(Touched) wrong = [Touched {.cred_id = cred_of(5), .out = out_of(5)}, Touched {.cred_id = cred_of(6), .out = out_of(9)}];
+    OwnList now = own_under(dir, c, pin());
+    List(Secret(UInt(8))) w_before = list_w_for(now.list, cred_of(5), out_of(5));
+    expect(match to_format3_with(dir, c, touched(dir, c, pin(), 5), dpin(), false, wrong) { Ok(_) => true, Err(_) => false }).toBeTrue();
+    OwnList after = own_under(dir, c, pin());
+    expect(hex_encode(reveal(list_w_for(after.list, cred_of(5), out_of(5))))).toEqual(hex_encode(reveal(w_before)));
+}
+

@@ -16,7 +16,14 @@
 //   touched.
 // The output is the same under either PIN, and so are the writes: both
 // profile files, a then b, the changing profile's whole and the other's
-// update slot (fidokey write_change, SPEC 14.2).
+// outer layer and update slot (fidokey write_change_w, SPEC 14.2).
+// A profile's W is renewed when its list goes from no key to one or more
+// (SPEC 9.4 Sealing), under either PIN: under the real PIN its own, and
+// the duress profile's when the key it mirrors there is that list's first;
+// under the duress PIN the duress profile's own (sealed to the real
+// profile's slot key as "wfor", so that the real one keeps sealing to the
+// right W). Before format 3 (profiles_state) no change is made, under
+// either PIN alike.
 
 import "../duress/duress.resid";
 import "../vault/vault.resid";
@@ -36,7 +43,8 @@ DeviceConfig return_cfg_none() {
         .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
 }
 
-pub Str update_first(Str dir) { return "finish the security update first: symbolon device security-update " + dir; }
+@requires(filesystem)
+pub Str update_first(Str dir) { return not_v3_refusal(dir); }
 
 // `device key list DIR [--pin]`: the enrolled keys' names, hex, one a
 // line. In format 2 the list is sealed: --pin (the PIN on standard input)
@@ -55,6 +63,8 @@ pub Int key_list(Str dir) {
 @requires(filesystem, device, declassify, provision, network, environment)
 pub Int key_list_pin(Str dir) {
     if (!keys_v2(dir)) { return key_list(dir); }
+    // Files older than the record: no PIN opens them (the same words).
+    if (profiles_state(dir) == -2) { return dfail(downgrade_refusal()); }
     Option(DeviceConfig) oc = load_config(dir);
     DeviceConfig c = oc else { return_cfg_none() };
     Found f = find_own_pin(dir, c, read_pin());
@@ -93,7 +103,7 @@ List(Str) names_of(List(SecKey) ks, Int i, List(Str) acc) {
     return names_of(ks, i + 1, acc.concat([ks[i].name]));
 }
 
-// The unlocked profile's own list (format 2).
+// The unlocked profile's own list (format 2 or later).
 @requires(filesystem, declassify)
 OwnList own_list(Str dir, Unlocked u) { OwnList o = open_own(dir, u.ukey); return o; }
 
@@ -104,7 +114,7 @@ OwnList own_list(Str dir, Unlocked u) { OwnList o = open_own(dir, u.ukey); retur
 // without a duress PIN (SPEC 14.2).
 @requires(filesystem, declassify)
 Bool write_list(Str dir, Unlocked u, OwnList o, KeyList nl, Option(KeyList) next) {
-    List(Int) blob = read_blob(dir, o.which, u.wrap);
+    List(Int) blob = own_blob(dir, o, u.wrap);
     if (blob.len() != blob_len()) { return false; }
     Bool ok = write_change(dir, o, nl, u.ukey, u.wrap, blob, next);
     return ok;
@@ -143,7 +153,7 @@ pub Int key_add_pin(Str dir, Str name, Str pin) {
     Option(DeviceConfig) oc = load_config(dir);
     DeviceConfig c = oc else { return_cfg_none() };
     if (c.log_id.len() == 0) { return dfail("not set up (device new, device init)"); }
-    if (!keys_v2(dir)) { return dfail(update_first(dir)); }
+    if (profiles_state(dir) != 3) { return dfail(update_first(dir)); }
     Unlocked u = unlock_dir(dir, c, pin);
     if (u.kind != 1 && u.kind != 2) { return dfail("wrong PIN, or no enrolled key present"); }
     OwnList o = own_list(dir, u);
@@ -167,35 +177,61 @@ pub Int key_add_pin(Str dir, Str name, Str pin) {
 // The writes of an add, after the touches (`out`: the key's hmac-secret
 // output for the device's salt). The profile's W sealed under it in the
 // profile's list; under the real PIN, the duress profile's W in its list
-// too (the key opens each profile only with that profile's PIN).
+// too (the key opens each profile only with that profile's PIN). A list's
+// first key renews its W (SPEC 9.4 Sealing, D7-2), the same rule for
+// either profile: a copy of the files from before it, opened with the
+// PIN, no longer opens the blob sealed after it, whichever PIN that is.
 @requires(filesystem, device, declassify, provision, network, environment)
 pub Int key_add_commit(Str dir, DeviceConfig c, Unlocked u, Str name, List(Int) cred_id, List(Int) cred_point, List(Secret(UInt(8))) out) {
+    if (profiles_state(dir) != 3) { return dfail(update_first(dir)); }
     OwnList o = own_list(dir, u);
     if (o.which == "" || u.wrap.len() != 32) { return dfail("wrong PIN, or no enrolled key present"); }
-    // W does not change (SPEC 9.4 Sealing), under either PIN: rotating the
-    // real profile's W alone would tell a coercer holding a copy from before
-    // the first key which PIN they have (that copy's W opens the duress
-    // blob, not the real one), and the duress W cannot be rotated with it
-    // while a change writes only the other file's slot (D7-2). So a copy of
-    // the files taken before the first key, with the PIN, still opens the
-    // blobs written after it. Ending that needs format 3: an outer layer on
-    // each file's blob under a key both profiles hold, so that every change
-    // re-wraps both files' blobs and the real profile can rotate both W.
-    List(SecKey) ks = keys_without_name(o.list.keys, name, 0, ListBuf()).concat([key_entry(name, cred_id, cred_point, out, u.wrap)]);
+    KeyList ol = o.list;
+    List(Int) blob = own_blob(dir, o, u.wrap);
+    if (blob.len() != blob_len()) { return dfail("cannot write " + profile_file(dir, o.which)); }
+    // The profile's own W: a new one at its first key.
+    Bool first = ol.keys.len() == 0;
+    List(Secret(UInt(8))) w = if (first) { random_secret(32) } else { u.wrap };
+    List(SecKey) ks = keys_without_name(ol.keys, name, 0, ListBuf()).concat([key_entry(name, cred_id, cred_point, out, w)]);
     // One limit for either profile's list (keys_fit), so whether a key fits
     // says nothing about which PIN was entered.
     if (!keys_fit(ks)) { return dfail(f"no more keys fit: at most {max_keys()} (fewer with long credential ids); remove one first"); }
-    KeyList ol = o.list;
     // Under the real PIN, the duress profile's list with the key too (None
-    // under the duress PIN, and without a duress PIN). When keys added
-    // under the duress PIN fill that list, the real add is still made and
-    // the duress list kept as it is: the duress profile cannot block the
-    // real one's keys.
+    // under the duress PIN, and without a duress PIN), sealing the duress
+    // profile's W as the real one finds it now (peer_w_now: renewed by the
+    // duress profile, it is in the duress list's wfor), or a new one when
+    // the key is that list's first. When keys added under the duress PIN
+    // fill that list, the real add is still made and the duress list kept
+    // as it is: the duress profile cannot block the real one's keys.
     Option(KeyList) pl = duress_list(dir, o);
-    Option(KeyList) next = match pl { None => None, Some(dl) => Some(duress_add(dl, name, cred_id, cred_point, out, ol.peer_w)) };
-    if (!write_list(dir, u, o, list_with_keys(ol, ks, u.wrap), next)) { return dfail("cannot write " + profile_file(dir, o.which)); }
+    List(Secret(UInt(8))) dw = peer_w_now(dir, o, pl);
+    Bool dempty = match pl { None => false, Some(dl) => dl.keys.len() == 0 };
+    Bool dfirst = dempty && dw.len() == 32;
+    List(Secret(UInt(8))) dw2 = if (dfirst) { random_secret(32) } else { dw };
+    Option(KeyList) next = match pl { None => None, Some(dl) => Some(duress_added(dl, name, cred_id, cred_point, out, dw2)) };
+    Bool dadded = match next { None => false, Some(nd) => nd.keys.len() > 0 };
+    Bool renewed = dfirst && dadded;
+    List(Secret(UInt(8))) none = [];
+    Bool real = ol.peer_l.len() == 32;
+    KeyList nl0 = list_with_keys(ol, ks, w);
+    KeyList nl = if (real && dw.len() == 32) { list_with_peer(nl0, ol.peer_l, if (renewed) { dw2 } else { dw }) } else { nl0 };
+    // Under the duress PIN, its new W sealed to the real profile's slot key.
+    List(Secret(UInt(8))) wf = if (!real && first) { w } else { none };
+    Bool ok = write_change_w(dir, o, nl, u.ukey, w, blob, next, dw, if (renewed) { dw2 } else { none }, wf);
+    if (!ok) { return dfail("cannot write " + profile_file(dir, o.which)); }
     println("security key " + name + " added; this device now opens only with it (or another enrolled key) present");
     return 0;
+}
+
+// The duress list with the key (sealing W `dw`) when that fits, else as it
+// is; a list renewed by the real profile (its first key) drops its wfor,
+// which named the W before.
+@requires(declassify)
+KeyList duress_added(KeyList dl, Str name, List(Int) cred_id, List(Int) cred_point, List(Secret(UInt(8))) out, List(Secret(UInt(8))) dw) {
+    KeyList n = duress_add(dl, name, cred_id, cred_point, out, dw);
+    Bool renewed = dl.keys.len() == 0 && n.keys.len() > 0;
+    KeyList m = if (renewed) { list_with_wfor(n, []) } else { n };
+    return m;
 }
 
 // `device key fills DIR keys|any`: whether this device fills only with a
@@ -219,17 +255,16 @@ pub Int key_fills_pin(Str dir, Str mode, Str pin) {
     Option(DeviceConfig) oc = load_config(dir);
     DeviceConfig c = oc else { return_cfg_none() };
     if (c.log_id.len() == 0) { return dfail("not set up (device new, device init)"); }
+    if (profiles_state(dir) != 3) { return dfail(update_first(dir)); }
     Unlocked u = unlock_dir(dir, c, pin);
     if (u.kind != 1 && u.kind != 2) { return dfail("wrong PIN, or no enrolled key present"); }
-    OwnList o = if (keys_v2(dir)) { own_list(dir, u) } else { no_own() };
+    OwnList o = own_list(dir, u);
     KeyList ol = o.list;
-    Bool keyed = if (keys_v2(dir)) { ol.keys.len() > 0 } else { keys_enrolled(dir) };
-    if (keys_v2(dir)) {
-        if (o.which == "") { return dfail("wrong PIN, or no enrolled key present"); }
-        Option(KeyList) pl = duress_list(dir, o);
-        Option(KeyList) next = match pl { None => None, Some(dl) => Some(list_with_fill(dl, mode)) };
-        if (!write_list(dir, u, o, list_with_fill(ol, mode), next)) { return dfail("cannot write " + profile_file(dir, o.which)); }
-    }
+    Bool keyed = ol.keys.len() > 0;
+    if (o.which == "") { return dfail("wrong PIN, or no enrolled key present"); }
+    Option(KeyList) pl = duress_list(dir, o);
+    Option(KeyList) next = match pl { None => None, Some(dl) => Some(list_with_fill(dl, mode)) };
+    if (!write_list(dir, u, o, list_with_fill(ol, mode), next)) { return dfail("cannot write " + profile_file(dir, o.which)); }
     Str pf = fill_policy_file(dir);
     Bool had = filesystem.exists(pf);
     List(Int) was = if (had) { get_file(pf) } else { [] };
@@ -250,7 +285,7 @@ pub Int key_remove_pin(Str dir, Str name, Str pin) {
     Option(DeviceConfig) oc = load_config(dir);
     DeviceConfig c = oc else { return_cfg_none() };
     if (c.log_id.len() == 0) { return dfail("not set up (device new, device init)"); }
-    if (!keys_v2(dir)) { return dfail(update_first(dir)); }
+    if (profiles_state(dir) != 3) { return dfail(update_first(dir)); }
     Unlocked u = unlock_dir(dir, c, pin);
     if (u.kind != 1 && u.kind != 2) { return dfail("wrong PIN, or no enrolled key present"); }
     Int r = key_remove_commit(dir, u, name);
@@ -258,9 +293,12 @@ pub Int key_remove_pin(Str dir, Str name, Str pin) {
 }
 
 // The writes of a remove, after the unlock: the key out of the profile's
-// list; under the real PIN, out of the duress profile's too.
+// list; under the real PIN, out of the duress profile's too (its last one
+// puts back the duress profile's W as the real one finds it now). A
+// removal renews no W.
 @requires(filesystem, declassify)
 pub Int key_remove_commit(Str dir, Unlocked u, Str name) {
+    if (profiles_state(dir) != 3) { return dfail(update_first(dir)); }
     OwnList o = own_list(dir, u);
     Option(SecKey) x = key_named(o.list.keys, name, 0);
     SecKey k = x else { SecKey {.name = "", .cred_id = [], .cred_point = [], .sealed = []} };
@@ -268,7 +306,8 @@ pub Int key_remove_commit(Str dir, Unlocked u, Str name) {
     List(SecKey) rest = keys_without_name(o.list.keys, name, 0, ListBuf());
     KeyList ol = o.list;
     Option(KeyList) pl = duress_list(dir, o);
-    Option(KeyList) next = match pl { None => None, Some(dl) => Some(duress_without_key(dl, k.cred_id, ol.peer_w)) };
+    List(Secret(UInt(8))) dw = peer_w_now(dir, o, pl);
+    Option(KeyList) next = match pl { None => None, Some(dl) => Some(duress_without_key(dl, k.cred_id, dw)) };
     if (!write_list(dir, u, o, list_with_keys(ol, rest, u.wrap), next)) { return dfail("cannot write " + profile_file(dir, o.which)); }
     println("security key " + name + " removed" + if (rest.len() == 0) { "; this device opens with the PIN alone" } else { "" });
     return 0;

@@ -180,43 +180,8 @@ test "--fast-kdf is refused without SYMBOLON_TEST_FAST_KDF=1, before anything is
     expect(filesystem.exists(dir + "/config.cbor")).toBeFalse();
 }
 
-// What a copy of the files taken before the first key, opened with PIN
-// `p`, gives against the device's files now: whether its W opens the
-// current blob of that PIN's profile.
-@requires(filesystem, device, declassify, provision, network, environment)
-Bool old_w_opens(Str dir, Str copy, DeviceConfig c, Str p) {
-    Found f = find_own(copy, c, stretch(c, pin_bytes(p)), true);
-    OwnList old = f.o;
-    if (old.list.w.len() != 32) { return false; }
-    return open_wblob(old.list.w, old.which, get_file(profile_file(dir, old.which))).len() == blob_len();
-}
-
-@requires(filesystem, device, declassify, provision, network, environment, clock)
-test "the first security key leaves W as it was under either PIN, so a copy from before tells nothing about which PIN it is opened with (D7-2)" {
-    Str dir = fresh_dir();
-    DeviceConfig c = made(dir, pin(), dpin(), true);
-    Str copy = fresh_dir();
-    _ = filesystem.write_bytes(copy + "/profile_a", get_file(profile_file(dir, "a")));
-    _ = filesystem.write_bytes(copy + "/profile_b", get_file(profile_file(dir, "b")));
-    Unlocked u = unlock_dir(dir, c, pin());
-    expect(u.kind).toEqual(1);
-    List(Secret(UInt(8))) out = secret_bytes(rep(5, 32));
-    List(Int) cred = rep(5, 16);
-    expect(key_add_commit(dir, c, u, "k1", cred, [4].concat(rep(2, 64)), out)).toEqual(0);
-    // The same answer under either PIN: the copy's W still opens the blob
-    // (a known limit of format 2: SPEC 9.4 Sealing).
-    expect(old_w_opens(dir, copy, c, pin())).toBeTrue();
-    expect(old_w_opens(dir, copy, c, dpin())).toBeTrue();
-    // The PIN alone no longer gives W; the key does, for either profile.
-    OwnList now = open_own(dir, u.ukey);
-    expect(now.list.w.len()).toEqual(0);
-    List(Secret(UInt(8))) w = list_w_for(now.list, cred, out);
-    expect(open_wblob(w, now.which, get_file(profile_file(dir, now.which))).len()).toEqual(blob_len());
-    Found fd = find_own(dir, c, stretch(c, pin_bytes(dpin())), true);
-    OwnList od = fd.o;
-    List(Secret(UInt(8))) wd = list_w_for(od.list, cred, out);
-    expect(unlock(fd.k, read_blob(dir, od.which, wd), []).kind).toEqual(2);
-}
+// The first security key and a copy of the files from before it (D7-2):
+// format3_test, now that the key renews W under either PIN.
 
 Str pair(List(Int) p) { return f"{p[0]} {p[1]}"; }
 
