@@ -276,20 +276,37 @@ ListBuf(Int) push_all(ListBuf(Int) acc, List(Int) xs, Int i) {
 // public address: see dial_endpoint.
 pub type Endpoint = { Str host; Int port; Str ca; Str token; Bool public_only; };
 
-// A socket connected to e.host:e.port, or -1. With e.public_only the
-// address the socket is connected to is judged (addr_private) before a
-// byte is sent: a name that resolves to a loopback, private or link-local
-// address, at once or by rebinding, is refused. The name is resolved once,
-// by the connect, and never again for this call; TLS on the socket is
-// verified against e.host (link_dial), not the address.
+// A socket connected to e.host:e.port, or -1. With e.public_only the name
+// is resolved once (net_resolve) and each address judged before anything
+// is sent to it, a connection attempt included (R4-8): only an address
+// that is public by both addr_private and net_addr_is_public is dialled,
+// as that literal address (net_connect_addr), so no second lookup can
+// rebind it, and an internal address gets no packet at all. The connected
+// peer is judged again. TLS on the socket is verified against e.host
+// (link_dial), not the address.
 @requires(network)
 pub Int dial_endpoint(Endpoint e) {
-    Int fd = resid_tcp_connect(e.host, e.port);
-    if (fd < 0 || !e.public_only) { return fd; }
+    if (!e.public_only) { return resid_tcp_connect(e.host, e.port); }
+    Result(List(List(Int)), ResolveError) r = net_resolve(e.host);
+    return match r { Err(_) => -1, Ok(addrs) => dial_public(addrs, 0, e.port) };
+}
+
+// The first of `addrs` from i on that is public and answers on `port`.
+@requires(network)
+Int dial_public(List(List(Int)) addrs, Int i, Int port) {
+    if (i >= addrs.len()) { return -1; }
+    List(Int) a = addrs[i];
+    if (!addr_public(a)) { return dial_public(addrs, i + 1, port); }
+    Int fd = net_connect_addr(a, port);
+    if (fd < 0) { return dial_public(addrs, i + 1, port); }
     if (!peer_private(resid_tcp_peer(fd))) { return fd; }
     _ = resid_tcp_close(fd);
-    return -1;
+    return dial_public(addrs, i + 1, port);
 }
+
+// Whether a relay may send anything to the address `a`: public by its own
+// rule (addr_private) and by the runtime's (net_addr_is_public).
+pub Bool addr_public(List(Int) a) { return !addr_private(a) && net_addr_is_public(a); }
 
 // resid_tcp_peer's [n, address (n bytes), port_hi, port_lo]: whether the
 // address is not a public one (addr_private); true when there is none.

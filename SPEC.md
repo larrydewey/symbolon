@@ -3301,15 +3301,13 @@ HOST:PORT,...` (the household box of Section 20.5 passes its own
 witness ports under each of its names and the witnesses the household
 named, so a stranger's log cannot make it call another address on the
 LAN); a log naming one is refused with 403 before any call, and so is a
-device's sign-in to such a log. Host names are judged as written: one
-that resolves to an internal address is not caught (R4-8, accepted: the
-runtime offers no name resolution to check, and pin, an address before
-connecting). What remains is a blind request: the relay learns whether
-something answers there, never a response, since a time or a co-signature
-counts only signed by the witness key the log names, and the log's own
-events must be valid offline first. An operator on an internal network
-should resolve such names outside it, or filter the relay's outbound
-traffic. IPv6 literals are never called (a URL with more than one ":" is
+device's sign-in to such a log. A host name passes that check as
+written, and is judged again where it is called (R4-8): the relay
+resolves it once and dials only a public one of its addresses, as that
+literal address, so a second lookup cannot rebind it, and a name that
+resolves only to internal addresses is sent nothing, not even a
+connection attempt; TLS is then verified against the name. An operator
+on an internal network may still filter the relay's outbound traffic. IPv6 literals are never called (a URL with more than one ":" is
 not an endpoint). The relay runs at
 most two claims of one log at a time (leases in its store, taken over
 after two minutes; 429 beyond), starts no new round of witness calls

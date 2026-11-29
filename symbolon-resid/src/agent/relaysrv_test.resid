@@ -1431,6 +1431,43 @@ test "a witness whose name resolves to a loopback address is called only when th
     expect(stopped >= 0).toBeTrue();
 }
 
+// R4-8: a name that resolves to an internal address is not even connected
+// to (no blind port probe), whether the call is plain HTTP or HTTPS: the
+// listener accepts only the connection that stops it.
+@requires(filesystem, network, clock(readonly), declassify)
+test "a relay makes no connection to a witness whose name resolves to a loopback address (R4-8)" {
+    expect(addr_public([8, 8, 8, 8])).toBeTrue();
+    expect(addr_public([192, 0, 2, 1])).toBeFalse();
+    expect(addr_public([127, 0, 0, 1])).toBeFalse();
+    expect(addr_public([32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])).toBeFalse();    // 2001:db8::1
+    Int lfd = http_listen_at("127.0.0.1", 0);
+    Int port = http_bound_port(lfd);
+    HttpLimits lim = HttpLimits { .head_max = 8192, .body_max = 65536, .requests_max = 100, .request_ms = 5000, .reply_ms = 5000, .open_max = 64 };
+    HttpTurn(Int, Int) closure(Int, HttpRequest) h = lambda(a, r) { counting(a, r) };
+    HttpStep(Int) closure(Int, Int) t = lambda(a, k) { fake_tick(a, k) };
+    Bool closure(Int) keep = lambda(a) { a >= 0 };
+    Result(HttpLoopEnd(Int), RegionError) srv = spawn (network(readonly)) {
+        return http_state_loop_until(lfd, 0, h, t, keep, lim, 0);
+    };
+    Str alias = loopback_alias();
+    List(Str) names = if (str_len(alias) > 0) { ["localhost", "127.0.0.1", alias] } else { ["localhost", "127.0.0.1"] };
+    expect(no_dial(names, 0, port)).toBeTrue();
+    Int stopped = stop_fake(port);
+    HttpLoopEnd(Int) end = srv else { HttpLoopEnd { .accepted = -1, .state = 0 } };
+    _ = resid_tcp_close(lfd);
+    expect(end.accepted).toEqual(1);
+    expect(stopped >= 0).toBeTrue();
+}
+
+@requires(network, clock(readonly), declassify)
+Bool no_dial(List(Str) names, Int i, Int port) {
+    if (i >= names.len()) { return true; }
+    Endpoint e = Endpoint {.host = names[i], .port = port, .ca = "", .token = "", .public_only = true};
+    Endpoint et = Endpoint {.host = names[i], .port = port, .ca = "-", .token = "", .public_only = true};
+    Bool ok = dial_endpoint(e) < 0 && http_call_ep(e, "POST", "/time", [1]).status == 0 && http_call_ep(et, "POST", "/time", [1]).status == 0;
+    return ok && no_dial(names, i + 1, port);
+}
+
 // A public name is still called, over TLS verified against the name (when
 // this machine reaches the Internet at all).
 @requires(filesystem, network, clock(readonly), declassify)
