@@ -157,7 +157,54 @@ expect_count 0 "after 10 unlocks once updated"
 agent device status "$W/d" > "$W/st.out" 2>&1
 grep -q "security-update due" "$W/st.out" && fail "still due after the update"
 echo "a device without its order: due an update; the update (both PINs) writes it; unlocks then cost nothing"
+
+# ── The move to format 3, cut short before its record (SPEC 9.4) ──
+# Run again with both PINs: no lockout count, the unlock order unchanged.
+cp "$W/d/unlock-order" "$W/order.before"
+sed -i 's/ keys-v3//' "$W/d/security-update"
+agent device status "$W/d" > "$W/st.out" 2>&1
+grep -q "security-update due" "$W/st.out" || fail "a device not in format 3 is not due an update"
+reset
+printf '%s\n%s\n' "$NP" "$ND" | agent device security-update "$W/d" "$W/none.primes" > "$W/su.out" 2> "$W/su.err" || fail "security-update (format 3): $(cat "$W/su.err") $(cat "$W/su.out")"
+grep -q "the profiles are in format 3" "$W/su.out" || fail "update: $(cat "$W/su.out")"
+expect_count 0 "after the move to format 3"
+cmp -s "$W/d/unlock-order" "$W/order.before" || fail "the move to format 3 changed the unlock order"
+for i in $(seq 5); do
+  opens "$W/d" "$NP" || fail "the PIN did not open after the move"
+  opens "$W/d" "$ND" || fail "the duress PIN did not open after the move"
+done
+expect_count 0 "after 10 unlocks in format 3"
+echo "format 3 run again with both PINs: lockout count 0, the unlock order as it was, unlocks cost nothing"
 agent device forget "$W/d" > /dev/null 2>&1 || fail "device forget"
+
+# ── A device made in format 2 (OLD_BIN: an agent before format 3) ──
+if [ -x "${OLD_BIN:-}" ]; then
+  old() { ( ulimit -s unlimited; timeout 120 "$OLD_BIN" "$@" ); }
+  [ -f /proc/sys/kernel/yama/ptrace_scope ] && [ "$(cat /proc/sys/kernel/yama/ptrace_scope)" != 0 ] || old() { unshare -m bash -c 'mount -t tmpfs none /proc/sys/kernel && mkdir -p /proc/sys/kernel/yama && echo 1 > /proc/sys/kernel/yama/ptrace_scope && ulimit -s unlimited && exec timeout 120 "$@"' agent "$OLD_BIN" "$@"; }
+  printf '24682468\n13571357\n' | old device new "$W/o" 127.0.0.1 1 --fast-kdf > "$W/onew.out" 2> "$W/onew.err" || fail "device new (old agent): $(cat "$W/onew.err")"
+  [ "$(stat -c %s "$W/o/profile_a")" = 20737 ] || fail "the old agent did not write format 2"
+  cp "$W/o/unlock-order" "$W/oorder.before"
+  reset
+  opens "$W/o" 24682468 || fail "the PIN did not open a format-2 device: $(cat "$W/u.err")"
+  opens "$W/o" 13571357 || fail "the duress PIN did not open a format-2 device: $(cat "$W/u.err")"
+  printf '24682468\n50000001\n' | agent device pin "$W/o" > /dev/null 2> "$W/op1.err" && fail "a PIN change was taken in format 2"
+  printf '13571357\n50000001\n' | agent device pin "$W/o" > /dev/null 2> "$W/op2.err" && fail "a PIN change was taken in format 2 under the duress PIN"
+  cmp -s "$W/op1.err" "$W/op2.err" || fail "the refusals differ: $(cat "$W/op1.err") / $(cat "$W/op2.err")"
+  expect_count 0 "after unlocks and refused changes in format 2"
+  printf '24682468\n13571357\n' | agent device security-update "$W/o" "$W/none.primes" > "$W/osu.out" 2> "$W/osu.err" || fail "security-update (format 2 to 3): $(cat "$W/osu.err") $(cat "$W/osu.out")"
+  expect_count 0 "after the move from format 2"
+  cmp -s "$W/o/unlock-order" "$W/oorder.before" || fail "the move from format 2 changed the unlock order"
+  [ "$(stat -c %s "$W/o/profile_a")" = 20765 ] && [ "$(stat -c %s "$W/o/profile_b")" = 20765 ] || fail "not in format 3 after the update"
+  for i in $(seq 5); do
+    opens "$W/o" 24682468 || fail "the PIN did not open after the move from format 2"
+    opens "$W/o" 13571357 || fail "the duress PIN did not open after the move from format 2"
+  done
+  expect_count 0 "after 10 unlocks once moved from format 2"
+  echo "a device made in format 2: opens, refuses changes alike, moves with both PINs at lockout count 0, its unlock order kept"
+  agent device forget "$W/o" > /dev/null 2>&1 || fail "device forget (format 2)"
+else
+  echo "(no OLD_BIN: the move from a device made in format 2 is not run)"
+fi
 
 # ── A device without a duress PIN ──
 printf '24682468\n\n' | agent device new "$W/s" 127.0.0.1 1 --fast-kdf > "$W/new.out" 2> "$W/new.err" || fail "device new (no duress PIN): $(cat "$W/new.err")"

@@ -78,7 +78,7 @@ printf '24682468\n' | run 300 "$BIN" device key add "$W/dev" main > "$W/add.log"
 [ "$(printf '24682468\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep -v "^fills ")" = "$(printf main | od -v -An -tx1 | tr -d ' \n')" ] || fail "key list"
 [ "$(printf '13571357\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep -v "^fills ")" = "$(printf main | od -v -An -tx1 | tr -d ' \n')" ] || fail "key list under the duress PIN"
 run 30 "$BIN" device key list "$W/dev" > /dev/null 2>&1 && fail "the key list was shown without the PIN"
-[ "$(stat -c %s "$W/dev/profile_a")" = 20737 ] && [ "$(stat -c %s "$W/dev/profile_b")" = 20737 ] && [ ! -e "$W/dev/security-keys" ] || fail "the profile files are not of format 2"
+[ "$(stat -c %s "$W/dev/profile_a")" = 20765 ] && [ "$(stat -c %s "$W/dev/profile_b")" = 20765 ] && [ ! -e "$W/dev/security-keys" ] || fail "the profile files are not of format 3"
 grep -q main "$W/dev/profile_a" "$W/dev/profile_b" && fail "a key's name is readable in the profile files"
 [ "$(get before)" = secret-0 ] || fail "vault get with the key: $(cat "$W/get.err")"
 put after secret-1 || fail "vault put with the key: $(cat "$W/put.log")"
@@ -135,6 +135,22 @@ present backup
 present main
 get after > /dev/null && fail "the removed key still opens it"
 echo "a backup key added and the first removed: only the backup opens it"
+
+# The move to format 3 cut short before its record (SPEC 9.4): changes are
+# refused under either PIN alike; the update, run again with both PINs,
+# asks each enrolled key for a touch and renews both wrap keys.
+present backup
+sed -i 's/ keys-v3//' "$W/dev/security-update"
+printf '24682468\n' | run 300 "$BIN" device key fills "$W/dev" any > "$W/f3r.log" 2>&1 && fail "a change was taken before the update finished"
+printf '13571357\n' | run 300 "$BIN" device key fills "$W/dev" any > "$W/f3d.log" 2>&1 && fail "a change was taken under the duress PIN before the update finished"
+[ "$(grep -v '^Finish' "$W/f3r.log")" = "$(grep -v '^Finish' "$W/f3d.log")" ] || fail "the refusals differ: $(cat "$W/f3r.log") / $(cat "$W/f3d.log")"
+grep -q "finish the security update first" "$W/f3r.log" || fail "refusal: $(cat "$W/f3r.log")"
+printf '24682468\n13571357\n' | run 600 "$BIN" device security-update "$W/dev" "$W/device.primes" > "$W/f3.log" 2>&1 || fail "security-update to format 3: $(cat "$W/f3.log")"
+grep -q "each under a new wrap key" "$W/f3.log" || fail "the wrap keys were not renewed: $(cat "$W/f3.log")"
+grep -q " keys-v3" "$W/dev/security-update" || fail "format 3 not recorded"
+[ "$(get after)" = secret-1 ] || fail "the backup key after the move: $(cat "$W/get.err")"
+[ "$(printf '13571357\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep -v "^fills ")" = "$(printf backup | od -v -An -tx1 | tr -d ' \n')" ] || fail "key list under the duress PIN after the move"
+echo "format 3 cut short: changes refused alike under either PIN; the update again renews the wrap keys with every key touched"
 
 present backup
 printf '24682468\n' | run 300 "$BIN" device key remove "$W/dev" backup > "$W/rm2.log" 2>&1 || fail "remove the last key: $(cat "$W/rm2.log")"

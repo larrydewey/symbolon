@@ -831,9 +831,8 @@ TPM profile the DK's authValue is `HKDF(DEK, "symbolon v1 tpm device key
 auth", 32)`: the DEK is in the real profile, which only the real PIN
 opens, so the DK is usable only after a local unlock with it, and a PIN
 change (of either PIN) does not touch the DK. A DK made before profile
-format 2 (Section 9.4) has `pin_stretch` as its authValue, and moves to a
-new handle at every change of the real PIN, until `device
-security-update` gives it the DEK's. Each profile has its own unlock key
+format 2 (Section 9.4) has `pin_stretch` as its authValue until `device
+security-update` gives it the DEK's (no PIN changes before then). Each profile has its own unlock key
 (two TPM HMAC keys, or two Keystore keys); which of the two is the real
 profile's is chosen at random at setup and recorded only inside the
 profiles, so the configuration, the handles and the Keystore aliases do
@@ -995,7 +994,15 @@ PIN, then the duress PIN or an empty line), which under the PIN only:
 5. in the TPM profile, writes the unlock order (Section 9.1), the duress
    PIN checked on the duress profile's unlock key, which the real
    profile's list names (no wrong-key try). A device that ran steps 1-4
-   before (`keys-v2` recorded, no `unlock-order`) runs this step alone.
+   before (`keys-v2` recorded, no `unlock-order`) runs this step alone;
+6. moves the profiles to format 3 (Section 9.4, Migration), the duress
+   PIN again asked of its own unlock key alone, so that on a TPM a
+   correct duress PIN costs no lockout count; nothing about the unlock
+   keys, their handles and authValues or the unlock order changes. A
+   device that ran steps 1-5 before (`keys-v2` recorded, no `keys-v3`)
+   runs this step alone. On an unprotected device still under the legacy
+   Argon2id parameters, this step comes before the move to the new ones
+   (Section 9.1), which then writes as any PIN change does.
 
 The reminder depends only on whether the device directory holds the file
 `security-update` (written by `device new` and at the end of the update)
@@ -1026,57 +1033,89 @@ touched, besides the PIN, before a device opens its profiles
   `hmac-secret` output O for a 32-byte salt the device chose (a second
   touch). The salt is the same for every key of a device; O differs per
   credential.
-- **Profile files (format 2).** Each profile is one file, `profile_a` or
+- **Profile files (format 3).** Each profile is one file, `profile_a` or
   `profile_b` (which one is real is random and not recorded), always
-  20737 bytes, with or without keys and with or without a duress PIN:
+  20765 bytes, with or without keys and with or without a duress PIN:
   `hdr` (60: a random 32-byte list key L sealed with AES-256-GCM under
   `HKDF(unlock_key, "symbolon v1 key list")`), `list` (8220: the
-  profile's key list, padded to 8192 bytes, under L), `wblob` (4152:
-  the profile's blob of Section 9.2 under the profile's own random wrap
-  key W) and `slot` (8305: the profile's update slot, below). The list
-  holds the `hmac-secret` salt, which unlock key is the profile's, the
-  seed of the profile's own slot key pair P (HPKE, suite 16,1,2), the
-  other profile's slot public key, and per enrolled key its name,
-  credential ID, public key and W sealed under HKDF(O); with no key
-  enrolled, W itself. The real profile's list also holds the other
-  profile's L and W, so the principal's key changes reach the duress
-  profile (below). A device without a duress PIN has random bytes in the
-  other file's first three parts and a slot sealed to a key no one holds.
-  Every write of a profile file replaces it whole (a new file, synced to
-  disk, renamed over the old one, the directory synced), so a PIN change
-  or a key change is all or nothing for each file.
+  profile's key list, padded to 8192 bytes, under L), `owblob` (4180: the
+  profile's blob of Section 9.2 under the profile's own random wrap key
+  W, `wblob = iv || AES-256-GCM(W, blob)`, itself sealed as `iv ||
+  AES-256-GCM(K_X, wblob)` with AAD `"symbolon v3 profile outer X "`
+  followed by SHA-256 of the same file's `hdr || list`) and `slot` (8305:
+  the profile's update slot, below). K_a and K_b are random 32-byte keys
+  named by file (`profile_a` is under K_a), not by profile, and both
+  lists hold both (`outer KA KB`); they are made at `device new` or the
+  move to format 3 and never renewed. The list holds the `hmac-secret`
+  salt, which unlock key is the profile's, the seed of the profile's own
+  slot key pair P (HPKE, suite 16,1,2), the other profile's slot public
+  key, the outer keys, and per enrolled key its name, credential ID,
+  public key and W sealed under HKDF(O); with no key enrolled, W itself.
+  The real profile's list also holds the other profile's L and W, so the
+  principal's key changes reach the duress profile (below); the duress
+  profile's list holds `wfor`, its W sealed to the real profile's slot
+  key (HPKE, info `"symbolon v3 profile wfor"`), from when it last
+  renewed it. Every line but the keys fits a fixed reserve of 1024 bytes
+  at its longest (990), so both lists hold the same keys. A device
+  without a duress PIN has random bytes in the other file's first three
+  parts (its `owblob` random again at every change) and a slot sealed to
+  a key no one holds. Every write of a profile file replaces it whole (a
+  new file, synced to disk, renamed over the old one, the directory
+  synced), so a PIN change or a key change is all or nothing for each
+  file. A file's format is read from its size; format 2 (20737 bytes) had
+  the `wblob` itself as its third part and no outer keys.
 - **Update slot.** The last part of each file is an HPKE (base mode,
   info `"symbolon v1 profile update slot"`) ciphertext to that profile's
   P of 32 + 8192 bytes: either zeros (empty), or the profile's L followed
-  by its whole key list as it is to be. Every key or PIN change, under
-  either PIN, writes both files, `profile_a` then `profile_b`: the
-  changing profile's file with all four parts sealed afresh (its header
-  and list under fresh IVs, its blob re-wrapped, its own slot empty), and
-  the other file with its slot alone replaced, its other parts copied as
-  they were. Under the real PIN the slot written carries the duress
-  profile's list as it is to be (a key added or removed there too, or the
-  list as it is, so that a pending one is not lost); under the duress PIN,
-  and on a device without one, it is empty. When the duress profile is
-  opened, its list is the slot's when the slot opens under its P and
-  starts with its L (only the real profile, which holds that L, can write
-  one), and its next change writes that list into its own file and empties
-  its slot; nothing is written at an opening. The real profile takes
-  nothing from its slot: the duress profile holds the real profile's slot
-  public key, not its L or W, so it can fill the real profile's slot (and
-  must, to write as the real profile writes) but neither read nor alter
-  anything the real profile holds.
+  by its whole key list as it is to be. Every change, under either PIN
+  (a key added or removed, a PIN change, the fill policy, and under the
+  real PIN an enrolment's or a recovery's new blob), writes both files,
+  `profile_a` then `profile_b`: the changing profile's file with all four
+  parts sealed afresh (its header and list under fresh IVs, its blob
+  wrapped again, its own slot empty), and in the other file its `hdr` and
+  `list` copied byte for byte, its outer layer sealed afresh over its
+  `wblob` (a fresh IV; a new `wblob` only when the real profile renews
+  the duress profile's W, below) and its slot replaced: parts 1111 in one
+  file and 0011 in the other, both 20765 bytes, under either PIN. Under
+  the real PIN the slot written carries the duress profile's list as it
+  is to be (a key added or removed there too, or the list as it is, so
+  that a pending one is not lost); under the duress PIN, and on a device
+  without one, it is empty. When the duress profile is opened, its list
+  is the slot's when the slot opens under its P and starts with its L
+  (only the real profile, which holds that L, can write one), and its
+  next change writes that list into its own file and empties its slot;
+  nothing is written at an opening. The real profile takes nothing from
+  its slot: the duress profile holds the real profile's slot public key,
+  not its L or W, so it can fill the real profile's slot (and must, to
+  write as the real profile writes) but neither read nor alter anything
+  the real profile holds; under the real file's outer layer, which it can
+  take off and seal again, it finds only the real `wblob`, under a W it
+  never has. Every change does the same work under either PIN (one HPKE
+  seal, one opening of a `wfor`-sized ciphertext, the other file's blob
+  opened and wrapped again, under random keys where there is nothing to
+  do), as the openings of the other list and slot already were. A change
+  whose other file's outer layer does not open (a damaged file) is
+  refused, and nothing written, under either PIN alike; without a duress
+  PIN the decoy's outer layer is simply random again.
 - **Sealing.** Adding a key seals the profile's W under the new key's O
-  in the profile's list and takes W itself out of it; W does not change,
-  under either PIN. So a copy of the files taken before the first key,
-  with the PIN, still opens the blobs written after it (not only the
-  contents it held then). A fresh W for the real profile alone would tell
-  whoever holds such a copy which PIN they have (its W would open the
-  duress blob and not the real one), and the duress profile's W cannot be
-  renewed with it while a change writes only the other file's slot.
-  Closing this needs a later format: an outer layer on each file's blob
-  under a key both profiles hold, so that every change re-wraps both
-  files' blobs and the real profile can renew both W. A backup key is a
-  second entry.
+  in the profile's list and takes W itself out of it. A profile's W is
+  renewed when its list goes from no key to one or more, the same rule
+  under either PIN: under the real PIN its own W, and, when the key it
+  mirrors into the duress list is that list's first, the duress
+  profile's W inside the duress file's outer layer (the real profile
+  opens the duress `wblob` with the duress W it holds, wraps the blob
+  again under a new one, seals the mirrored entry to it and keeps it);
+  under the duress PIN the duress profile's own, which it also seals to
+  the real profile's slot key as `wfor`. The real profile takes a `wfor`
+  only when the W it gives opens the duress `wblob` (otherwise it keeps
+  the W it has, or the duress list's own when that list has no key), so
+  that it keeps sealing the keys it mirrors to the right W; nothing else
+  passes from the duress profile to the real one. Removing a key renews
+  nothing. So a copy of the files taken before a profile's first key,
+  opened with that profile's PIN, no longer opens what is sealed after
+  it, and "the copy's W opens the blob now" holds exactly while the list
+  the PIN shows has had no key since the copy, whichever PIN it is. A
+  backup key is a second entry.
 - **Opening.** The PIN's unlock key opens its profile's list (both
   headers are always tried); a wrong PIN opens none, and no key is asked
   for. With keys in the list, the device asks the present key for its
@@ -1107,6 +1146,49 @@ touched, besides the PIN, before a device opens its profiles
   security-update` (Section 9.2), which keeps every enrolled key for both
   profiles (the duress profile's entries reach its new W through its
   list's `via`, W sealed under the old one).
+- **Moving to format 3.** A device in format 2 (or 1) still opens under
+  either PIN, and nothing changes its profiles but `device
+  security-update` (Section 9.2, step 6): a key added or removed, a PIN
+  change and the fill policy are refused before any PIN is tried, with
+  "finish the security update first: symbolon device security-update
+  DIR", whichever PIN it is (an enrolment or a recovery on a device whose
+  files are both still in format 2 rewrites the real file as format 2
+  did). The move runs under the PIN with the duress PIN second (an empty
+  line on a device without one): made under one PIN, it would succeed
+  under the real PIN and be refused under the duress PIN, which would
+  tell them apart. It opens both lists and both blobs, makes new K_a and
+  K_b, and renews both W only if every key enrolled in either list is
+  touched during the update (each entry is then sealed again to its new
+  W, without `via`); otherwise neither, and it says so plainly: a copy of
+  the files from before the first key then still opens what they hold,
+  until the keys are removed and enrolled again. It builds both files in
+  memory, each with its pending list taken in and its slot empty, checks
+  each under its PIN's unlock key, and writes the duress profile's file
+  whole, then the real one's, then the record `security-update` (with
+  `keys-v3`, itself written whole). Cut short, both PINs still open (each
+  file is read in its own format), changes are still refused, and running
+  the update again finishes it (the duress list's `wfor` gives the real
+  profile the duress W even when only the duress file was written).
+  Format-2 files under a record naming `keys-v3` open under no PIN, with
+  the same message whichever PIN ("this device's profile files are older
+  than its record of the security update ..."), and once a device is in
+  format 3 the agent never writes a 20737-byte file. Agents before
+  format 3 read a format-3 file as a wrong PIN and write nothing, so the
+  agent and the app are updated together.
+- **Residual risks (format 3).** Rolling back the profile files and the
+  record together (to a copy of all three from before the move, or from
+  before a key was enrolled) is not detected; a TPM NV monotonic counter
+  is later work. Which file was written whole still says which profile
+  made a change (Section 14.2, Residual risk). K_a and K_b are never
+  renewed, so whoever has a PIN and a copy of the files can take off both
+  outer layers of any later copy; under them each finds only what its
+  own W opens, and sees whether the other file's `wblob` was replaced (as
+  at the real profile's first key). That tells such a holder nothing it
+  could not read already: the decrypted list itself says which profile
+  it is (only the real one holds the other's L and W). What the formats
+  hide is, from whoever has no PIN, which parts changed. The duress
+  PIN's holder can read its own slot, and so a real change it has not
+  taken in yet (Section 14.2).
 - **Transport.** USB keys over CTAPHID, through Resid's isolated device
   host (`lib/dev/fido.resid`): the host writes only to a hidraw node whose
   report descriptor declares the FIDO usage page, and waits up to 45 s for
@@ -1771,13 +1853,16 @@ same, and what they change lasts, for the duress profile only.
   PIN change, under either PIN and with or without a duress PIN, writes
   `profile_a` then `profile_b`, each whole (a new file, synced, renamed,
   the directory synced), of the same size; in one of them every part
-  changes, in the other only the update slot, an HPKE ciphertext of one
-  size whether it carries a list (a real change) or nothing (a duress
-  change). A copy of the files before and after a change made under the
-  duress PIN therefore looks like one made under the real PIN, and the
-  real profile still opens exactly as it did (the duress profile can
-  write only the real file's slot, which the real profile does not read).
-  Nothing else is written: no trace of the writes is kept.
+  changes, in the other only the outer layer (sealed afresh, under a key
+  both profiles hold) and the update slot, an HPKE ciphertext of one size
+  whether it carries a list (a real change) or nothing (a duress change).
+  A copy of the files before and after a change made under the duress PIN
+  therefore looks like one made under the real PIN, and the real profile
+  still opens exactly as it did (the duress profile can seal again only
+  the real file's outer layer, over the real `wblob` it cannot open, and
+  write its slot, which the real profile does not read). The real
+  profile's enrolment and recovery writes have the same pattern. Nothing
+  else is written: no trace of the writes is kept.
 - The work has one pattern: at every unlock each profile opens its own
   update slot and reads it as a list (the real one then keeps its own),
   and every change opens the other file's list and slot (under the
@@ -1794,18 +1879,18 @@ on a device without a duress PIN, the only) profile, but copies taken
 over a period in which the coercer changed nothing can show the other
 file written whole, which happens only on a device with a live second
 profile (a device without a duress PIN rewrites its random file's slot
-alone). Changes to the real profile alone (an enrolment, a recovery, the
-security update) rewrite its file without the slot pattern; they are
-refused under the duress PIN (Section 14.3). Under the duress PIN the
+alone). The security update writes both files whole, with both PINs
+given (Section 9.4, Migration to format 3); it is refused under the
+duress PIN (Section 14.3). Under the duress PIN the
 duress profile can read its own slot, so a real key change it has not
 yet taken in is visible to whoever holds the duress PIN, as the key it
 asks for is. A new duress PIN equal to the real one is acted, so the old
 duress PIN still opens the duress profile. On a device made before format
-2 (Section 9.4), until `device security-update`: the key list is in the
-clear, a key change under the duress PIN is refused as needing the
-update (as under the real PIN), in TPM mode a real PIN change moves the
-DK as well, and the unlock keys' handles show which is real; the update
-moves both to a random pair of handles (Section 9.2, step 4).
+3 (Section 9.4), until `device security-update`, every change is refused
+as needing the update, before any PIN is tried, under either PIN alike;
+before format 2 the key list is also in the clear and the unlock keys'
+handles show which is real, until the update moves both to a random pair
+of handles (Section 9.2, step 4).
 
 ### 14.3 Containment
 
