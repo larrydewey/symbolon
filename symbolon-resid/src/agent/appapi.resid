@@ -1,0 +1,259 @@
+// The application API (SPEC 22.4): messages, the head an application
+// sees, recovery events, and the allow list. Pure: the socket, the log and
+// the cosigner are src/agent/appd.resid's.
+//
+// A frame is a 4-byte big-endian length and one deterministic CBOR map:
+//
+//   request   {1: method, 2: id, ? 3: arguments}
+//   response  {2: id, 4: status, ? 5: result}
+//   event     {2: 0, 6: name, 5: body}        a subscription's notification
+
+import "../types.resid";
+import "../core/log.resid";
+import "cborv.resid";
+import "crypto.resid";
+
+pub Int api_version() { return 1; }
+pub Int max_frame() { return 1048576; }
+
+pub Int st_ok() { return 0; }
+pub Int st_refused() { return 1; }
+pub Int st_locked() { return 2; }
+pub Int st_unavailable() { return 3; }
+pub Int st_unknown() { return 4; }
+
+// ─── Frames ──────────────────────────────────────────────────────────
+
+pub List(Int) frame(List(Int) b) {
+    Int n = b.len();
+    return [(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255].concat(b);
+}
+
+// The length a 4-byte header announces, or -1 when it is short or over
+// max_frame().
+pub Int frame_len(List(Int) h) {
+    if (h.len() < 4) { return -1; }
+    Int n = ((h[0] * 256 + h[1]) * 256 + h[2]) * 256 + h[3];
+    return if (n < 1 || n > max_frame()) { -1 } else { n };
+}
+
+pub type AppReq = { Str method; Int id; Cv args; };
+
+// A request: a map with a text method, an id, and arguments (a map) or
+// none. None for anything else.
+pub Option(AppReq) request_decode(List(Int) b) {
+    Cv m = cv_decode(b)?;
+    Cv mv = cv_get(m, 1)?;
+    Str method = match mv { CvText(t) => t, _ => "" };
+    Int id = cv_int(cv_get(m, 2), -1);
+    Option(Cv) oa = cv_get(m, 3);
+    Cv args = oa else { CvMap([]) };
+    Bool args_ok = match args { CvMap(_) => true, _ => false };
+    if (str_len(method) == 0 || id < 0 || !args_ok) { return None; }
+    return Some(AppReq {.method = method, .id = id, .args = args});
+}
+
+pub List(Int) request_encode(Str method, Int id, Cv args) {
+    return cv_encode(CvMap([cv_ik(1, CvText(method)), cv_ik(2, CvInt(id)), cv_ik(3, args)]));
+}
+
+pub List(Int) response_encode(Int id, Int status, Option(Cv) result) {
+    List(CvPair) base = [cv_ik(2, CvInt(id)), cv_ik(4, CvInt(status))];
+    return cv_encode(CvMap(match result { None => base, Some(r) => base.concat([cv_ik(5, r)]) }));
+}
+
+pub List(Int) event_encode(Str name, Cv body) {
+    return cv_encode(CvMap([cv_ik(2, CvInt(0)), cv_ik(5, body), cv_ik(6, CvText(name))]));
+}
+
+// ─── The allow list (SPEC 22.4.1) ────────────────────────────────────
+
+// An allowed executable: the principal's name for it, its path when it
+// was allowed, the SHA-256 of the file, and its grants ("log", "duress",
+// "grant:PURPOSE"). name_only: the principal allowed it to be known by its
+// process name when the kernel hides its executable (a program that is
+// not dumpable, as every Resid program in secret mode is: SPEC 22.4.1).
+pub type AppEntry = { Str name; Str path; List(Int) digest; List(Str) grants; Bool name_only; };
+
+List(Cv) texts_cv(List(Str) xs, Int i, ListBuf(Cv) acc) {
+    if (i >= xs.len()) { return acc.finish(); }
+    return texts_cv(xs, i + 1, acc.push(CvText(xs[i])));
+}
+
+List(Str) texts_of(List(Cv) xs, Int i, ListBuf(Str) acc) {
+    if (i >= xs.len()) { return acc.finish(); }
+    Cv x = xs[i];
+    return texts_of(xs, i + 1, match x { CvText(t) => acc.push(t), _ => acc });
+}
+
+Cv entry_cv(AppEntry e) {
+    return CvMap([cv_ik(1, CvText(e.name)), cv_ik(2, CvText(e.path)), cv_ik(3, CvBytes(e.digest)), cv_ik(4, CvArr(texts_cv(e.grants, 0, ListBuf()))), cv_ik(5, CvBool(e.name_only))]);
+}
+
+List(Cv) entries_cv(List(AppEntry) es, Int i, ListBuf(Cv) acc) {
+    if (i >= es.len()) { return acc.finish(); }
+    return entries_cv(es, i + 1, acc.push(entry_cv(es[i])));
+}
+
+pub List(Int) apps_encode(List(AppEntry) es) { return cv_encode(CvArr(entries_cv(es, 0, ListBuf()))); }
+
+List(AppEntry) entries_of(List(Cv) xs, Int i, ListBuf(AppEntry) acc) {
+    if (i >= xs.len()) { return acc.finish(); }
+    Cv x = xs[i];
+    List(Int) d = cv_bytes(cv_get(x, 3));
+    AppEntry e = AppEntry {.name = cv_str(cv_get(x, 1)), .path = cv_str(cv_get(x, 2)), .digest = d, .grants = texts_of(cv_list(cv_get(x, 4)), 0, ListBuf()), .name_only = cv_bool(cv_get(x, 5), false)};
+    return entries_of(xs, i + 1, if (d.len() == 32 && str_len(e.name) > 0) { acc.push(e) } else { acc });
+}
+
+// The list in `b`; [] when it is empty or malformed.
+pub List(AppEntry) apps_decode(List(Int) b) {
+    if (b.len() == 0) { return []; }
+    Option(Cv) ov = cv_decode(b);
+    return match ov { None => [], Some(v) => match v { CvArr(xs) => entries_of(xs, 0, ListBuf()), _ => [] } };
+}
+
+pub Option(AppEntry) app_by_digest(List(AppEntry) es, List(Int) d, Int i) {
+    if (i >= es.len()) { return None; }
+    if (bytes_eq(es[i].digest, d)) { return Some(es[i]); }
+    return app_by_digest(es, d, i + 1);
+}
+
+// The name the kernel gives a process run from `path` (/proc/PID/comm):
+// the file's name, at most 15 bytes.
+pub Str comm_of(Str path) {
+    List(Str) parts = str_split(path, "/");
+    Str base = if (parts.len() > 0) { parts[parts.len() - 1] } else { path };
+    return if (str_len(base) > 15) { str_slice(base, 0, 15) } else { base };
+}
+
+// A peer whose executable the kernel hides, by its process name: only an
+// entry allowed by name matches (SPEC 22.4.1).
+pub Option(AppEntry) app_by_name(List(AppEntry) es, Str comm, Int i) {
+    if (i >= es.len() || str_len(comm) == 0) { return None; }
+    if (es[i].name_only && comm_of(es[i].path) == comm) { return Some(es[i]); }
+    return app_by_name(es, comm, i + 1);
+}
+
+// The list without `name`, then with `e` (an entry replaces one of its name).
+pub List(AppEntry) apps_with(List(AppEntry) es, AppEntry e) { return apps_without(es, e.name, 0, ListBuf()).concat([e]); }
+
+pub List(AppEntry) apps_without(List(AppEntry) es, Str name, Int i, ListBuf(AppEntry) acc) {
+    if (i >= es.len()) { return acc.finish(); }
+    return apps_without(es, name, i + 1, if (es[i].name == name) { acc } else { acc.push(es[i]) });
+}
+
+pub Bool has_grant(AppEntry e, Str g) { return has_text(e.grants, g, 0); }
+
+Bool has_text(List(Str) xs, Str x, Int i) {
+    if (i >= xs.len()) { return false; }
+    if (xs[i] == x) { return true; }
+    return has_text(xs, x, i + 1);
+}
+
+// A grant's spelling: "log", "duress" or "grant:" and a purpose.
+pub Bool grant_name_ok(Str g) {
+    if (g == "log" || g == "duress") { return true; }
+    Int n = str_len(g);
+    return n > 6 && n <= 70 && str_slice(g, 0, 6) == "grant:";
+}
+
+// What a method needs from the allow list: "" none, "?" an unknown method.
+pub Str grant_for(AppReq r) {
+    if (r.method == "hello") { return ""; }
+    if (r.method == "log_head" || r.method == "subscribe" || r.method == "recovery_status") { return "log"; }
+    if (r.method == "duress_state") { return "duress"; }
+    if (r.method == "cosign_grant") { return "grant:" + cv_str(cv_get(r.args, 1)); }
+    return "?";
+}
+
+// ─── What an application sees of the log (SPEC 22.4.2) ───────────────
+
+pub UInt(8) suite_in(VerifiedHead vh) { return if (vh.suite < 1) { 1 } else { vh.suite }; }
+
+Cv party_info(Party p) {
+    List(CvPair) base = [cv_ik(1, CvBytes(p.id)), cv_ik(2, CvInt((Int)p.kind)), cv_ik(3, CvText(p.label)), cv_ik(4, CvBytes(p.auth_key))];
+    return CvMap(if (p.sig2_key.len() > 0) { base.concat([cv_ik(5, CvBytes(p.sig2_key)), cv_ik(6, CvBytes(p.kem2_key))]) } else { base });
+}
+
+List(Cv) parties_info(List(Party) ps, Int i, ListBuf(Cv) acc) {
+    if (i >= ps.len()) { return acc.finish(); }
+    return parties_info(ps, i + 1, acc.push(party_info(ps[i])));
+}
+
+Cv pending_info_cv(PendingInfo p) { return CvMap([cv_ik(1, CvInt((Int)p.seq)), cv_ik(2, CvInt(p.tag)), cv_ik(3, CvInt(p.ready_at))]); }
+
+List(Cv) pendings_cv(List(PendingInfo) ps, Int i, ListBuf(Cv) acc) {
+    if (i >= ps.len()) { return acc.finish(); }
+    return pendings_cv(ps, i + 1, acc.push(pending_info_cv(ps[i])));
+}
+
+pub Cv pending_list(VerifiedHead vh) { return CvArr(pendings_cv(vh.pending_info, 0, ListBuf())); }
+
+// head-info: `at` is the witness time the head was verified at.
+pub Cv head_info(VerifiedHead vh, Int at) {
+    LogHead h = vh.head;
+    Quorum q = h.quorum;
+    return CvMap([cv_ik(1, CvBytes(h.log_id)), cv_ik(2, CvInt((Int)h.sequence)), cv_ik(3, CvBytes(h.digest)), cv_ik(4, CvInt((Int)suite_in(vh))),
+                  cv_ik(5, CvInt((Int)q.epoch)), cv_ik(6, CvInt((Int)q.t)), cv_ik(7, CvBytes(q.transcript_digest)),
+                  cv_ik(8, CvArr(parties_info(q.parties, 0, ListBuf()))), cv_ik(9, CvInt(at)), cv_ik(10, pending_list(vh)), cv_ik(11, CvInt(vh.vetoes))]);
+}
+
+// The restricted bit (SPEC 22.4.3): one byte of CBOR either way, so the
+// answer has the same size in both profiles.
+pub Cv duress_cv(Bool restricted) { return CvMap([cv_ik(1, CvBool(restricted))]); }
+
+// ─── Events (SPEC 22.4.3) ────────────────────────────────────────────
+
+pub Bool epoch_changed(VerifiedHead old, VerifiedHead new) {
+    return old.head.quorum.epoch != new.head.quorum.epoch || !bytes_eq(old.head.quorum.transcript_digest, new.head.quorum.transcript_digest);
+}
+
+// Whether anything an application follows changed: the head, the pending
+// set or the vetoes.
+pub Bool head_moved(VerifiedHead old, VerifiedHead new) {
+    return !bytes_eq(old.head.digest, new.head.digest) || old.pending_info.len() != new.pending_info.len() || old.vetoed.len() != new.vetoed.len();
+}
+
+pub type RecEvent = { UInt(64) seq; Int tag; Str state; Int ready_at; Bool contested; };
+
+Option(PendingInfo) pending_at(List(PendingInfo) ps, UInt(64) seq, Int i) {
+    if (i >= ps.len()) { return None; }
+    if (ps[i].seq == seq) { return Some(ps[i]); }
+    return pending_at(ps, seq, i + 1);
+}
+
+Bool has_seq(List(UInt(64)) xs, UInt(64) x, Int i) {
+    if (i >= xs.len()) { return false; }
+    if (xs[i] == x) { return true; }
+    return has_seq(xs, x, i + 1);
+}
+
+List(RecEvent) appeared(List(PendingInfo) news, List(PendingInfo) olds, Bool contested, Int i, ListBuf(RecEvent) acc) {
+    if (i >= news.len()) { return acc.finish(); }
+    PendingInfo p = news[i];
+    Bool known = match pending_at(olds, p.seq, 0) { None => false, Some(_) => true };
+    return appeared(news, olds, contested, i + 1, if (known) { acc } else { acc.push(RecEvent {.seq = p.seq, .tag = p.tag, .state = "pending", .ready_at = p.ready_at, .contested = contested}) });
+}
+
+List(RecEvent) gone(List(PendingInfo) olds, VerifiedHead new, Bool contested, Int i, ListBuf(RecEvent) acc) {
+    if (i >= olds.len()) { return acc.finish(); }
+    PendingInfo p = olds[i];
+    Bool still = match pending_at(new.pending_info, p.seq, 0) { None => false, Some(_) => true };
+    Str state = if (has_seq(new.vetoed, p.seq, 0)) { "vetoed" } else { "effective" };
+    return gone(olds, new, contested, i + 1, if (still) { acc } else { acc.push(RecEvent {.seq = p.seq, .tag = p.tag, .state = state, .ready_at = p.ready_at, .contested = contested}) });
+}
+
+// What happened to delayed events between two verified heads of one log:
+// each that appeared is pending; each that left was vetoed (a veto in the
+// log names it) or took effect.
+pub List(RecEvent) recovery_events(VerifiedHead old, VerifiedHead new) {
+    Bool contested = new.vetoes >= 2;
+    return appeared(new.pending_info, old.pending_info, contested, 0, ListBuf()).concat(gone(old.pending_info, new, contested, 0, ListBuf()));
+}
+
+// The events of a log first seen: every pending one.
+pub List(RecEvent) recovery_now(VerifiedHead vh) { return appeared(vh.pending_info, [], vh.vetoes >= 2, 0, ListBuf()); }
+
+pub Cv rec_event_cv(RecEvent e) {
+    return CvMap([cv_ik(1, CvInt((Int)e.seq)), cv_ik(2, CvInt(e.tag)), cv_ik(3, CvText(e.state)), cv_ik(4, CvInt(e.ready_at)), cv_ik(5, CvBool(e.contested))]);
+}

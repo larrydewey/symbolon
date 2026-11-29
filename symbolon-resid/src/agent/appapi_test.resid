@@ -1,0 +1,132 @@
+// The application API's messages, head and events (SPEC 22.4).
+
+import "../types.resid";
+import "../core/log.resid";
+import "appapi.resid";
+import "cborv.resid";
+import "crypto.resid";
+import "hash.resid";
+
+Party party(Int n, UInt(8) kind, Bool pq) {
+    return Party {.id = sha256_bytes([n]), .kind = kind, .auth_key = [4, n], .hpke_key = [], .label = f"p{n}", .attestation = NoAttestation,
+                  .sig2_key = if (pq) { [n, n, n] } else { [] }, .kem2_key = if (pq) { [n, n] } else { [] }};
+}
+
+VerifiedHead head(UInt(64) seq, UInt(32) epoch, List(PendingInfo) pend, List(UInt(64)) vetoed, Int vetoes, Bool pq) {
+    Quorum q = Quorum {.parties = [party(2, party_kind_device(), pq), party(3, party_kind_cosigner(), pq)], .t = 2, .root_pubkey = [], .epoch = epoch,
+                       .transcript_digest = sha256_bytes([(Int)epoch]), .kv_commits = []};
+    Policy p = Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0, .witnesses = [], .duress_window_sec = 600,
+                       .cosigner_policy = NoCosignerPolicy};
+    return VerifiedHead {.head = LogHead {.log_id = sha256_bytes([1]), .sequence = seq, .digest = sha256_bytes([(Int)seq]), .quorum = q, .policy = p},
+                         .witness_cosigs = [], .pending = [], .suite = if (pq) { 2 } else { 1 }, .time = 5000 + (Int)seq, .pending_info = pend, .vetoes = vetoes, .vetoed = vetoed};
+}
+
+PendingInfo pi(UInt(64) seq, Int tag, Int at) { return PendingInfo {.seq = seq, .tag = tag, .ready_at = at}; }
+
+Str states(List(RecEvent) es, Int i, Str acc) {
+    if (i >= es.len()) { return acc; }
+    return states(es, i + 1, acc + (if (i > 0) { " " } else { "" }) + f"{es[i].seq}:{es[i].tag}:" + es[i].state + (if (es[i].contested) { "!" } else { "" }));
+}
+
+test "frames carry a 4-byte length, at most 1 MiB" {
+    List(Int) f = frame([7, 8, 9]);
+    expect(hex_encode(f)).toEqual("00000003070809");
+    expect(frame_len(f[0..4])).toEqual(3);
+    expect(frame_len([0, 16, 0, 1])).toEqual(-1);
+    expect(frame_len([0, 0, 0, 0])).toEqual(-1);
+    expect(frame_len([0, 0])).toEqual(-1);
+}
+
+test "requests decode with a method, an id and map arguments, or not at all" {
+    List(Int) b = request_encode("cosign_grant", 7, CvMap([cv_ik(1, CvText("hythe unlock")), cv_ik(2, CvBytes([1, 2]))]));
+    Option(AppReq) r = request_decode(b);
+    expect(match r { None => "", Some(x) => x.method + f" {x.id} " + grant_for(x) }).toEqual("cosign_grant 7 grant:hythe unlock");
+    // No method, a negative id, arguments that are not a map, not CBOR.
+    expect(match request_decode(cv_encode(CvMap([cv_ik(2, CvInt(1))]))) { None => true, Some(_) => false }).toBeTrue();
+    expect(match request_decode(cv_encode(CvMap([cv_ik(1, CvText("hello")), cv_ik(2, CvInt(-1))]))) { None => true, Some(_) => false }).toBeTrue();
+    expect(match request_decode(cv_encode(CvMap([cv_ik(1, CvText("hello")), cv_ik(2, CvInt(1)), cv_ik(3, CvInt(5))]))) { None => true, Some(_) => false }).toBeTrue();
+    expect(match request_decode([255, 0]) { None => true, Some(_) => false }).toBeTrue();
+}
+
+test "each method names the grant it needs" {
+    expect(grant_for(AppReq {.method = "hello", .id = 1, .args = CvMap([])})).toEqual("");
+    expect(grant_for(AppReq {.method = "log_head", .id = 1, .args = CvMap([])})).toEqual("log");
+    expect(grant_for(AppReq {.method = "subscribe", .id = 1, .args = CvMap([])})).toEqual("log");
+    expect(grant_for(AppReq {.method = "recovery_status", .id = 1, .args = CvMap([])})).toEqual("log");
+    expect(grant_for(AppReq {.method = "duress_state", .id = 1, .args = CvMap([])})).toEqual("duress");
+    expect(grant_for(AppReq {.method = "export_vault", .id = 1, .args = CvMap([])})).toEqual("?");
+}
+
+test "responses and events are deterministic maps" {
+    // {2: 9, 4: 0, 5: {1: false}}
+    expect(hex_encode(response_encode(9, st_ok(), Some(duress_cv(false))))).toEqual("a30209040005a101f4");
+    // The restricted bit is one byte either way: the same size in both profiles.
+    expect(response_encode(9, st_ok(), Some(duress_cv(true))).len()).toEqual(response_encode(9, st_ok(), Some(duress_cv(false))).len());
+    expect(hex_encode(response_encode(3, st_locked(), None))).toEqual("a202030402");
+    expect(hex_encode(event_encode("epoch", CvInt(1)))).toEqual("a302000501066565706f6368");
+}
+
+test "the allow list round-trips and is matched by digest" {
+    AppEntry h = AppEntry {.name = "hythe", .path = "/usr/bin/hythed", .digest = sha256_bytes([42]), .grants = ["log", "duress", "grant:hythe unlock"], .name_only = true};
+    AppEntry o = AppEntry {.name = "other", .path = "/usr/bin/other", .digest = sha256_bytes([43]), .grants = ["log"], .name_only = false};
+    List(AppEntry) es = apps_decode(apps_encode([h, o]));
+    expect(es.len()).toEqual(2);
+    expect(match app_by_digest(es, sha256_bytes([42]), 0) { None => "", Some(e) => e.name + " " + e.path }).toEqual("hythe /usr/bin/hythed");
+    expect(match app_by_digest(es, sha256_bytes([44]), 0) { None => true, Some(_) => false }).toBeTrue();
+    expect(has_grant(es[0], "grant:hythe unlock")).toBeTrue();
+    expect(has_grant(es[1], "duress")).toBeFalse();
+    // Allowing a name again replaces its entry (an update: a new digest).
+    // A hidden peer is known by name only through an entry allowed so.
+    expect(match app_by_name(es, "hythed", 0) { None => "", Some(e) => e.name }).toEqual("hythe");
+    expect(match app_by_name(es, "other", 0) { None => true, Some(_) => false }).toBeTrue();
+    expect(comm_of("/opt/a/very-long-program-name")).toEqual("very-long-progr");
+    AppEntry h2 = AppEntry {.name = "hythe", .path = "/usr/bin/hythed", .digest = sha256_bytes([45]), .grants = ["log"], .name_only = false};
+    List(AppEntry) es2 = apps_with(es, h2);
+    expect(es2.len()).toEqual(2);
+    expect(match app_by_digest(es2, sha256_bytes([42]), 0) { None => true, Some(_) => false }).toBeTrue();
+    expect(apps_without(es2, "hythe", 0, ListBuf()).len()).toEqual(1);
+    expect(apps_decode([]).len()).toEqual(0);
+    expect(apps_decode([1, 2, 3]).len()).toEqual(0);
+    expect(grant_name_ok("grant:hythe unlock")).toBeTrue();
+    expect(grant_name_ok("grant:")).toBeFalse();
+    expect(grant_name_ok("vault")).toBeFalse();
+}
+
+test "head-info carries the epoch, parties and their suite-2 keys" {
+    Cv h = head_info(head(4, 2, [pi(4, 6, 90000)], [], 0, true), 5004);
+    expect(cv_int(cv_get(h, 2), -1)).toEqual(4);
+    expect(cv_int(cv_get(h, 4), -1)).toEqual(2);
+    expect(cv_int(cv_get(h, 5), -1)).toEqual(2);
+    expect(cv_int(cv_get(h, 6), -1)).toEqual(2);
+    expect(hex_encode(cv_bytes(cv_get(h, 7)))).toEqual(hex_encode(sha256_bytes([2])));
+    expect(cv_int(cv_get(h, 9), -1)).toEqual(5004);
+    List(Cv) ps = cv_list(cv_get(h, 8));
+    expect(ps.len()).toEqual(2);
+    expect(cv_bytes(cv_get(ps[1], 5)).len()).toEqual(3);
+    expect(cv_int(cv_get(ps[1], 2), -1)).toEqual(2);
+    List(Cv) pend = cv_list(cv_get(h, 10));
+    expect(cv_int(cv_get(pend[0], 2), -1)).toEqual(6);
+    // A suite-1 head: no LK or KK fields, suite 1 (a record kept as 0 reads 1).
+    Cv h1 = head_info(head(4, 2, [], [], 0, false), 5004);
+    expect(cv_int(cv_get(h1, 4), -1)).toEqual(1);
+    expect(match cv_get(cv_list(cv_get(h1, 8))[0], 5) { None => true, Some(_) => false }).toBeTrue();
+}
+
+test "recovery events: a recovery appears, is vetoed, is filed again and takes effect" {
+    VerifiedHead h0 = head(3, 1, [], [], 0, true);
+    VerifiedHead h1 = head(4, 1, [pi(4, 6, 90000)], [], 0, true);
+    expect(states(recovery_events(h0, h1), 0, "")).toEqual("4:6:pending");
+    VerifiedHead h2 = head(5, 1, [], [4], 1, true);
+    expect(states(recovery_events(h1, h2), 0, "")).toEqual("4:6:vetoed");
+    VerifiedHead h3 = head(6, 1, [pi(6, 6, 200000)], [4], 1, true);
+    expect(states(recovery_events(h2, h3), 0, "")).toEqual("6:6:pending");
+    // After two vetoes the next filing is contested (SPEC 13.4).
+    VerifiedHead h4 = head(8, 1, [pi(8, 6, 400000)], [4, 6], 2, true);
+    expect(states(recovery_events(h3, h4), 0, "")).toEqual("8:6:pending! 6:6:vetoed!");
+    // It takes effect: gone without a veto, and the epoch moves.
+    VerifiedHead h5 = head(8, 2, [], [4, 6], 2, true);
+    expect(states(recovery_events(h4, h5), 0, "")).toEqual("8:6:effective!");
+    expect(epoch_changed(h4, h5)).toBeTrue();
+    expect(epoch_changed(h3, h4)).toBeFalse();
+    expect(states(recovery_now(h4), 0, "")).toEqual("8:6:pending!");
+}

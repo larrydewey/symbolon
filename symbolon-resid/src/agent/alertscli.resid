@@ -50,12 +50,12 @@ import "httpserv.resid";
 // duress profile shares the device's identity; only the request key
 // differs, as run_sign_as does).
 @requires(declassify)
-Local local_of(DeviceConfig c, Unlocked u) {
+pub Local local_of(DeviceConfig c, Unlocked u) {
     return Local {.party = c.party, .cg = 0, .hpke_sk = if (u.kind == 2) { hpkeg_derive_keypair(16, u.duress.share).sk } else { device_hpke(u.real.dek).sk }};
 }
 
 @requires(device, declassify, network, environment)
-List(Int) sign_as(DeviceConfig c, Unlocked u, List(Int) tbs) {
+pub List(Int) sign_as(DeviceConfig c, Unlocked u, List(Int) tbs) {
     if (u.kind == 2) { return sw_sign(u.duress.subkey, tbs); }
     Result(List(Int), Str) r = dk_sign(c, u.real, u.st, tbs);
     return match r { Ok(v) => v, Err(_) => [] };

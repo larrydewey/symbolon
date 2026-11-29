@@ -2570,8 +2570,9 @@ For each connection the agent:
 2. identifies the executable by the SHA-256 of `/proc/PID/exe`, the file
    the kernel runs, never by a name or path the process gives;
 3. looks it up in the principal's allow list. An entry, made with
-   `symbolon app allow DIR NAME EXECUTABLE GRANT...` (with the PIN), holds
-   a name, the path, the file's SHA-256 and the grants: `log`, `duress`,
+   `symbolon app allow DIR NAME EXECUTABLE GRANT... [--name-only]` (with
+   the real PIN; the duress PIN is refused as a wrong one is), holds a
+   name, the path, the file's SHA-256 and the grants: `log`, `duress`,
    `grant:PURPOSE`. An executable not on the list, or asking beyond its
    grants, is refused (status 1);
 4. shows who asked: each request is written, with the name, pid, path and
@@ -2580,6 +2581,21 @@ For each connection the agent:
 
 An update of the application changes its digest, and the principal allows
 it again. Identity by path would accept a replaced binary.
+
+**Hidden executables.** The kernel hides `/proc/PID/exe` from processes of
+the same user when the peer is not dumpable, and a program that keeps
+secrets makes itself so: every Resid program in secret mode does, Hythe
+included, so that no process of the user can trace it or read its memory.
+The agent then cannot read what the peer runs. It matches such a peer only
+against an entry the principal allowed with `--name-only`, by the process
+name (`/proc/PID/comm`, the executable's file name), and the audit line
+says "by process name only". A process name is whatever the process sets,
+so for these applications the allow list records consent and nothing
+more; the grants it gives are the ones the principal chose for that name.
+A stronger identity for hardened programs needs the platform: a Linux
+security module label (`SO_PEERSEC`) where one confines the application,
+or, on Android, the calling package and its signing certificate (Section
+28, item 19).
 
 On Android the agent service checks the calling app's package and signing
 certificate, as for SSH (Section 16.1.1), in place of the digest.
@@ -2614,7 +2630,7 @@ head-info = {
   6 => uint,                                 ; t
   7 => digest,                               ; the epoch's transcript digest (quorum field 5)
   8 => [+ party-info],
-  9 => uint,                                 ; the witness time it was verified at
+  9 => uint,                                 ; the witness time of the head event
   10 => [* pending-info],
   11 => uint,                                ; consecutive vetoes of recoveries (2 or more: contested, 13.4)
 }
@@ -2652,12 +2668,13 @@ recovery-event = {
 | `subscribe` | `{1: [+ "epoch" / "recovery"]}` | `log` | no | `head-info`, then events |
 | `recovery_status` | | `log` | no | `[* pending-info]` |
 | `duress_state` | | `duress` | yes | `{1: bool}`: restricted |
-| `cosign_grant` | `{1: purpose, 2: bstr .size 32}` | `grant:PURPOSE` | yes | the grant (Section 12.5), as its signed bytes and signatures |
+| `cosign_grant` | `{1: purpose, 2: bstr .size 32}` | `grant:PURPOSE` | yes | the grant (Section 12.5): `{1: signed bytes, 2: ES256 signature, 3: composite signature or empty, 4: restricted, 5: time, 6: session id}` |
 
 - **`log_head`** is the agent's latest verified head (Section 8.3): the
   agent verifies the log at least every 60 seconds and at least four
   times per recovery delay (as Section 13.4 asks of devices), and answers
-  `unavailable` rather than a head older than that. An application MUST
+  `unavailable` once its head is two intervals old. A head behind the one
+  it holds, or another at the same sequence, is not taken (Section 8.4). An application MUST
   treat a lower sequence or a lower suite than one it saw as an attack and
   stop, as the agent does (Section 8.4).
 - **`subscribe`** sends the current head, then an `epoch` event (a
@@ -2676,8 +2693,10 @@ recovery-event = {
   both profiles.
 - **`cosign_grant`** asks the cosigner for a grant (Section 12.5) for the
   application's own request digest, signed by this device's DK, or by the
-  duress sub-key under the duress profile. A refused or unanswered request
-  is `unavailable`, whatever the cause, as in Section 14.3.
+  duress sub-key under the duress profile. The agent checks the grant
+  under the cosigner's keys, and that its restricted bit is this unlock's,
+  before it hands it on. A refused or unanswered request is
+  `unavailable`, whatever the cause, as in Section 14.3.
 
 #### 22.4.4 What an application holds
 
@@ -3115,7 +3134,8 @@ it are verified; this table is not a claim of security.
   predecessor's witness time.
 - An allowed application is trusted with the restricted bit and with
   grants for its purposes; on Linux the allow list does not stop malware
-  running as the user (22.4.1).
+  running as the user, and an application that hardens itself (Hythe) is
+  known to the agent by its process name only (22.4.1, B-11).
 - A filled password is a replayable secret. The page or app that receives
   it can keep it, and malware with accessibility access can read filled
   fields. 22.5 to 22.7 decide who receives a value and whether the
@@ -3540,6 +3560,9 @@ compromise rules under which the lemma must hold.
 17. Fixing B-01 for suite-1 logs without a migrate: a witness message
     that covers the time, adopted by witnesses and verifiers together.
 18. Suite-2 keys in hardware once secure elements run ML-DSA and ML-KEM.
+19. A strong local identity for applications that are not dumpable
+    (22.4.1): an LSM label, or a launcher the agent trusts that hands the
+    application a connected socket.
 
 ---
 
@@ -3972,7 +3995,7 @@ with the first implementation. Severities as in Appendix A.
 | B-08 | Medium | The restricted bit, once given to an application, can leak: shown on screen, logged, or answered with a different size or timing. | One bit, the same frame in both profiles, only to allowed executables with the `duress` grant; an application MUST NOT display it and refuses as 14.3 does (22.4.3). Residual: an application that does not follow this exposes the principal, which is why it needs the principal's allow. |
 | B-09 | Medium | A grant could be replayed for another request, or used by a party long after. | It binds the application's own request digest, the requester, the epoch and the cosigner's witness time; the application's party checks the digest and the request's lifetime (12.5). Session identifiers are single-use at the cosigner. |
 | B-10 | Medium | One application asks for another's purpose and spends its budget, or a compromised application on an unlocked device asks for grants at the limit. | Purposes are granted per executable (`grant:PURPOSE`, 22.4.1) and counted per device and purpose (12.5). Residual: a compromised allowed application gets grants up to its budget, as a compromised device gets signatures up to field 1. |
-| B-11 | Low | Executable identity by path accepts a replaced binary; by `cmdline`, any name. | The digest of `/proc/PID/exe`, read after the connection is accepted (22.4.1). Residual: a pid reused between the connection and the read, which needs the asking process to exit first. |
+| B-11 | Medium | Found while testing: a process that is not dumpable hides `/proc/PID/exe` from its own user, and every Resid program in secret mode is one, Hythe included. The digest check cannot see such an application; identity by path would accept a replaced binary, and by name, any program that names itself so. | The digest of `/proc/PID/exe` where the kernel shows it; for a hidden one, only an entry the principal allowed `--name-only`, by process name, said so in the audit (22.4.1). Residual: on Linux without a security module, a hardened application's identity is a name; a pid reused between the connection and the read needs the asking process to exit first. |
 | B-12 | Low | Suite-2 envelopes are not deniable. | Stated (6.3.4); between one principal's parties it costs nothing. |
 | B-13 | Low | `log_head` gives an allowed application the log id and every party's public keys. | Public by design (any holder of the log id can fetch the log); still behind the `log` grant. |
 

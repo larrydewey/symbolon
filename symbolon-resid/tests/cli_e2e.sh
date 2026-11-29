@@ -347,6 +347,38 @@ for f in bitwarden.csv chrome.csv firefox.csv keepassxc.csv; do run 60 "$BIN" de
 printf '2468\n' | run 300 "$BIN" device vault list "$W/dev" 2>/dev/null | grep -vx 'bank\|mail' | while IFS= read -r n; do printf '2468\n' | run 300 "$BIN" device vault delete "$W/dev" "$n" > /dev/null 2>&1 || fail "delete $n"; done
 [ "$(printf '2468\n' | run 300 "$BIN" device vault list "$W/dev" 2>&1 | sort | tr '\n' ' ')" = "bank mail " ] || fail "vault list after the imports were removed"
 echo "vault: Bitwarden, LastPass and 1Password exports (and 1Password CLI output) imported with folders; bad exports refused"
+# The application socket (SPEC 22.4) over this log: the verified head,
+# the restricted bit, a cosigner grant for "hythe unlock" (SPEC 12.5)
+# checked here under the cosigner's key, and a subscription that follows
+# the enrollment's new epoch and the recovery and veto below.
+printf '2468\n' | run 120 "$BIN" app allow "$W/dev" symbolon "$BIN" log duress "grant:hythe unlock" --name-only > "$W/aallow.log" 2>&1 || fail "app allow: $(cat "$W/aallow.log")"
+AS="$W/app.sock"
+printf '2468\n' | ( ulimit -s unlimited; exec "$BIN" app serve "$W/dev" "$AS" --poll 2 ) > "$W/app.log" 2>&1 & PIDS+=($!)
+for _ in $(seq 300); do [ -S "$AS" ] && break; sleep 0.1; done
+appcall() { run 120 "$BIN" app call "$AS" "$@"; }
+for _ in $(seq 60); do appcall log_head > "$W/ahead.log" 2>&1 && break; sleep 1; done
+grep -q "^result.4 1$" "$W/ahead.log" && grep -q "^result.5 1$" "$W/ahead.log" && grep -q "^result.6 2$" "$W/ahead.log" && grep -q "^result.8 \[3\]$" "$W/ahead.log" \
+  || fail "app log_head: $(cat "$W/ahead.log")"
+grep -q "^result.1 $LOG$" "$W/ahead.log" || fail "app log_head names another log"
+appcall duress_state > "$W/aduress.log" 2>&1; grep -q "^result.1 false$" "$W/aduress.log" || fail "app duress_state: $(cat "$W/aduress.log")"
+DG=$(python3 -c 'import hashlib; print(hashlib.sha256(b"a hythe share request").hexdigest())')
+appcall cosign_grant "hythe unlock" "$DG" > "$W/agrant.log" 2>&1 || fail "app cosign_grant: $(cat "$W/agrant.log"); $(tail -3 "$W/app.log")"
+grep -q "^result.4 false$" "$W/agrant.log" || fail "grant: $(cat "$W/agrant.log")"
+python3 - "$W/ahead.log" "$W/agrant.log" "$DG" <<'EOF' || fail "the grant does not verify under the cosigner's key"
+import sys
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, utils
+kv = lambda f: dict(l.rstrip('\n').split(' ', 1) for l in open(f) if ' ' in l)
+h, g = kv(sys.argv[1]), kv(sys.argv[2])
+cos = [h[f'result.8.{i}.4'] for i in range(3) if h[f'result.8.{i}.2'] == '2'][0]
+tbs, sig = bytes.fromhex(g['result.1']), bytes.fromhex(g['result.2'])
+assert bytes.fromhex(sys.argv[3]) in tbs and b'symbolon v1 cosign grant' in tbs and b'hythe unlock' in tbs
+key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), bytes.fromhex(cos))
+key.verify(utils.encode_dss_signature(int.from_bytes(sig[:32], 'big'), int.from_bytes(sig[32:], 'big')), tbs, ec.ECDSA(hashes.SHA256()))
+EOF
+appcall cosign_grant "other app" "$DG" > "$W/agrant2.log" 2>&1; grep -q "^status 1$" "$W/agrant2.log" || fail "a purpose not granted to the app: $(cat "$W/agrant2.log")"
+( run 3000 "$BIN" app call "$AS" subscribe epoch,recovery --count 3 --wait 3000 > "$W/asub.log" 2>&1 ) & SUBP=$!
+echo "app socket: the verified head, the restricted bit, a cosigner grant (OpenSSL), a purpose not given refused"
 # Enrollment (SPEC 11.1, 11.3): a second device joins; the quorum
 # re-shares to epoch 2; both devices sign for the same credential; the new
 # one reads the vault.
@@ -387,6 +419,12 @@ printf '2468\n' | run 300 "$BIN" device veto "$W/dev" > "$W/veto.log" 2>&1 || fa
 grep -q 'pending now 0' "$W/veto.log" || fail "veto: $(cat "$W/veto.log")"
 printf '3333\n' | run 300 "$BIN" device recover-release "$W/dev3" > "$W/rel2.log" 2>&1 && fail "the kit half was released after a veto"
 echo "recovery: pending, release refused before the delay, vetoed, still refused"
+# The subscriber saw the new epoch, then the recovery pending and vetoed.
+wait $SUBP || fail "the subscription: $(cat "$W/asub.log")"
+grep -q "^event epoch.5 2$" "$W/asub.log" && grep -q "^event epoch.8 \[4\]$" "$W/asub.log" || fail "no epoch event: $(cat "$W/asub.log")"
+grep -q "^event recovery.3 pending$" "$W/asub.log" && grep -q "^event recovery.3 vetoed$" "$W/asub.log" && grep -q "^event recovery.2 6$" "$W/asub.log" \
+  || fail "no recovery events: $(cat "$W/asub.log")"
+echo "app socket: a subscriber followed the enrollment's epoch 2 and the recovery, pending then vetoed"
 # The recovery again, past the delay: the witnesses restart with clocks
 # moved forward (the witness majority is trusted for time); the recovered
 # device gets the cosigner's half, assembles the kit's share, re-shares

@@ -1,0 +1,565 @@
+// The application socket (SPEC 22.4): `symbolon app serve | allow | list |
+// revoke | call`.
+//
+// `app serve DIR [SOCKET]` listens on a Unix socket the runtime keeps to
+// this user ($XDG_RUNTIME_DIR/symbolon/app.sock by default). A PIN line on
+// standard input unlocks the device for the session; an empty line (or
+// none) serves it locked. Each connection carries one request, except
+// `subscribe`, whose connection stays open for its events. For each, the
+// agent reads the peer's pid and uid (SO_PEERCRED), refuses another user,
+// identifies the executable by the SHA-256 of /proc/PID/exe and looks it up
+// in DIR/apps.cbor, the allow list `app allow` writes; it writes who asked
+// and what to DIR/app-audit and standard error.
+//
+// The log is verified at least every `poll` seconds (60, and at most a
+// quarter of the recovery delay); a head older than two intervals is not
+// given out. Events go to subscribers from verified heads only. The unlock
+// ends after `idle` seconds without a request (900, SPEC 9.3).
+
+import "../types.resid";
+import "../core/log.resid";
+import "../cosigner/cosigner.resid";
+import "../net/proto.resid";
+import "../net/services.resid";
+import "state.resid";
+import "common.resid";
+import "device.resid";
+import "session.resid";
+import "alertscli.resid";
+import "appapi.resid";
+import "cborv.resid";
+import "crypto.resid";
+import "word.resid";
+import "clock.resid";
+import "cose.resid";
+
+pub type Sub = { Int fd; Bool epoch; Bool recovery; };
+
+pub type AppD = {
+    Str dir; DeviceConfig c; Unlocked u; List(AppEntry) apps; Int uid;
+    Bool have; VerifiedHead vh; Int vh_at; Int tried_at;   // the latest verified head, and when (this clock)
+    Int poll; Int idle; Int last_use;
+    List(Sub) subs;
+};
+
+Unlocked no_unlock() {
+    return Unlocked {.kind = 0, .real = RealProfile {.share = [], .cc = [], .vault_key = [], .dek = [], .duress_hpke_pub = []},
+                     .duress = DuressFull {.share = [], .subkey = [], .vault_key = [], .hpke_priv = [], .tweaks = []}, .st = [], .wrap = []};
+}
+
+VerifiedHead no_head() {
+    return VerifiedHead {.head = LogHead {.log_id = [], .sequence = 0, .digest = [], .quorum = Quorum {.parties = [], .t = 0, .root_pubkey = [], .epoch = 0, .transcript_digest = [], .kv_commits = []},
+                                          .policy = policy_of_e0([])},
+                         .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = []};
+}
+
+AppD with_head(AppD d, Bool have, VerifiedHead vh, Int at, Int tried, Int poll, List(Sub) subs) {
+    return AppD {.dir = d.dir, .c = d.c, .u = d.u, .apps = d.apps, .uid = d.uid, .have = have, .vh = vh, .vh_at = at, .tried_at = tried,
+                 .poll = poll, .idle = d.idle, .last_use = d.last_use, .subs = subs};
+}
+
+AppD with_unlock(AppD d, Unlocked u, Int last_use) {
+    return AppD {.dir = d.dir, .c = d.c, .u = u, .apps = d.apps, .uid = d.uid, .have = d.have, .vh = d.vh, .vh_at = d.vh_at, .tried_at = d.tried_at,
+                 .poll = d.poll, .idle = d.idle, .last_use = last_use, .subs = d.subs};
+}
+
+// The configuration as on disk again (a grant moves the mailbox cursor).
+@requires(filesystem)
+AppD reloaded(AppD d) {
+    Option(DeviceConfig) oc = load_config(d.dir);
+    DeviceConfig c = oc else { d.c };
+    return AppD {.dir = d.dir, .c = c, .u = d.u, .apps = d.apps, .uid = d.uid, .have = d.have, .vh = d.vh, .vh_at = d.vh_at, .tried_at = d.tried_at,
+                 .poll = d.poll, .idle = d.idle, .last_use = d.last_use, .subs = d.subs};
+}
+
+AppD with_subs(AppD d, List(Sub) subs) { return with_head(d, d.have, d.vh, d.vh_at, d.tried_at, d.poll, subs); }
+
+// ─── The allow list ──────────────────────────────────────────────────
+
+@requires(filesystem)
+pub List(AppEntry) load_apps(Str dir) { return if (filesystem.exists(dir + "/apps.cbor")) { apps_decode(filesystem.read_bytes(dir + "/apps.cbor")) } else { [] }; }
+
+@requires(filesystem)
+Bool save_apps(Str dir, List(AppEntry) es) { return filesystem.write_bytes(dir + "/apps.cbor", apps_encode(es)); }
+
+Bool grants_ok(List(Str) gs, Int i) { return i >= gs.len() || (grant_name_ok(gs[i]) && grants_ok(gs, i + 1)); }
+
+// `symbolon app allow DIR NAME EXECUTABLE GRANT...` (the PIN on stdin): the
+// executable as it is now, by its SHA-256. The real PIN only: under the
+// duress PIN this is refused as a wrong PIN is, as other lasting changes are.
+@requires(filesystem, device, network, declassify, clock, environment, provision)
+pub Int app_allow(Str dir, Str name, Str exe, List(Str) grants, Bool name_only) {
+    Option(DeviceConfig) oc = load_config(dir);
+    if (str_len(name) == 0 || str_len(name) > 64 || !grants_ok(grants, 0) || grants.len() == 0) { return dfail("app allow DIR NAME EXECUTABLE GRANT... (grants: log, duress, grant:PURPOSE)"); }
+    if (!filesystem.exists(exe)) { return dfail("no such executable: " + exe); }
+    return match oc {
+        None => dfail("not set up"),
+        Some(c) => allow_unlocked(dir, unlock_dir(dir, c, read_pin()), AppEntry {.name = name, .path = exe, .digest = filesystem.sha256(exe), .grants = grants, .name_only = name_only})
+    };
+}
+
+@requires(filesystem)
+Int allow_unlocked(Str dir, Unlocked u, AppEntry e) {
+    if (u.kind != 1) { return dfail("wrong PIN"); }
+    if (!save_apps(dir, apps_with(load_apps(dir), e))) { return dfail("cannot write the allow list"); }
+    println("allowed " + e.name + " " + hex_encode(e.digest) + " " + str_join(e.grants, ",") + (if (e.name_only) { " (also by process name " + comm_of(e.path) + " when its executable is hidden)" } else { "" }));
+    return 0;
+}
+
+@requires(filesystem, device, network, declassify, clock, environment, provision)
+pub Int app_revoke(Str dir, Str name) {
+    Option(DeviceConfig) oc = load_config(dir);
+    return match oc {
+        None => dfail("not set up"),
+        Some(c) => revoke_unlocked(dir, unlock_dir(dir, c, read_pin()), name)
+    };
+}
+
+@requires(filesystem)
+Int revoke_unlocked(Str dir, Unlocked u, Str name) {
+    if (u.kind != 1) { return dfail("wrong PIN"); }
+    if (!save_apps(dir, apps_without(load_apps(dir), name, 0, ListBuf()))) { return dfail("cannot write the allow list"); }
+    println("revoked " + name);
+    return 0;
+}
+
+// `symbolon app list DIR`: "NAME SHA256 GRANTS PATH" per entry.
+@requires(filesystem)
+pub Int app_list(Str dir) {
+    _ = print_apps(load_apps(dir), 0);
+    return 0;
+}
+
+Bool print_apps(List(AppEntry) es, Int i) {
+    if (i >= es.len()) { return true; }
+    println(es[i].name + " " + hex_encode(es[i].digest) + " " + str_join(es[i].grants, ",") + " " + es[i].path + (if (es[i].name_only) { " name-only" } else { "" }));
+    return print_apps(es, i + 1);
+}
+
+// ─── Serving ─────────────────────────────────────────────────────────
+
+// The uid this process runs as, from /proc/self/status ("Uid:\treal\t...").
+@requires(filesystem)
+Int own_uid() {
+    List(Str) ls = str_split(filesystem.read_all("/proc/self/status"), "\n");
+    return uid_line(ls, 0);
+}
+
+Int uid_line(List(Str) ls, Int i) {
+    if (i >= ls.len()) { return -1; }
+    if (str_starts_with(ls[i], "Uid:")) {
+        List(Str) f = str_split(str_trim(str_slice(ls[i], 4, str_len(ls[i]))), "\t");
+        return if (f.len() > 0 && str_is_int(f[0])) { str_parse_int(f[0]) } else { -1 };
+    }
+    return uid_line(ls, i + 1);
+}
+
+Bool safe_word(Str s) { return str_len(s) > 0 && !str_contains(s, "'") && !str_contains(s, "\n") && !str_contains(s, " "); }
+
+// `symbolon app serve DIR [SOCKET]`
+@requires(filesystem, device, network, declassify, clock, environment, provision)
+pub Int app_serve(Str dir, Str sock0, Int poll, Int idle) {
+    Option(DeviceConfig) oc = load_config(dir);
+    return match oc {
+        None => dfail("not set up"),
+        Some(c) => serve_with(dir, c, sock0, poll, idle, read_pin())
+    };
+}
+
+@requires(filesystem, device, network, declassify, clock, environment, provision)
+Int serve_with(Str dir, DeviceConfig c, Str sock0, Int poll, Int idle, Str pin) {
+    Unlocked u = if (str_len(pin) > 0) { unlock_dir(dir, c, pin) } else { no_unlock() };
+    if (str_len(pin) > 0 && u.kind == 0) { return dfail("wrong PIN"); }
+    Str rt = environment.get("XDG_RUNTIME_DIR");
+    if (str_len(sock0) == 0 && !safe_word(rt)) { return dfail("XDG_RUNTIME_DIR is not set (the per-user runtime directory)"); }
+    Str sock = if (str_len(sock0) > 0) { sock0 } else { rt + "/symbolon/app.sock" };
+    Int l = resid_unix_listen(sock);
+    if (l == -2) { return dfail("another agent answers on " + sock); }
+    if (l == -3) { return dfail(sock + " is in a directory others can reach, or a file that is not this user's socket is there"); }
+    if (l < 0) { return dfail("cannot listen on " + sock); }
+    println("SYMBOLON_APP_SOCK=" + sock + (if (u.kind == 0) { " (locked)" } else { "" }));
+    Int now = clock_now_seconds();
+    AppD d = AppD {.dir = dir, .c = c, .u = u, .apps = load_apps(dir), .uid = own_uid(), .have = false, .vh = no_head(), .vh_at = 0, .tried_at = 0,
+                   .poll = if (poll > 0) { poll } else { 60 }, .idle = if (idle > 0) { idle } else { 900 }, .last_use = now, .subs = []};
+    return serve_loop(l, d);
+}
+
+@requires(filesystem, device, network, declassify, clock, environment, provision)
+Int serve_loop(Int l, AppD d) {
+    Int now = clock_now_seconds();
+    AppD d1 = if (d.tried_at == 0 || now - d.tried_at >= d.poll) { refresh(d, now) } else { d };
+    // The session ends after `idle` seconds without a request (SPEC 9.3).
+    AppD d2 = if (d1.u.kind != 0 && now - d1.last_use >= d1.idle) { lock_now(d1) } else { d1 };
+    Int cfd = resid_unix_accept_now(l);
+    AppD d3 = if (cfd >= 0) { on_conn(d2, cfd, now) } else { d2 };
+    _ = if (cfd < 0) { clock_sleep_ms(100) } else { 0 };
+    return serve_loop(l, d3);
+}
+
+AppD lock_now(AppD d) {
+    eprintln("app: the session ended (idle); unlock-dependent requests answer locked");
+    return with_unlock(d, no_unlock(), d.last_use);
+}
+
+// ─── The log, and events ─────────────────────────────────────────────
+
+@requires(filesystem, network, clock, declassify)
+AppD refresh(AppD d, Int now) {
+    if (d.c.log_id.len() == 0) { return with_head(d, false, d.vh, d.vh_at, now, d.poll, d.subs); }
+    Result(VerifiedHead, SymbolonError) r = verified_log_dir(d.dir, relay_ep(d.c), d.c.log_id);
+    return match r {
+        Err(_) => with_head(d, d.have, d.vh, d.vh_at, now, d.poll, d.subs),
+        Ok(vh) => fresh_head(d, vh, now)
+    };
+}
+
+@requires(network)
+AppD fresh_head(AppD d, VerifiedHead vh, Int now) {
+    // A head behind the one held, or another at its sequence, is a rollback
+    // or a fork (SPEC 8.4): keep the old one and let it go stale.
+    if (d.have && (is_rollback(d.vh.head, vh.head) || is_fork(d.vh.head, vh.head))) {
+        eprintln("app: the log went back or forked; the held head is kept and will go stale");
+        return with_head(d, d.have, d.vh, d.vh_at, now, d.poll, d.subs);
+    }
+    // At least four checks per recovery delay (SPEC 13.4).
+    Int quarter = (Int)vh.head.policy.recovery_delay_sec / 4;
+    Int poll = if (quarter > 0 && quarter < d.poll) { quarter } else { d.poll };
+    List(Sub) kept = if (d.have) { notify(d.subs, d.vh, vh, 0, ListBuf()) } else { d.subs };
+    return with_head(d, true, vh, now, now, poll, kept);
+}
+
+// Sends each subscriber what changed; one whose connection fails is dropped.
+@requires(network)
+List(Sub) notify(List(Sub) ss, VerifiedHead old, VerifiedHead new, Int i, ListBuf(Sub) acc) {
+    if (i >= ss.len()) { return acc.finish(); }
+    Sub s = ss[i];
+    Bool ok1 = !s.epoch || !epoch_changed(old, new) || resid_unix_send(s.fd, frame(event_encode("epoch", head_info(new, new.time))));
+    Bool ok2 = ok1 && (!s.recovery || send_events(s.fd, recovery_events(old, new), 0));
+    if (!ok2) { _ = resid_unix_close(s.fd); }
+    return notify(ss, old, new, i + 1, if (ok2) { acc.push(s) } else { acc });
+}
+
+@requires(network)
+Bool send_events(Int fd, List(RecEvent) es, Int i) {
+    if (i >= es.len()) { return true; }
+    if (!resid_unix_send(fd, frame(event_encode("recovery", rec_event_cv(es[i]))))) { return false; }
+    return send_events(fd, es, i + 1);
+}
+
+// ─── One connection ──────────────────────────────────────────────────
+
+@requires(network)
+List(Int) read_n(Int fd, Int n, List(Int) acc) {
+    if (acc.len() >= n) { return acc; }
+    List(Int) chunk = resid_unix_recv_some(fd, n - acc.len());
+    if (chunk.len() == 0) { return acc; }
+    return read_n(fd, n, acc.concat(chunk));
+}
+
+@requires(network)
+Option(List(Int)) read_frame(Int fd) {
+    Int n = frame_len(read_n(fd, 4, []));
+    if (n < 0) { return None; }
+    List(Int) b = read_n(fd, n, []);
+    return if (b.len() == n) { Some(b) } else { None };
+}
+
+@requires(network)
+Bool reply(Int fd, Int id, Int status, Option(Cv) result) { return resid_unix_send(fd, frame(response_encode(id, status, result))); }
+
+// Who asked, and what, in DIR/app-audit and on standard error.
+@requires(filesystem, clock)
+Bool audit(Str dir, Str who, Int pid, Str method, Int status) {
+    Str line = f"{clock_now_seconds()} app {who} pid {pid} {method} status {status}";
+    eprintln(line);
+    return filesystem.append_bytes(dir + "/app-audit", bytes_of(line + "\n"));
+}
+
+// The process's name (/proc/PID/comm), which it can set itself: shown,
+// and trusted only for an entry allowed by name.
+@requires(filesystem)
+Str claimed_name(Int pid) {
+    Str f = "/proc/" + f"{pid}" + "/comm";
+    if (!filesystem.exists(f)) { return ""; }
+    return printable(str_trim(filesystem.read_all(f)), 0, StrBuf());
+}
+
+Str printable(Str s, Int i, StrBuf acc) {
+    if (i >= str_len(s) || i >= 64) { return acc.finish(); }
+    Int c = str_char_at(s, i);
+    return printable(s, i + 1, acc.push(str_from_code(if (c >= 32 && c < 127) { c } else { 63 })));
+}
+
+@requires(filesystem, device, network, declassify, clock, environment)
+AppD on_conn(AppD d, Int fd, Int now) {
+    List(Int) peer = resid_unix_peer(fd);
+    Int pid = if (peer.len() == 3) { peer[0] } else { 0 };
+    Bool same_user = peer.len() == 3 && d.uid >= 0 && peer[1] == d.uid;
+    _ = resid_unix_deadline(fd, 2000);
+    Option(List(Int)) ob = if (same_user) { read_frame(fd) } else { None };
+    Option(AppReq) or = match ob { None => None, Some(b) => request_decode(b) };
+    return match or {
+        None => closed(d, fd, if (same_user) { reply(fd, 0, st_unknown(), None) } else { false }),
+        Some(r) => on_request(d, fd, pid, r, now)
+    };
+}
+
+@requires(network)
+AppD closed(AppD d, Int fd, Bool sent) { _ = resid_unix_close(fd); return d; }
+
+@requires(filesystem, device, network, declassify, clock, environment)
+AppD on_request(AppD d, Int fd, Int pid, AppReq r, Int now) {
+    // The executable the kernel runs for the peer, by its contents. The
+    // kernel hides it from this user when the peer is not dumpable (every
+    // Resid program in secret mode); then only an entry allowed by name
+    // matches, by the name the process gives itself.
+    Str exe = "/proc/" + f"{pid}" + "/exe";
+    List(Int) dg = if (pid > 0 && filesystem.exists(exe)) { filesystem.sha256(exe) } else { [] };
+    Bool hidden = dg.len() != 32;
+    Str comm = claimed_name(pid);
+    Option(AppEntry) oe = if (hidden) { app_by_name(d.apps, comm, 0) } else { app_by_digest(d.apps, dg, 0) };
+    Str g = grant_for(r);
+    Str who = match oe {
+        None => "unknown (" + comm + if (hidden) { ", executable hidden)" } else { ", sha256 " + hex_encode(dg) + ")" },
+        Some(e) => e.name + " (" + e.path + if (hidden) { ", by process name only)" } else { ")" }
+    };
+    if (g == "?") { _ = audit(d.dir, who, pid, r.method, st_unknown()); return closed(d, fd, reply(fd, r.id, st_unknown(), None)); }
+    return match oe {
+        None => refused(d, fd, who, pid, r),
+        Some(e) => if (str_len(g) > 0 && !has_grant(e, g)) { refused(d, fd, who, pid, r) } else { allowed(with_unlock(d, d.u, now), fd, who, pid, e, r, now) }
+    };
+}
+
+@requires(filesystem, network, clock)
+AppD refused(AppD d, Int fd, Str who, Int pid, AppReq r) {
+    _ = audit(d.dir, who, pid, r.method, st_refused());
+    return closed(d, fd, reply(fd, r.id, st_refused(), None));
+}
+
+// A head is given out only while it is at most two intervals old.
+Bool head_fresh(AppD d, Int now) { return d.have && now - d.vh_at <= 2 * d.poll; }
+
+@requires(filesystem, device, network, declassify, clock, environment)
+AppD allowed(AppD d, Int fd, Str who, Int pid, AppEntry e, AppReq r, Int now) {
+    Bool fresh = head_fresh(d, now);
+    Bool unlocked = d.u.kind == 1 || d.u.kind == 2;
+    Int st = if (r.method == "hello") { st_ok() }
+             else { if (r.method == "duress_state" || r.method == "cosign_grant") { if (unlocked) { if (r.method == "cosign_grant" && !fresh) { st_unavailable() } else { st_ok() } } else { st_locked() } }
+             else { if (fresh) { st_ok() } else { st_unavailable() } } };
+    if (st != st_ok()) { _ = audit(d.dir, who, pid, r.method, st); return closed(d, fd, reply(fd, r.id, st, None)); }
+    if (r.method == "hello") { _ = audit(d.dir, who, pid, r.method, st); return closed(d, fd, reply(fd, r.id, st_ok(), Some(hello_cv(e)))); }
+    if (r.method == "log_head") { _ = audit(d.dir, who, pid, r.method, st); return closed(d, fd, reply(fd, r.id, st_ok(), Some(head_info(d.vh, d.vh.time)))); }
+    if (r.method == "recovery_status") { _ = audit(d.dir, who, pid, r.method, st); return closed(d, fd, reply(fd, r.id, st_ok(), Some(pending_list(d.vh)))); }
+    if (r.method == "duress_state") { _ = audit(d.dir, who, pid, r.method, st); return closed(d, fd, reply(fd, r.id, st_ok(), Some(duress_cv(d.u.kind == 2)))); }
+    if (r.method == "subscribe") { return subscribed(d, fd, who, pid, r); }
+    return granted(d, fd, who, pid, r);
+}
+
+Cv hello_cv(AppEntry e) {
+    return CvMap([cv_ik(1, CvInt(api_version())), cv_ik(2, CvText(e.name)), cv_ik(3, CvArr(texts(e.grants, 0, ListBuf())))]);
+}
+
+List(Cv) texts(List(Str) xs, Int i, ListBuf(Cv) acc) {
+    if (i >= xs.len()) { return acc.finish(); }
+    return texts(xs, i + 1, acc.push(CvText(xs[i])));
+}
+
+Bool wants(List(Cv) xs, Str name, Int i) {
+    if (i >= xs.len()) { return false; }
+    Cv x = xs[i];
+    Bool hit = match x { CvText(t) => t == name, _ => false };
+    return hit || wants(xs, name, i + 1);
+}
+
+// The current head, then events on the same connection, which is kept.
+@requires(filesystem, network, clock)
+AppD subscribed(AppD d, Int fd, Str who, Int pid, AppReq r) {
+    List(Cv) names = cv_list(cv_get(r.args, 1));
+    Sub s = Sub {.fd = fd, .epoch = wants(names, "epoch", 0), .recovery = wants(names, "recovery", 0)};
+    if (!s.epoch && !s.recovery) { _ = audit(d.dir, who, pid, r.method, st_unknown()); return closed(d, fd, reply(fd, r.id, st_unknown(), None)); }
+    _ = audit(d.dir, who, pid, r.method, st_ok());
+    if (!reply(fd, r.id, st_ok(), Some(head_info(d.vh, d.vh.time)))) { return closed(d, fd, false); }
+    // What is pending now, as recovery events, so a subscriber starts from
+    // the same state as one that saw them appear.
+    if (s.recovery && !send_events(fd, recovery_now(d.vh), 0)) { return closed(d, fd, false); }
+    return with_subs(d, d.subs.concat([s]));
+}
+
+// ─── Grants (SPEC 12.5) ──────────────────────────────────────────────
+
+@requires(filesystem, device, network, declassify, clock, environment)
+AppD granted(AppD d, Int fd, Str who, Int pid, AppReq r) {
+    Str purpose = cv_str(cv_get(r.args, 1));
+    List(Int) digest = cv_bytes(cv_get(r.args, 2));
+    if (!purpose_ok(purpose) || digest.len() != 32) { _ = audit(d.dir, who, pid, r.method, st_unknown()); return closed(d, fd, reply(fd, r.id, st_unknown(), None)); }
+    Result(GrantGot, Str) g = request_grant(d, purpose, digest);
+    return match g {
+        Err(why) => grant_failed(reloaded(d), fd, who, pid, r, why),
+        Ok(x) => grant_sent(reloaded(d), fd, who, pid, r, x)
+    };
+}
+
+@requires(filesystem, network, clock)
+AppD grant_failed(AppD d, Int fd, Str who, Int pid, AppReq r, Str why) {
+    eprintln("app: no grant: " + why);
+    _ = audit(d.dir, who, pid, r.method, st_unavailable());
+    return closed(d, fd, reply(fd, r.id, st_unavailable(), None));
+}
+
+@requires(filesystem, network, clock)
+AppD grant_sent(AppD d, Int fd, Str who, Int pid, AppReq r, GrantGot x) {
+    _ = audit(d.dir, who, pid, r.method + " " + x.g.purpose, st_ok());
+    Cv res = CvMap([cv_ik(1, CvBytes(grant_tbs(x.g))), cv_ik(2, CvBytes(x.sig)), cv_ik(3, CvBytes(x.sig2)), cv_ik(4, CvBool(x.g.restricted)),
+                    cv_ik(5, CvInt(x.g.time)), cv_ik(6, CvBytes(x.g.session_id))]);
+    return closed(d, fd, reply(fd, r.id, st_ok(), Some(res)));
+}
+
+pub type GrantGot = { AppGrant g; List(Int) sig; List(Int) sig2; };
+
+// Asks the cosigner of the held head for a grant for `digest`, signed by
+// this device's DK (by the duress sub-key under the duress profile), and
+// checks the grant it gives under the cosigner's keys before handing it on.
+@requires(filesystem, device, network, declassify, clock, environment)
+pub Result(GrantGot, Str) request_grant(AppD d, Str purpose, List(Int) digest) {
+    Quorum q = d.vh.head.quorum;
+    Option(Party) ocos = cosigner_of(q.parties, 0);
+    Party cos = ocos else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []} };
+    if (cos.id.len() == 0) { return Err("no cosigner in the quorum"); }
+    List(Int) sid = random_bytes(32);
+    List(Int) sig = sign_as(d.c, d.u, app_request_tbs(sid, purpose, digest, q.epoch, d.c.party));
+    if (sig.len() != 64) { return Err("the device key did not sign the request"); }
+    Endpoint relay = relay_ep(d.c);
+    Local me = local_of(d.c, d.u);
+    Remote cr = Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key};
+    Int start = mailbox_end(relay, d.c.party, d.c.mbox_next);
+    AppGrantRequest req = AppGrantRequest {.session_id = sid, .log_id = d.c.log_id, .epoch = (Int)q.epoch, .purpose = purpose, .digest = digest, .requester = d.c.party, .sig = sig};
+    if (!send_to(relay, me, cr, WAppGrant(req))) { return Err("the relay is unreachable"); }
+    GrantWait w = wait_grant(relay, me, cr, Cursor {.party = d.c.party, .next = start}, sid, clock_now_seconds() + 30);
+    Option(DeviceConfig) now_c = load_config(d.dir);
+    _ = match now_c { None => false, Some(c) => save_config(d.dir, with_log(c, c.witnesses, c.log_id, w.next, c.peers)) };
+    Option(AppGrantAnswer) oa = w.answer;
+    return match oa {
+        None => Err("the cosigner did not answer, or refused"),
+        Some(a) => checked_grant(d, AppGrant {.log_id = d.c.log_id, .epoch = q.epoch, .session_id = sid, .purpose = purpose, .digest = digest, .requester = d.c.party,
+                                              .restricted = a.restricted, .time = a.time}, a)
+    };
+}
+
+@requires(clock)
+Result(GrantGot, Str) checked_grant(AppD d, AppGrant g, AppGrantAnswer a) {
+    // The restricted bit is the cosigner's, and must be what this profile is.
+    if (g.restricted != (d.u.kind == 2)) { return Err("the grant's profile is not this unlock's"); }
+    if (!grant_valid(d.vh, g, a.sig, a.sig2, g.digest, clock_now_seconds(), 900)) { return Err("the grant does not verify under the cosigner's keys"); }
+    return Ok(GrantGot {.g = g, .sig = a.sig, .sig2 = a.sig2});
+}
+
+pub type GrantWait = { Option(AppGrantAnswer) answer; Int next; };
+
+@requires(network, declassify, clock)
+GrantWait wait_grant(Endpoint relay, Local me, Remote from, Cursor cur, List(Int) sid, Int until) {
+    Drained dr = drain(relay, me, [from], cur, ListBuf());
+    Int seen = grant_in(dr.got, sid, 0);
+    if (seen == 2) { return GrantWait {.answer = None, .next = dr.cur.next}; }
+    if (seen == 1) { return GrantWait {.answer = grant_for_sid(dr.got, sid, 0), .next = dr.cur.next}; }
+    if (clock_now_seconds() > until) { return GrantWait {.answer = None, .next = dr.cur.next}; }
+    _ = clock_sleep_ms(150);
+    return wait_grant(relay, me, from, dr.cur, sid, until);
+}
+
+// 1 a grant for sid, 2 a refusal of it, 0 neither.
+Int grant_in(List(Got) gs, List(Int) sid, Int i) {
+    if (i >= gs.len()) { return 0; }
+    Packet w = gs[i].w;
+    Int k = match w { WAppGranted(a) => if (bytes_eq(a.session_id, sid)) { 1 } else { 0 }, WRefused(s) => if (bytes_eq(s, sid)) { 2 } else { 0 }, _ => 0 };
+    return if (k > 0) { k } else { grant_in(gs, sid, i + 1) };
+}
+
+Option(AppGrantAnswer) grant_for_sid(List(Got) gs, List(Int) sid, Int i) {
+    if (i >= gs.len()) { return None; }
+    Packet w = gs[i].w;
+    Option(AppGrantAnswer) a = match w { WAppGranted(x) => if (bytes_eq(x.session_id, sid)) { Some(x) } else { None }, _ => None };
+    return match a { Some(_) => a, None => grant_for_sid(gs, sid, i + 1) };
+}
+
+// ─── `symbolon app call SOCKET METHOD [ARG...]` ──────────────────────
+//
+// A client for scripts and tests: one request, its answer printed as
+// "status N" and the result (bytes in hex); for `subscribe`, then each
+// event as it comes, until COUNT have come or `wait` seconds pass.
+
+Cv call_args(Str method, List(Str) a) {
+    if (method == "cosign_grant" && a.len() >= 2) { return CvMap([cv_ik(1, CvText(a[0])), cv_ik(2, CvBytes(hex_bytes(a[1])))]); }
+    if (method == "subscribe" && a.len() >= 1) { return CvMap([cv_ik(1, CvArr(texts(str_split(a[0], ","), 0, ListBuf())))]); }
+    return CvMap([]);
+}
+
+List(Int) hex_bytes(Str h) { return if (str_len(h) % 2 == 0) { cose_hex_decode(h) } else { [] }; }
+
+@requires(network, clock)
+pub Int app_call(Str sock, Str method, List(Str) a, Int count, Int wait) {
+    Int fd = resid_unix_connect(sock);
+    if (fd < 0) { eprintln("app call: cannot connect to " + sock); return 1; }
+    if (!resid_unix_send(fd, frame(request_encode(method, 1, call_args(method, a))))) { eprintln("app call: cannot send"); return 1; }
+    _ = resid_unix_deadline(fd, wait * 1000);
+    Option(List(Int)) ob = read_frame(fd);
+    List(Int) b = ob else { [] };
+    Option(Cv) ov = cv_decode(b);
+    return match ov {
+        None => cfail(fd, "no answer"),
+        Some(v) => called(fd, v, method == "subscribe", count)
+    };
+}
+
+Cv body_of(Cv v) { Option(Cv) b = cv_get(v, 5); return b else { CvNull }; }
+
+@requires(network)
+Int cfail(Int fd, Str m) { _ = resid_unix_close(fd); eprintln("app call: " + m); return 1; }
+
+@requires(network)
+Int called(Int fd, Cv v, Bool sub, Int count) {
+    Int st = cv_int(cv_get(v, 4), -1);
+    println(f"status {st}");
+    Option(Cv) res = cv_get(v, 5);
+    _ = match res { None => true, Some(x) => print_cv("result", x) };
+    if (!sub || st != 0) { _ = resid_unix_close(fd); return if (st == 0) { 0 } else { 3 }; }
+    return events(fd, count);
+}
+
+@requires(network)
+Int events(Int fd, Int left) {
+    if (left <= 0) { _ = resid_unix_close(fd); return 0; }
+    Option(List(Int)) ob = read_frame(fd);
+    List(Int) b = ob else { [] };
+    Option(Cv) ov = cv_decode(b);
+    return match ov {
+        None => cfail(fd, "the subscription ended"),
+        Some(v) => if (print_cv("event " + cv_str(cv_get(v, 6)), body_of(v))) { events(fd, left - 1) } else { 1 }
+    };
+}
+
+Bool say(Str line) { println(line); return true; }
+
+// One line per leaf: "PATH VALUE", bytes in hex.
+Bool print_cv(Str path, Cv v) {
+    return match v {
+        CvInt(n) => say(path + f" {n}"),
+        CvBytes(b) => say(path + " " + hex_encode(b)),
+        CvText(t) => say(path + " " + t),
+        CvBool(x) => say(path + if (x) { " true" } else { " false" }),
+        CvNull => say(path + " null"),
+        CvArr(xs) => say(path + f" [{xs.len()}]") && print_items(path, xs, 0),
+        CvMap(ps) => print_pairs(path, ps, 0)
+    };
+}
+
+Bool print_items(Str path, List(Cv) xs, Int i) {
+    if (i >= xs.len()) { return true; }
+    return print_cv(path + f".{i}", xs[i]) && print_items(path, xs, i + 1);
+}
+
+Bool print_pairs(Str path, List(CvPair) ps, Int i) {
+    if (i >= ps.len()) { return true; }
+    Cv k = ps[i].key;
+    Str ks = match k { CvInt(n) => f"{n}", CvText(t) => t, _ => "?" };
+    return print_cv(path + "." + ks, ps[i].value) && print_pairs(path, ps, i + 1);
+}
