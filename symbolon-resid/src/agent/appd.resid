@@ -445,11 +445,13 @@ pub Result(GrantGot, Str) request_grant(AppD d, Str purpose, List(Int) digest) {
     };
 }
 
-@requires(clock)
 Result(GrantGot, Str) checked_grant(AppD d, AppGrant g, AppGrantAnswer a) {
     // The restricted bit is the cosigner's, and must be what this profile is.
     if (g.restricted != (d.u.kind == 2)) { return Err("the grant's profile is not this unlock's"); }
-    if (!grant_valid(d.vh, g, a.sig, a.sig2, g.digest, clock_now_seconds(), 900)) { return Err("the grant does not verify under the cosigner's keys"); }
+    // Its time is the cosigner's witness time, which this clock need not
+    // match: the age is for the application's party to judge, against its
+    // request's lifetime (SPEC 12.5); here, the signature, log, epoch and digest.
+    if (!grant_valid(d.vh, g, a.sig, a.sig2, g.digest, g.time, 0)) { return Err("the grant does not verify under the cosigner's keys"); }
     return Ok(GrantGot {.g = g, .sig = a.sig, .sig2 = a.sig2});
 }
 
