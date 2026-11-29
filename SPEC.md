@@ -866,12 +866,32 @@ is random and recorded only in the profiles), so neither the count, the
 timing nor the files tell the PINs apart, and nothing is written at an
 unlock. A PIN change, under either PIN, keeps N and takes only a new PIN
 that names the profile's own key (about half of all PINs; any other is
-refused with "this PIN cannot be used; choose another" and no key is
-tried, which refuses the other profile's PIN without naming it). N tells
+refused with "About one PIN in two doesn't suit this computer's security
+chip. Please choose another." and no key is tried, which refuses the other
+profile's PIN without naming it). N tells
 a thief who holds the TPM which one key to try each guess on, so one
 count tests a guess against both profiles, where the random order made
 one count test it against one: the TPM's limit of one count per guess
-holds. A device made before the order (no `unlock-order`) asks its two
+holds.
+
+Why half of all new PINs are refused. Four properties are wanted: (1) a
+PIN change refuses no new PIN; (2) a correct PIN, either one, costs the
+lockout nothing; (3) nothing (counts, timing, files, refusals) tells the
+two PINs apart or names the other profile's PIN; (4) the public state
+tells a thief at most one bit per guess (which key to ask). No design has
+all four. By (2), and because an unlock writes nothing, the agent must
+choose the key to ask from the PIN and public state alone: a public
+function f(PIN, state) naming one of the two keys, so (4) is the best it
+can give. Each profile's PIN must name its own key. A change under one
+PIN to a new PIN p that f does not map to that profile's key can only
+change the state (which re-maps the other profile's PIN, unknown to this
+profile, with probability one half: its next unlock then costs a count,
+against (2), or the other profile must be told, against (3)), or refuse p
+(against (1)). So (1) is the property given up: about half of all new
+PINs are refused, alike under either PIN, and that refusal also covers
+the other profile's PIN. The alternative kept on record was (2) given up:
+a random order each unlock, so a correct PIN costs a count half the time,
+with the same cap on tries. A device made before the order (no `unlock-order`) asks its two
 keys in a random order, the second after the first refuses, until
 `device security-update` writes it (Section 9.2).
 

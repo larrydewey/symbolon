@@ -77,17 +77,17 @@ grep -q "security-update due" "$W/st.out" && fail "a new device is due a securit
 # Under the PIN: the duress PIN is refused, with the words of any PIN that
 # asks the other key; a PIN that asks the profile's own key is taken.
 printf '24682468\n13571357\n' | agent device pin "$W/d" > "$W/p.out" 2> "$W/p.err" && fail "the duress PIN was taken as the new PIN"
-grep -q "this PIN cannot be used; choose another" "$W/p.err" || fail "duress PIN as new PIN: $(cat "$W/p.err")"
+grep -qF "About one PIN in two doesn't suit this computer's security chip. Please choose another." "$W/p.err" || fail "duress PIN as new PIN: $(cat "$W/p.err")"
 # Under the duress PIN: the PIN is refused the same way.
 printf '13571357\n24682468\n' | agent device pin "$W/d" > "$W/p.out" 2> "$W/p.err" && fail "the PIN was taken as the new duress PIN"
-grep -q "this PIN cannot be used; choose another" "$W/p.err" || fail "PIN as new duress PIN: $(cat "$W/p.err")"
+grep -qF "About one PIN in two doesn't suit this computer's security chip. Please choose another." "$W/p.err" || fail "PIN as new duress PIN: $(cat "$W/p.err")"
 expect_count 2 "after the refused PIN changes"
 newpin() {   # $1 the PIN now; prints the first of 50000000..50000099 taken as the new one
   local p refused=0
   for p in $(seq 50000000 50000099); do
     [ "$p" = "$3" ] && continue
     if printf '%s\n%s\n' "$1" "$p" | agent device pin "$2" > "$W/p.out" 2> "$W/p.err"; then echo "$p $refused"; return 0; fi
-    grep -q "this PIN cannot be used; choose another" "$W/p.err" || fail "device pin: $(cat "$W/p.err")"
+    grep -qF "About one PIN in two doesn't suit this computer's security chip. Please choose another." "$W/p.err" || fail "device pin: $(cat "$W/p.err")"
     refused=$((refused + 1))
   done
   fail "no new PIN taken in 100"

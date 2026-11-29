@@ -1412,6 +1412,11 @@ pub Int device_pin_with(Str dir, DeviceConfig c, Str pin, Str npin) {
     return r;
 }
 
+// The refusal of a new PIN that names the other unlock key (SPEC 9.1): the
+// same words under either PIN, and for the other profile's PIN, which is
+// refused as every PIN that names the other key is.
+pub Str pin_order_refusal() { return "About one PIN in two doesn't suit this computer's security chip. Please choose another."; }
+
 // `device pin` once the PIN (and any key's touch) has opened `u`.
 @requires(filesystem, device, declassify, provision, network, environment, clock)
 pub Int device_pin_unlocked(Str dir, DeviceConfig c, Unlocked u, Str npin) {
@@ -1425,7 +1430,7 @@ pub Int device_pin_unlocked(Str dir, DeviceConfig c, Unlocked u, Str npin) {
     List(Int) n = unlock_order(dir, c);
     if (n.len() == 16 && keys_v2(dir)) {
         Bool own_a = own_on_a(dir, c, u);
-        if (order_a_first(nst, n) != own_a) { return dfail("this PIN cannot be used; choose another"); }
+        if (order_a_first(nst, n) != own_a) { return dfail(pin_order_refusal()); }
         Int t = tpm_repin(dir, c, u, own_a, nst);
         return t;
     }
