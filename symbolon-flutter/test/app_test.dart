@@ -631,6 +631,8 @@ void main() {
     const kit = '9f3a1c0e7b2d4f68a1c3e5079b2d4f6810e2c4a6', log = 'fa8f008b293b5457ef989520c8bbcbc959a09c0a8619b1d190f78271bf6b5795';
     expect(find.text('9f3a'), findsOneWidget);
     expect(find.text('fa8f'), findsOneWidget);
+    // The short passphrase's message would still cover the button.
+    ScaffoldMessenger.of(t.element(find.byKey(const Key('kept-kit')))).clearSnackBars();
     await t.ensureVisible(find.byKey(const Key('kept-kit')));
     await t.pumpAndSettle();
     await t.tap(find.byKey(const Key('kept-kit')));

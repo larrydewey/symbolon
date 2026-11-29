@@ -53,7 +53,9 @@ void main() {
     expect(find.byKey(const Key('security-advice')), findsOneWidget);
     expect(find.text('A new household key is strongly recommended'), findsOneWidget);
     expect(find.byKey(const Key('security-advice-avoid')), findsNothing);
-    await t.ensureVisible(find.byKey(const Key('open-security-advice')));
+    // Mid-screen: at the bottom edge the navigation bar would take the tap.
+    Scrollable.ensureVisible(t.element(find.byKey(const Key('open-security-advice'))), alignment: 0.5);
+    await t.pump();
     await t.tap(find.byKey(const Key('open-security-advice')));
     await t.pump();
     await settle(t);
@@ -66,7 +68,7 @@ void main() {
     await t.pump();
     await settle(t);
     expect(File('${agent.dir.path}/reported').readAsStringSync().trim(), 'lost');
-    expect((await agent.argsLog.readAsString()).contains('device security-advice ${agent.dir.path}/dev --report lost'), isTrue);
+    expect(agent.argsLog.readAsStringSync(), contains('device security-advice ${agent.dir.path}/dev --report lost'));
   });
 
   // MR-8: a status without the rotation line fails strict.

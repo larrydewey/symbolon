@@ -168,7 +168,7 @@ case "$1 $2" in
       list) case "$5" in
         --long) printf 'login 6d61696c 68747470733a2f2f6d61696c2e6578616d706c652e636f6d 576f726b2f456d61696c %s\nsecret 62616e6b - - - protected\ncard 76697361 31313131 46696e616e6365\n' "$(printf 'com.example.mail %s' "$(printf 'ab%.0s' $(seq 32))" | od -v -An -tx1 | tr -d ' \n')"
                 # Items a newer agent saved (SPEC 18.3): one whose name opens, one whose name does not.
-                [ -f "$D/newer" ] && printf 'login 6e6f7465 - - - newer\nlogin - - - - newer\n' ;;
+                [ -f "$D/newer" ] && printf 'login 6e6f7465 - - - newer\nlogin - - - - newer\n'; true ;;
         --kinds) printf 'login mail\nsecret bank\n' ;;
         *) printf 'mail\nbank\n' ;; esac ;;
       show) [ -n "${SYMBOLON_FILL:-}" ] && [ "$5" = mail ] && {
@@ -265,7 +265,11 @@ recovery-request 00112233445566778899aabbccddeeff %s 1800000000
         echo "kit replaced: the new kit is the quorum's; every sheet of the old kit is useless now." ;;
     esac ;;
   "device pending")
-    [ -f "$D/pending-on" ] && echo '4 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1796170000 confirmable remove-party "laptop" (id 0202020202020202); signed by "phone" (one device alone: if that was not you, veto it)' ;;
+    [ -f "$D/pending-on" ] && echo '4 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1796170000 confirmable remove-party "laptop" (id 0202020202020202); signed by "phone" (one device alone: if that was not you, veto it)'; true ;;
+  "device confirm")
+    [ "$PIN" = "2468" ] || { echo "device: wrong PIN" >&2; exit 1; }
+    [ "$(printf '%s\n' "$IN" | sed -n 2p)" = y ] || { echo "device: not confirmed" >&2; exit 1; }
+    echo "confirmed event $4" ;;
   *) echo "device: unknown command" >&2; exit 2 ;;
 esac
 ''');

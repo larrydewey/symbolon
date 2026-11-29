@@ -29,7 +29,7 @@ void main() {
     final r = await cli.confirm('/d', 7, '2468');
     expect(r.ok, isTrue);
     expect((await agent.argsLog.readAsString()).trim(), 'device confirm /d 7');
-    expect(await agent.stdinLog.readAsString(), '2468\ny\n');
+    expect(await agent.stdinLog.readAsString(), '2468\ny\n--\n');
     final es = PendingEvent.parseAll('7 0123456789abcdef 1796170000 confirmable rotate-recovery (a new kit); signed by "laptop"\n'
         '9 fedcba9876543210 1796180000 not-confirmable recover; signed by ?\nnothing is pending\n');
     expect(es.length, 2);
