@@ -193,7 +193,7 @@ Bool for_me(ThMsg m, Int me) {{
     return match m {{
         ThCg(c) => c.from != me && (c.to == 0 || c.to == me),
         ThTw(t) => t.to == me,
-        ThAbortReq(f) => f != me,
+        ThVerdict(v) => v.to == me,
         ThRs(r) => r.from != me && (r.to == 0 || r.to == me)
     }};
 }}
@@ -274,7 +274,7 @@ Str session(List(List(Int)) signers, List(Int) initiator) {{
     List(Int) sid = {L(rb(32))};
     List(Party3) ps = start_all(signers, initiator, tau, sid, 0, ListBuf());
     if (ps.len() != signers.len()) {{ return "no context"; }}
-    Round r = run(ps, starts_out(ps, 0, []), 6);
+    Round r = run(ps, starts_out(ps, 0, []), 8);
     if (str_len(r.fail) > 0) {{ return "fail: " + r.fail; }}
     if (signed_count(r.ps, 0, 0) != 1) {{ return f"signed by {{signed_count(r.ps, 0, 0)}} parties"; }}
     return signed_by(r.ps, 0);
@@ -289,8 +289,8 @@ List(Party3) start_all(List(List(Int)) signers, List(Int) initiator, List(UInt(6
 }}
 
 test "the wire refuses truncated, oversized and non-CBOR bytes" {{
-    List(Int) b = msg_encode(ThAbortReq(3));
-    Bool ok = match msg_decode(b) {{ Some(m) => match m {{ ThAbortReq(f) => f == 3, _ => false }}, None => false }};
+    List(Int) b = msg_encode(ThVerdict(BlVerdict {{ .from = 1, .to = 3, .ok = false }}));
+    Bool ok = match msg_decode(b) {{ Some(m) => match m {{ ThVerdict(v) => v.to == 3 && !v.ok, _ => false }}, None => false }};
     expect(ok).toBeTrue();
     expect(match msg_decode(b[0..b.len() - 1]) {{ Some(_) => false, None => true }}).toBeTrue();
     expect(match msg_decode([255]) {{ Some(_) => false, None => true }}).toBeTrue();
@@ -311,6 +311,77 @@ test "two devices sign, the second one initiating" {{
     Str sig = session([{L(pid[0])}, {L(pid[1])}], {L(pid[1])});
     List(Int) raw = cose_hex_decode(sig);
     expect(ecdsa_verify_digest(P256, {L(P)}, {L(digest)}, ecdsa_sig_raw(P256, raw))).toBeTrue();
+}}
+
+// ─── The blind round 7 (SPEC 6.2, Resid c9b52e1a) ───────────────
+//
+// A peer's signature share sigma_j = k_j m + r chi_j and its abort-2
+// openings (k_j and its Chi MtA plaintexts) together give chi_j and then
+// x_j. A designated party that got both from one session would hold the
+// cosigner's key share. The peer sends S only, then answers one verdict.
+
+// The device (1, designated) and the cosigner (3) after `n` rounds.
+@requires(declassify)
+Round upto(Int n) {{
+    List(UInt(64)) tau = tweak_scalar(chain_code(), "login.example.com", {L(nonce)});
+    List(List(Int)) signers = [{L(pid[0])}, {L(pid[2])}];
+    List(Party3) ps = start_all(signers, {L(pid[0])}, tau, {L(rb(32))}, 0, ListBuf());
+    return run(ps, starts_out(ps, 0, []), n);
+}}
+
+Party3 seat_of(List(Party3) ps, Int self, Int i) {{
+    if (i >= ps.len() - 1 || ps[i].ctx.self == self) {{ return ps[i]; }}
+    return seat_of(ps, self, i + 1);
+}}
+
+Int cg_count(List(ThMsg) ms, Int from, Int i, Int acc) {{
+    if (i >= ms.len()) {{ return acc; }}
+    ThMsg m = ms[i];
+    return cg_count(ms, from, i + 1, acc + match m {{ ThCg(c) => if (c.from == from) {{ 1 }} else {{ 0 }}, _ => 0 }});
+}}
+
+Str answers(BlPeer7 p, Bool first, Bool second) {{
+    return match bl_r7_answer(p, BlVerdict {{ .from = 1, .to = 3, .ok = first }}) {{
+        Err(e) => "first refused: " + e.why,
+        Ok(p1) => match bl_r7_answer(p1, BlVerdict {{ .from = 1, .to = 3, .ok = second }}) {{
+            Err(e) => f"answered {{p1.answered}} once, then refused: " + e.why,
+            Ok(_) => "answered twice"
+        }}
+    }};
+}}
+
+Str answers_st(ThState st, Bool first, Bool second) {{ return match st {{ ThPeerWait(p, _) => answers(p, first, second), _ => "not waiting" }}; }}
+
+@requires(declassify)
+test "a peer sends its S point alone, then waits for the verdict" {{
+    // Round 6: the cosigner's only message is its S point, to the device.
+    Round r5 = upto(5);
+    expect(cg_count(r5.out, 3, 0, 0)).toEqual(1);
+    Round r6 = upto(6);
+    ThState st = seat_of(r6.ps, 3, 0).st;
+    expect(match st {{ ThPeerWait(_, _) => true, _ => false }}).toBeTrue();
+    // The device's round-7 answer to the S points is its verdict, and nothing of the cosigner's is out yet.
+    expect(cg_count(r6.out, 3, 0, 0)).toEqual(0);
+}}
+
+@requires(declassify)
+test "a malicious designated party cannot get both the signature share and the openings" {{
+    Round r6 = upto(6);
+    ThState st = seat_of(r6.ps, 3, 0).st;
+    // st is ThPeerWait(p, _): the cosigner's state, waiting for the verdict.
+    // "ok" then "abort", or "abort" then "ok": the second is refused either way.
+    expect(answers_st(st, true, false)).toEqual("answered 1 once, then refused: a second verdict for one presignature");
+    expect(answers_st(st, false, true)).toEqual("answered 2 once, then refused: a second verdict for one presignature");
+    // In the session: after its signature share, a later "abort" verdict
+    // (the old abort request) gets nothing from the cosigner.
+    Round r7 = upto(7);
+    expect(cg_count(r7.out, 3, 0, 0)).toEqual(1);
+    ThState closed = seat_of(r7.ps, 3, 0).st;
+    expect(match closed {{ ThClosed => true, _ => false }}).toBeTrue();
+    Result(ThStep, CgFail) late = th_step(closed, [ThVerdict(BlVerdict {{ .from = 1, .to = 3, .ok = false }})]);
+    expect(match late {{ Ok(x) => x.out.len(), Err(_) => -1 }}).toEqual(0);
+    // A verdict from anyone but the designated party is not one.
+    expect(match th_step(st, [ThVerdict(BlVerdict {{ .from = 2, .to = 3, .ok = false }})]) {{ Ok(x) => x.out.len(), Err(_) => -1 }}).toEqual(0);
 }}
 
 @requires(declassify)

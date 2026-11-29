@@ -151,8 +151,11 @@ pub Result(Int, SymbolonError) epoch_ok(UInt(32) share_epoch, LogHead h) {
 // One party's side of a signing session (SPEC 10.4)
 // ============================================================================
 
+// ThVerdict: the designated party's verdict on one peer's S point
+// (cggmp_blind round 7): "ok" releases the peer's signature share, "abort"
+// its abort-2 openings, never both.
 //@ serial
-pub type ThMsg = ThCg(CgMsg) | ThTw(BlTwMsg) | ThAbortReq(Int) | ThRs(RsMsg);
+pub type ThMsg = ThCg(CgMsg) | ThTw(BlTwMsg) | ThVerdict(BlVerdict) | ThRs(RsMsg);
 
 pub type ThState =
     ThR1(Ps1, BlRole)
@@ -161,8 +164,9 @@ pub type ThState =
   | ThR4(Ps4, BlR2)
   | ThR5(Ps5, BlR2)
   | ThR6(Ps6, BlR2)
-  | ThPeerSent(Ps6, BlR2)                // a peer that has sent its share; it answers an abort request
-  | ThAwaitAbort(PsAb2, BlR2)            // the designated party, waiting for abort-2 openings
+  | ThPeerWait(BlPeer7, BlR2)            // a peer that has sent its S point, waiting for the verdict
+  | ThAwaitSigma(CgCtx, CgPresig, BlR2, Bool)   // the designated party after "ok"; true: the shares are due now
+  | ThAwaitAbort(PsAb2, BlR2, Bool)      // the designated party after "abort"; true: the openings are due now
   | ThSigned(CgSig)
   | ThClosed;
 
@@ -204,11 +208,17 @@ List(BlTwMsg) tw_of(List(ThMsg) ms, Int i, ListBuf(BlTwMsg) acc) {
     return tw_of(ms, i + 1, match m { ThTw(x) => acc.push(x), _ => acc });
 }
 
-Bool abort_asked(List(ThMsg) ms, Int from, Int i) {
-    if (i >= ms.len()) { return false; }
+// The verdict for `me` from the designated party `d`, if the round holds one.
+Option(BlVerdict) verdict_in(List(ThMsg) ms, Int d, Int me, Int i) {
+    if (i >= ms.len()) { return None; }
     ThMsg m = ms[i];
-    Bool hit = match m { ThAbortReq(f) => f == from, _ => false };
-    return hit || abort_asked(ms, from, i + 1);
+    Option(BlVerdict) v = match m { ThVerdict(x) => if (x.from == d && x.to == me) { Some(x) } else { None }, _ => None };
+    return match v { Some(_) => v, None => verdict_in(ms, d, me, i + 1) };
+}
+
+List(ThMsg) wrap_verdicts(List(BlVerdict) vs, Int i, ListBuf(ThMsg) acc) {
+    if (i >= vs.len()) { return acc.finish(); }
+    return wrap_verdicts(vs, i + 1, acc.push(ThVerdict(vs[i])));
 }
 
 pub ThStep th_start(CgCtx c, BlRole role) {
@@ -229,10 +239,12 @@ pub Result(ThStep, CgFail) th_step(ThState st, List(ThMsg) in) {
         ThR4(s, b) => th_r5(s, b, cin),
         ThR5(s, b) => th_r6(s, b, cin),
         ThR6(s, b) => th_r7(s, b, cin),
-        ThPeerSent(s, b) => th_peer_after(s, b, in),
-        ThAwaitAbort(a, b) => Err(bl_abort2_blame(a, cin, b)),
+        ThPeerWait(p, b) => th_peer_answer(p, b, in),
+        ThAwaitSigma(c, pre, b, due) => if (due) { th_finish(c, pre, b, cin) } else { Ok(ThStep {.state = ThAwaitSigma(c, pre, b, true), .out = []}) },
+        ThAwaitAbort(a, b, due) => if (due) { Err(bl_abort2_blame(a, cin, b)) } else { Ok(ThStep {.state = ThAwaitAbort(a, b, true), .out = []}) },
         ThSigned(sig) => Ok(ThStep {.state = ThSigned(sig), .out = []}),
-        ThClosed => Err(cg_fail("session closed", []))
+        // Closed stays closed: a late or second verdict gets nothing.
+        ThClosed => Ok(ThStep {.state = ThClosed, .out = []})
     };
 }
 
@@ -261,38 +273,47 @@ Result(ThStep, CgFail) th_r6(Ps5 s5, BlR2 b, List(CgMsg) in) {
     Ps6 s = bl_r6(ps_r6(s5, in)?, b.role);
     CgCtx c = ctx_of6(s);
     if (c.self == b.role.designated) { return Ok(ThStep {.state = ThR6(s, b), .out = []}); }
-    // A peer sends its S point and its signature share in one go, both to
-    // the designated party only.
-    PsDone done = bl_r7_peer(s, b.role);
-    return Ok(ThStep {.state = ThPeerSent(s, b), .out = wrap_cg(s.out.concat(done.out), 0, ListBuf())});
+    // A peer sends its S point only, to the designated party only, and
+    // waits for its verdict (cggmp_blind round 7). Its signature share and
+    // its abort-2 openings together give its key share x_j, so it releases
+    // one or the other, once, on the designated party's word.
+    return Ok(ThStep {.state = ThPeerWait(bl_r7_peer(s, b.role), b), .out = wrap_cg(s.out, 0, ListBuf())});
 }
 
-// The designated party: the S points must add up to P; then the signature
-// shares make the signature, checked under P.
+// The designated party: the S points must add up to P. Then each peer gets
+// the verdict: "ok" and the signature shares come next, or "abort" and the
+// openings come next, for the blame.
 Result(ThStep, CgFail) th_r7(Ps6 s, BlR2 b, List(CgMsg) in) {
     CgCtx c = ctx_of6(s);
     return match bl_r7_designated(s, in) {
-        Err(e) => th_start_abort(s, b, e),
-        Ok(done) => match bl_finish(c, done.presig, in, b.role) {
-            Err(e) => Err(e),
-            Ok(sig) => Ok(ThStep {.state = ThSigned(sig), .out = []})
-        }
+        Err(e) => th_start_abort(s, b, e, in),
+        Ok(done) => Ok(ThStep {.state = ThAwaitSigma(c, done.presig, b, false), .out = wrap_verdicts(bl_verdicts(c, true), 0, ListBuf())})
     };
 }
 
-Result(ThStep, CgFail) th_start_abort(Ps6 s, BlR2 b, CgFail e) {
-    if (e.culprits.len() > 0 || e.why != "the S shares do not add up to the public key") { return Err(e); }
-    PsAb2 a = bl_abort2(s, b.role)?;
-    return Ok(ThStep {.state = ThAwaitAbort(a, b), .out = [ThAbortReq(b.role.designated)]});
+Result(ThStep, CgFail) th_finish(CgCtx c, CgPresig pre, BlR2 b, List(CgMsg) in) {
+    CgSig sig = bl_finish(c, pre, in, b.role)?;
+    return Ok(ThStep {.state = ThSigned(sig), .out = []});
 }
 
-// A peer that has sent its share answers the designated party's abort
-// request with its openings (to that party only), and is then done.
-Result(ThStep, CgFail) th_peer_after(Ps6 s, BlR2 b, List(ThMsg) in) {
-    if (!abort_asked(in, b.role.designated, 0)) { return Ok(ThStep {.state = ThClosed, .out = []}); }
-    PsAb2 a = bl_abort2(s, b.role)?;
-    return Ok(ThStep {.state = ThClosed, .out = wrap_cg(a.out, 0, ListBuf())});
+Result(ThStep, CgFail) th_start_abort(Ps6 s, BlR2 b, CgFail e, List(CgMsg) in) {
+    if (e.culprits.len() > 0 || e.why != "the S shares do not add up to the public key") { return Err(e); }
+    PsAb2 a = bl_abort2(s, in, b.role)?;
+    return Ok(ThStep {.state = ThAwaitAbort(a, b, false), .out = wrap_verdicts(bl_verdicts(ctx_of6(s), false), 0, ListBuf())});
 }
+
+// A peer answers the designated party's verdict, once: its signature share
+// on "ok", its openings on "abort" (each to that party only), and is then
+// closed; a round without the verdict leaves it waiting.
+Result(ThStep, CgFail) th_peer_answer(BlPeer7 p, BlR2 b, List(ThMsg) in) {
+    Option(BlVerdict) ov = verdict_in(in, b.role.designated, p.prev.prev.prev.prev.prev.prev.ctx.self, 0);
+    return match ov {
+        None => Ok(ThStep {.state = ThPeerWait(p, b), .out = []}),
+        Some(v) => th_answered(bl_r7_answer(p, v)?)
+    };
+}
+
+Result(ThStep, CgFail) th_answered(BlPeer7 p) { return Ok(ThStep {.state = ThClosed, .out = wrap_cg(p.out, 0, ListBuf())}); }
 
 // The ECDSA signature r || s (64 bytes) of a finished session.
 pub List(Int) th_sig_raw(CgSig sig) { return cg_sig_raw(sig.r, sig.s); }

@@ -564,15 +564,18 @@ Handled run_cosign(Cosigner c, SignInvite inv, Quorum q, CgCtx ctx, List(Got) ea
 pub Result(Stepped(ThState), CgFail) sign_adapt(ThState st, List(ThMsg) msgs) {
     ThStep n = th_step(st, msgs)?;
     ThState s = n.state;
-    Bool done = match s { ThSigned(_) => true, ThPeerSent(_, _) => true, ThClosed => true, _ => false };
+    Bool done = match s { ThSigned(_) => true, ThClosed => true, _ => false };
     return Ok(Stepped {.st = s, .out = n.out, .done = done});
 }
 
-// An abort request for a session already finished here: answer with the
-// openings (to the designated party only, cggmp_blind).
+// A message for a session already finished here. The peer answered the
+// designated party's one verdict before it finished (cggmp_blind round 7):
+// a later verdict, abort or not, gets nothing, since openings with the
+// signature share already sent would give the designated party this
+// party's key share. A closed session stays closed (th_step on ThClosed).
 @requires(network, declassify, clock(readonly))
 List(Kept) on_late(Cosigner c, List(Int) from, SessionMsg m, List(Kept) kept) {
-    if (kept.len() == 0 || !bytes_eq(kept[0].sid, m.session_id) || m.round != 7) { return kept; }
+    if (kept.len() == 0 || !bytes_eq(kept[0].sid, m.session_id)) { return kept; }
     return match th_step(kept[0].st, m.msgs) {
         Err(_) => [],
         Ok(n) => answer(c, from, m.session_id, n.out, kept[0].peers)

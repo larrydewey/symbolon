@@ -192,11 +192,13 @@ Int batch_conns() { return 100; }
 
 Str tls_args(Str cert, Str key) { return if (str_len(cert) == 0) { "" } else { " --tls " + cert + " " + key }; }
 
+// The runtime makes every descriptor close-on-exec; the listener `lfd` is
+// handed to each child by name (process.run_with_fds, Resid ca018bab).
 @requires(process)
-Int supervise_children(Str cmd) {
-    Int rc = process.run(cmd);
+Int supervise_children(Str cmd, Int lfd) {
+    Int rc = process.run_with_fds(cmd, [lfd]);
     if (rc != 0) { eprintln(f"server: a child exited with {rc}; stopping"); return 1; }
-    return supervise_children(cmd);
+    return supervise_children(cmd, lfd);
 }
 
 // --store SPEC (net/store.resid): a directory, postgres://... or s3://...;
@@ -222,7 +224,7 @@ Int relay_serve(Str dir, Int port, Str bind, Str cert, Str key, Str ca, Str spec
     Int lfd = http_listen_at(bind, port);
     if (lfd < 0) { eprintln(f"relay: cannot listen on {port}"); return 1; }
     println(f"relay listening on {bind}:{http_bound_port(lfd)}" + if (t.on) { " (TLS)" } else { "" });
-    return supervise_children(self + " relay child " + dir + f" {lfd}" + tls_args(cert, key) + opt("--ca", ca) + opt("--store", spec) + opt("--store-ca", store_ca) + opt("--console-origin", console));
+    return supervise_children(self + " relay child " + dir + f" {lfd}" + tls_args(cert, key) + opt("--ca", ca) + opt("--store", spec) + opt("--store-ca", store_ca) + opt("--console-origin", console), lfd);
 }
 
 // `symbolon relay child DIR FD [--tls CERT KEY] [--ca FILE] [--store SPEC] [--store-ca FILE]`
@@ -269,7 +271,7 @@ Int witness_serve(Str dir, Int port, Str keyfile, Int offset, Str bind, Str cert
     Int lfd = http_listen_at(bind, port);
     if (lfd < 0) { eprintln(f"witness: cannot listen on {port}"); return 1; }
     println(f"witness listening on {bind}:{http_bound_port(lfd)} key {hex_encode(ec_public_keyg(P256, priv))}" + if (t.on) { " (TLS)" } else { "" });
-    return supervise_children(self + " witness child " + dir + f" {lfd} " + keyfile + f" {offset}" + tls_args(cert, key));
+    return supervise_children(self + " witness child " + dir + f" {lfd} " + keyfile + f" {offset}" + tls_args(cert, key), lfd);
 }
 
 // `symbolon witness child DIR FD KEYFILE OFFSET [--tls CERT KEY]` (run by `witness serve`).

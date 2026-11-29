@@ -278,14 +278,15 @@ pub Int home_pair_serve(Str dir, Str self) {
     HomeCfg c = oc else { HomeCfg {.base = 0, .hosts = [], .bind = ""} };
     Int lfd = http_listen_at(c.bind, c.base);
     if (lfd < 0) { eprintln(f"home: cannot listen on {c.base}"); return 1; }
-    return pair_children(self + " home pair-child " + dir + f" {lfd}");
+    return pair_children(self + " home pair-child " + dir + f" {lfd}", lfd);
 }
 
+// The listener is handed to each child by name (see supervise_children).
 @requires(process)
-Int pair_children(Str cmd) {
-    Int rc = process.run(cmd);
+Int pair_children(Str cmd, Int lfd) {
+    Int rc = process.run_with_fds(cmd, [lfd]);
     if (rc != 0) { return 1; }
-    return pair_children(cmd);
+    return pair_children(cmd, lfd);
 }
 
 // `symbolon home pair-child DIR FD` (run by `home pair-serve`).
