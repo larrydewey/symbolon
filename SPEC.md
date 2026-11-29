@@ -2681,7 +2681,9 @@ recovery-event = {
   `head-info`) whenever the epoch or its transcript digest changes (a
   re-share, or a recovery taking effect), and a `recovery` event
   (`recovery-event`) whenever a `recover` or delayed authority event
-  appears, is vetoed, or takes effect, each from a verified head only. The
+  appears, is vetoed, or takes effect, each from a verified head only; one
+  filed and vetoed between two checks is reported pending, then vetoed.
+  On subscribing, each event pending at the head is reported pending. The
   agent never forwards what the sync service claims.
 - **`duress_state`** says whether the current unlock is the duress profile
   (`restricted`), and nothing else: not which of Symbolon's credentials or

@@ -54,7 +54,7 @@ type LogState = {
     Int last_time;                       // witness time of the last event
     List(WitnessCosignature) last_cosigs;
     UInt(8) suite;                       // 1, or 2 from a migrate on (SPEC 6.3.6)
-    List(UInt(64)) vetoed;               // sequences of the events vetoes cancelled
+    List(PendingInfo) vetoed;            // the delayed events vetoes cancelled
 };
 
 // ============================================================================
@@ -447,12 +447,12 @@ LogState with_vetoes(LogState s, Int vetoes) {
         .last_time = s.last_time, .last_cosigs = s.last_cosigs, .suite = s.suite, .vetoed = s.vetoed };
 }
 
-LogState with_vetoed(LogState s, UInt(64) seq) {
+LogState with_vetoed(LogState s, Pending p) {
     return LogState {
         .quorum = s.quorum, .policy = s.policy, .recovery_digests = s.recovery_digests,
         .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
         .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
-        .last_time = s.last_time, .last_cosigs = s.last_cosigs, .suite = s.suite, .vetoed = s.vetoed.concat([seq]) };
+        .last_time = s.last_time, .last_cosigs = s.last_cosigs, .suite = s.suite, .vetoed = s.vetoed.concat([PendingInfo {.seq = p.seq, .tag = body_tag(p.body), .ready_at = p.ready_at}]) };
 }
 
 // The state at suite 2 after a migrate: the bound keys in the quorum and
@@ -681,7 +681,7 @@ Result(LogState, SymbolonError) do_veto_found(LogState s, Int dev_sigs, UInt(64)
     // A contested recovery needs two devices to veto again (13.4).
     Int need = if (is_recover_body(p.body) && s.vetoes >= 2) { 2 } else { 1 };
     if (dev_sigs < need) { return refuse("veto without enough device signatures"); }
-    LogState removed_p = with_vetoed(with_pending(s, pending_without(s.pending, target, 0, ListBuf())), target);
+    LogState removed_p = with_vetoed(with_pending(s, pending_without(s.pending, target, 0, ListBuf())), p);
     return Ok(if (is_recover_body(p.body)) { with_vetoes(removed_p, s.vetoes + 1) } else { removed_p });
 }
 

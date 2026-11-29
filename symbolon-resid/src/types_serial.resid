@@ -546,7 +546,7 @@ pub List(Str) derive_verified_head_names() { return ["head", "witness_cosigs", "
 /// Encodes a `VerifiedHead` through the encoder `s`.
 @needs(Encoder(F))
 pub Result(F, SerialError) derive_verified_head_encode(VerifiedHead v, F s) {
-    Int n = 3 + (if (suite_one(v.suite)) { 0 } else { 1 }) + (if (int_zero(v.time)) { 0 } else { 1 }) + (if (no_pending_info(v.pending_info)) { 0 } else { 1 }) + (if (int_zero(v.vetoes)) { 0 } else { 1 }) + (if (no_seqs(v.vetoed)) { 0 } else { 1 });
+    Int n = 3 + (if (suite_one(v.suite)) { 0 } else { 1 }) + (if (int_zero(v.time)) { 0 } else { 1 }) + (if (no_pending_info(v.pending_info)) { 0 } else { 1 }) + (if (int_zero(v.vetoes)) { 0 } else { 1 }) + (if (no_pending_info(v.vetoed)) { 0 } else { 1 });
     F s0 = write_struct_begin(s, "VerifiedHead", n)?;
     F s1 = write_named(s0, "head", v.head)?;
     F s2 = write_named(s1, "witness_cosigs", v.witness_cosigs)?;
@@ -555,7 +555,7 @@ pub Result(F, SerialError) derive_verified_head_encode(VerifiedHead v, F s) {
     F s5 = write_named_if(s4, !int_zero(v.time), "time", v.time)?;
     F s6 = write_named_if(s5, !no_pending_info(v.pending_info), "pending_info", v.pending_info)?;
     F s7 = write_named_if(s6, !int_zero(v.vetoes), "vetoes", v.vetoes)?;
-    F s8 = write_named_if(s7, !no_seqs(v.vetoed), "vetoed", v.vetoed)?;
+    F s8 = write_named_if(s7, !no_pending_info(v.vetoed), "vetoed", v.vetoed)?;
     return write_struct_end(s8);
 }
 Encode(VerifiedHead, F) = derive_verified_head_encode;
@@ -566,7 +566,7 @@ pub Result(Parsed(VerifiedHead, F), SerialError) derive_verified_head_decode(F s
     return derive_verified_head_fields(s0, None, None, None, None, None, None, None, None);
 }
 @needs(Decoder(F))
-Result(Parsed(VerifiedHead, F), SerialError) derive_verified_head_fields(F s, Option(LogHead) f_head, Option(List(WitnessCosignature)) f_witness_cosigs, Option(List(UInt(64))) f_pending, Option(UInt(8)) f_suite, Option(Int) f_time, Option(List(PendingInfo)) f_pending_info, Option(Int) f_vetoes, Option(List(UInt(64))) f_vetoed) {
+Result(Parsed(VerifiedHead, F), SerialError) derive_verified_head_fields(F s, Option(LogHead) f_head, Option(List(WitnessCosignature)) f_witness_cosigs, Option(List(UInt(64))) f_pending, Option(UInt(8)) f_suite, Option(Int) f_time, Option(List(PendingInfo)) f_pending_info, Option(Int) f_vetoes, Option(List(PendingInfo)) f_vetoed) {
     Parsed(FieldKey, F) k = read_field(s, derive_verified_head_names())?;
     FieldKey key = k.value;
     return match key {
@@ -576,7 +576,7 @@ Result(Parsed(VerifiedHead, F), SerialError) derive_verified_head_fields(F s, Op
     };
 }
 @needs(Decoder(F))
-Result(Parsed(VerifiedHead, F), SerialError) derive_verified_head_field(F s, Int i, Option(LogHead) f_head, Option(List(WitnessCosignature)) f_witness_cosigs, Option(List(UInt(64))) f_pending, Option(UInt(8)) f_suite, Option(Int) f_time, Option(List(PendingInfo)) f_pending_info, Option(Int) f_vetoes, Option(List(UInt(64))) f_vetoed) {
+Result(Parsed(VerifiedHead, F), SerialError) derive_verified_head_field(F s, Int i, Option(LogHead) f_head, Option(List(WitnessCosignature)) f_witness_cosigs, Option(List(UInt(64))) f_pending, Option(UInt(8)) f_suite, Option(Int) f_time, Option(List(PendingInfo)) f_pending_info, Option(Int) f_vetoes, Option(List(PendingInfo)) f_vetoed) {
     if (i == 0) { Parsed(Option(LogHead), F) p = read_slot(s, f_head, "head")?; return derive_verified_head_fields(p.rest, p.value, f_witness_cosigs, f_pending, f_suite, f_time, f_pending_info, f_vetoes, f_vetoed); }
     if (i == 1) { Parsed(Option(List(WitnessCosignature)), F) p = read_slot(s, f_witness_cosigs, "witness_cosigs")?; return derive_verified_head_fields(p.rest, f_head, p.value, f_pending, f_suite, f_time, f_pending_info, f_vetoes, f_vetoed); }
     if (i == 2) { Parsed(Option(List(UInt(64))), F) p = read_slot(s, f_pending, "pending")?; return derive_verified_head_fields(p.rest, f_head, f_witness_cosigs, p.value, f_suite, f_time, f_pending_info, f_vetoes, f_vetoed); }
@@ -584,9 +584,9 @@ Result(Parsed(VerifiedHead, F), SerialError) derive_verified_head_field(F s, Int
     if (i == 4) { Parsed(Option(Int), F) p = read_slot(s, f_time, "time")?; return derive_verified_head_fields(p.rest, f_head, f_witness_cosigs, f_pending, f_suite, p.value, f_pending_info, f_vetoes, f_vetoed); }
     if (i == 5) { Parsed(Option(List(PendingInfo)), F) p = read_slot(s, f_pending_info, "pending_info")?; return derive_verified_head_fields(p.rest, f_head, f_witness_cosigs, f_pending, f_suite, f_time, p.value, f_vetoes, f_vetoed); }
     if (i == 6) { Parsed(Option(Int), F) p = read_slot(s, f_vetoes, "vetoes")?; return derive_verified_head_fields(p.rest, f_head, f_witness_cosigs, f_pending, f_suite, f_time, f_pending_info, p.value, f_vetoed); }
-    Parsed(Option(List(UInt(64))), F) p = read_slot(s, f_vetoed, "vetoed")?; return derive_verified_head_fields(p.rest, f_head, f_witness_cosigs, f_pending, f_suite, f_time, f_pending_info, f_vetoes, p.value);
+    Parsed(Option(List(PendingInfo)), F) p = read_slot(s, f_vetoed, "vetoed")?; return derive_verified_head_fields(p.rest, f_head, f_witness_cosigs, f_pending, f_suite, f_time, f_pending_info, f_vetoes, p.value);
 }
-Result(Parsed(VerifiedHead, F), SerialError) derive_verified_head_done(F s, Option(LogHead) f_head, Option(List(WitnessCosignature)) f_witness_cosigs, Option(List(UInt(64))) f_pending, Option(UInt(8)) f_suite, Option(Int) f_time, Option(List(PendingInfo)) f_pending_info, Option(Int) f_vetoes, Option(List(UInt(64))) f_vetoed) {
+Result(Parsed(VerifiedHead, F), SerialError) derive_verified_head_done(F s, Option(LogHead) f_head, Option(List(WitnessCosignature)) f_witness_cosigs, Option(List(UInt(64))) f_pending, Option(UInt(8)) f_suite, Option(Int) f_time, Option(List(PendingInfo)) f_pending_info, Option(Int) f_vetoes, Option(List(PendingInfo)) f_vetoed) {
     LogHead d_head = require(f_head, "head")?;
     List(WitnessCosignature) d_witness_cosigs = require(f_witness_cosigs, "witness_cosigs")?;
     List(UInt(64)) d_pending = require(f_pending, "pending")?;
@@ -598,8 +598,8 @@ Result(Parsed(VerifiedHead, F), SerialError) derive_verified_head_done(F s, Opti
     List(PendingInfo) d_pending_info = or_default(f_pending_info, d_pending_info_absent);
     Int d_vetoes_absent = 0;
     Int d_vetoes = or_default(f_vetoes, d_vetoes_absent);
-    List(UInt(64)) d_vetoed_absent = [];
-    List(UInt(64)) d_vetoed = or_default(f_vetoed, d_vetoed_absent);
+    List(PendingInfo) d_vetoed_absent = [];
+    List(PendingInfo) d_vetoed = or_default(f_vetoed, d_vetoed_absent);
     return parsed(VerifiedHead {.head = d_head, .witness_cosigs = d_witness_cosigs, .pending = d_pending, .suite = d_suite, .time = d_time, .pending_info = d_pending_info, .vetoes = d_vetoes, .vetoed = d_vetoed}, s);
 }
 Decode(VerifiedHead, F) = derive_verified_head_decode;

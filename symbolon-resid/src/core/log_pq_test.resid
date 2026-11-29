@@ -424,7 +424,7 @@ test "the head reports pending events, their effect time and vetoes" {
     expect(match r { Ok(v) => v.pending_info.len() == 1 && v.pending_info[0].tag == 4 && v.pending_info[0].ready_at == 3000 + 86400, Err(_) => false }).toBeTrue();
     SignedEvent veto = after(one, 2, VetoBody(2), [3], 4000);
     Result(VerifiedHead, SymbolonError) r2 = verify(l, [e0(), m, one, veto], 4000);
-    expect(match r2 { Ok(v) => v.pending_info.len() == 0 && v.vetoed.len() == 1 && v.vetoed[0] == 2, Err(_) => false }).toBeTrue();
+    expect(match r2 { Ok(v) => v.pending_info.len() == 0 && v.vetoed.len() == 1 && v.vetoed[0].seq == 2 && v.vetoed[0].tag == 4, Err(_) => false }).toBeTrue();
     expect(match r2 { Ok(v) => v.time, Err(_) => 0 }).toEqual(4000);
 }
 

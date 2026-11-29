@@ -377,7 +377,7 @@ key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), bytes.fromhex
 key.verify(utils.encode_dss_signature(int.from_bytes(sig[:32], 'big'), int.from_bytes(sig[32:], 'big')), tbs, ec.ECDSA(hashes.SHA256()))
 EOF
 appcall cosign_grant "other app" "$DG" > "$W/agrant2.log" 2>&1; grep -q "^status 1$" "$W/agrant2.log" || fail "a purpose not granted to the app: $(cat "$W/agrant2.log")"
-( run 3000 "$BIN" app call "$AS" subscribe epoch,recovery --count 3 --wait 3000 > "$W/asub.log" 2>&1 ) & SUBP=$!
+( run 1300 "$BIN" app call "$AS" subscribe epoch,recovery --count 3 --wait 1200 > "$W/asub.log" 2>&1 ) & SUBP=$!
 echo "app socket: the verified head, the restricted bit, a cosigner grant (OpenSSL), a purpose not given refused"
 # Enrollment (SPEC 11.1, 11.3): a second device joins; the quorum
 # re-shares to epoch 2; both devices sign for the same credential; the new

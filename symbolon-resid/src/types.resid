@@ -32,7 +32,6 @@ pub UInt(8) recover_path_guardians() { return 2; }
 pub Bool no_bytes(List(Int) b) { return b.len() == 0; }
 pub Bool int_zero(Int n) { return n == 0; }
 pub Bool suite_one(UInt(8) s) { return s <= 1; }
-pub Bool no_seqs(List(UInt(64)) xs) { return xs.len() == 0; }
 
 // ============================================================================
 // Parties and quorum (SPEC Section 7)
@@ -189,15 +188,15 @@ pub Bool no_pending_info(List(PendingInfo) xs) { return xs.len() == 0; }
 // Constructed only by the log verifier (SPEC 23.2). suite: 1 or 2 (0 in a
 // record kept before suite 2: read it as 1); time: the witness time of the
 // last event; pending_info: the pending events in full; vetoes: consecutive
-// vetoes of recoveries (2 or more: contested); vetoed: the sequences of
-// every event a veto cancelled.
+// vetoes of recoveries (2 or more: contested); vetoed: every delayed event
+// a veto cancelled, as it was pending.
 //@ serial
 type VerifiedHead = { LogHead head; List(WitnessCosignature) witness_cosigs; List(UInt(64)) pending;
     UInt(8) suite; //@ default, skip_encoding_if = "suite_one"
     Int time; //@ default, skip_encoding_if = "int_zero"
     List(PendingInfo) pending_info; //@ default, skip_encoding_if = "no_pending_info"
     Int vetoes; //@ default, skip_encoding_if = "int_zero"
-    List(UInt(64)) vetoed; //@ default, skip_encoding_if = "no_seqs"
+    List(PendingInfo) vetoed; //@ default, skip_encoding_if = "no_pending_info"
 };
 
 // ============================================================================

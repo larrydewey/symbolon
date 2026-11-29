@@ -222,33 +222,43 @@ Option(PendingInfo) pending_at(List(PendingInfo) ps, UInt(64) seq, Int i) {
     return pending_at(ps, seq, i + 1);
 }
 
-Bool has_seq(List(UInt(64)) xs, UInt(64) x, Int i) {
-    if (i >= xs.len()) { return false; }
-    if (xs[i] == x) { return true; }
-    return has_seq(xs, x, i + 1);
-}
+Bool known_at(List(PendingInfo) ps, UInt(64) seq) { return match pending_at(ps, seq, 0) { None => false, Some(_) => true }; }
+
+RecEvent rec(PendingInfo p, Str state, Bool contested) { return RecEvent {.seq = p.seq, .tag = p.tag, .state = state, .ready_at = p.ready_at, .contested = contested}; }
 
 List(RecEvent) appeared(List(PendingInfo) news, List(PendingInfo) olds, Bool contested, Int i, ListBuf(RecEvent) acc) {
     if (i >= news.len()) { return acc.finish(); }
     PendingInfo p = news[i];
-    Bool known = match pending_at(olds, p.seq, 0) { None => false, Some(_) => true };
-    return appeared(news, olds, contested, i + 1, if (known) { acc } else { acc.push(RecEvent {.seq = p.seq, .tag = p.tag, .state = "pending", .ready_at = p.ready_at, .contested = contested}) });
+    return appeared(news, olds, contested, i + 1, if (known_at(olds, p.seq)) { acc } else { acc.push(rec(p, "pending", contested)) });
 }
 
-List(RecEvent) gone(List(PendingInfo) olds, VerifiedHead new, Bool contested, Int i, ListBuf(RecEvent) acc) {
+// Delayed events that took effect: pending before, not now, and not vetoed.
+List(RecEvent) effective(List(PendingInfo) olds, VerifiedHead new, Bool contested, Int i, ListBuf(RecEvent) acc) {
     if (i >= olds.len()) { return acc.finish(); }
     PendingInfo p = olds[i];
-    Bool still = match pending_at(new.pending_info, p.seq, 0) { None => false, Some(_) => true };
-    Str state = if (has_seq(new.vetoed, p.seq, 0)) { "vetoed" } else { "effective" };
-    return gone(olds, new, contested, i + 1, if (still) { acc } else { acc.push(RecEvent {.seq = p.seq, .tag = p.tag, .state = state, .ready_at = p.ready_at, .contested = contested}) });
+    Bool took = !known_at(new.pending_info, p.seq) && !known_at(new.vetoed, p.seq);
+    return effective(olds, new, contested, i + 1, if (took) { acc.push(rec(p, "effective", contested)) } else { acc });
+}
+
+// Vetoes since `old`. One filed and vetoed between two checks was never
+// seen pending: it is reported pending first, so every subscriber sees the
+// same story.
+List(RecEvent) vetoed_since(List(PendingInfo) vs, VerifiedHead old, Bool contested, Int i, ListBuf(RecEvent) acc) {
+    if (i >= vs.len()) { return acc.finish(); }
+    PendingInfo p = vs[i];
+    if (known_at(old.vetoed, p.seq)) { return vetoed_since(vs, old, contested, i + 1, acc); }
+    ListBuf(RecEvent) a2 = if (known_at(old.pending_info, p.seq)) { acc } else { acc.push(rec(p, "pending", contested)) };
+    return vetoed_since(vs, old, contested, i + 1, a2.push(rec(p, "vetoed", contested)));
 }
 
 // What happened to delayed events between two verified heads of one log:
-// each that appeared is pending; each that left was vetoed (a veto in the
-// log names it) or took effect.
+// each that appeared is pending; each a veto cancelled is vetoed; each that
+// left otherwise took effect.
 pub List(RecEvent) recovery_events(VerifiedHead old, VerifiedHead new) {
     Bool contested = new.vetoes >= 2;
-    return appeared(new.pending_info, old.pending_info, contested, 0, ListBuf()).concat(gone(old.pending_info, new, contested, 0, ListBuf()));
+    return appeared(new.pending_info, old.pending_info, contested, 0, ListBuf())
+        .concat(vetoed_since(new.vetoed, old, contested, 0, ListBuf()))
+        .concat(effective(old.pending_info, new, contested, 0, ListBuf()));
 }
 
 // The events of a log first seen: every pending one.
