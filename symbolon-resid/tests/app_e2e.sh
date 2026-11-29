@@ -20,6 +20,7 @@ trap cleanup EXIT
 trap "exit 1" INT TERM HUP
 run() { ( ulimit -v 40000000; ulimit -s unlimited; timeout "$1" "${@:2}" ); }
 fail() { echo "FAIL: $*"; for f in "$W"/*.log; do echo "== $f"; tail -5 "$f"; done; KEEP=1; exit 1; }
+COMM=$(basename "$BIN" | cut -c1-15)   # the name the kernel gives the client process
 wait_sock() { for _ in $(seq 300); do [ -S "$1" ] && return 0; sleep 0.1; done; return 1; }
 
 printf '2468\n1357\n' | run 120 "$BIN" device new "$W/dev" 127.0.0.1 9 --unprotected --fast-kdf > "$W/new.log" 2>&1 || fail "device new"
@@ -41,7 +42,7 @@ S="$W/digest.sock"
 printf '\n' | ( ulimit -s unlimited; exec "$BIN" app serve "$W/dev" "$S" --poll 2 ) > "$W/served.log" 2>&1 & PIDS+=($!)
 wait_sock "$S" || fail "the socket did not appear"
 call "$S" hello > "$W/hd.log" 2>&1; grep -q "^status 1$" "$W/hd.log" || fail "a hidden executable matched a digest-only entry: $(cat "$W/hd.log")"
-grep -q "app unknown (symbolon, executable hidden)" "$W/dev/app-audit" || fail "audit: $(tail -3 "$W/dev/app-audit")"
+grep -q "app unknown ($COMM, executable hidden)" "$W/dev/app-audit" || fail "audit: $(tail -3 "$W/dev/app-audit")"
 kill "${PIDS[-1]}"
 printf '2468\n' | run 120 "$BIN" app allow "$W/dev" symbolon "$BIN" log duress --name-only > "$W/allow2.log" 2>&1 || fail "allow --name-only: $(cat "$W/allow2.log")"
 run 30 "$BIN" app list "$W/dev" > "$W/list2.log" 2>&1 || fail "list"
