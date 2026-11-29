@@ -50,19 +50,23 @@ import "clock.resid";
 import "dev/tpm.resid";
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-pub Int device_security_update(Str dir, Str primes) {
+pub Int device_security_update(Str dir, Str primes) { Int r = device_security_update_opts(dir, primes, false); return r; }
+
+// `--forget-missing-keys` (`forget`): see format3.resid mig3_files.
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Int device_security_update_opts(Str dir, Str primes, Bool forget) {
     Option(DeviceConfig) oc = load_config(dir);
     return match oc {
         None => dfail("not set up"),
-        Some(c) => update_then_refresh(dir, c, read_pin(), read_pin(), primes)
+        Some(c) => update_then_refresh(dir, c, read_pin(), read_pin(), primes, forget)
     };
 }
 
 // The update, then the household's key refresh after the Paillier nonce
 // fix (migrate.resid, SPEC 6.2.2), which runs once per household.
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-pub Int update_then_refresh(Str dir, DeviceConfig c, Str pin, Str dpin, Str primes) {
-    Int r = update_with(dir, c, pin, dpin);
+pub Int update_then_refresh(Str dir, DeviceConfig c, Str pin, Str dpin, Str primes, Bool forget) {
+    Int r = update_with_opts(dir, c, pin, dpin, forget);
     if (r != 0) { return r; }
     Int k = nonce_reshare(dir, pin, primes);
     return k;
@@ -72,13 +76,16 @@ pub Int update_then_refresh(Str dir, DeviceConfig c, Str pin, Str dpin, Str prim
 // format (D-4), then the move of an unprotected device's PINs off the
 // legacy Argon2id parameters (finish_kdf_update).
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-pub Int update_with(Str dir, DeviceConfig c, Str pin, Str dpin) {
+pub Int update_with(Str dir, DeviceConfig c, Str pin, Str dpin) { Int r = update_with_opts(dir, c, pin, dpin, false); return r; }
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Int update_with_opts(Str dir, DeviceConfig c, Str pin, Str dpin, Bool forget) {
     // Files older than the record: nothing opens them, under any PIN.
     if (profiles_state(dir) == -2) { return dfail(downgrade_refusal()); }
     Bool keys_due = security_update_due(dir);
     if (!keys_due && !kdf_update_due(dir)) { println("security update: done already"); return 0; }
     if (keys_due) {
-        Int r = update_keys_with(dir, c, pin, dpin);
+        Int r = update_keys_with(dir, c, pin, dpin, forget);
         if (r != 0 || !kdf_update_due(dir)) { return r; }
     }
     Int k = finish_kdf_update(dir, pin, dpin);
@@ -125,14 +132,14 @@ DeviceConfig return_cfg_none_su() {
 }
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-Int update_keys_with(Str dir, DeviceConfig c, Str pin, Str dpin) {
+Int update_keys_with(Str dir, DeviceConfig c, Str pin, Str dpin, Bool forget) {
     if (!security_update_due(dir)) { println("security update: done already"); return 0; }
     Unlocked u = unlock_dir(dir, c, pin);
     if (u.kind == 2) { return dfail(duress_refusal(dir, c)); }
     if (u.kind != 1) { return dfail("wrong PIN"); }
     if (str_len(dpin) > 0 && dpin == pin) { return dfail("that is the PIN: give the duress PIN second (an empty line if this device has none)"); }
     // The transport keys ran before: the profile format is what is left.
-    if (transport_update_done(dir)) { Int k = keys_update(dir, c, u, dpin, false); return k; }
+    if (transport_update_done(dir)) { Int k = keys_update(dir, c, u, dpin, false, forget); return k; }
     // The duress PIN checked before anything changes; then the device moves
     // to v2 first, so that the duress keys are registered with the cosigner
     // under v2: the v1 key is the one the old duress profile holds, and
@@ -143,16 +150,16 @@ Int update_keys_with(Str dir, DeviceConfig c, Str pin, Str dpin) {
     Result(DeviceConfig, Str) r2 = move_transport(dir, c, u);
     return match r2 {
         Err(m) => dfail(m),
-        Ok(n) => resealed_then_finish(dir, n, u, pin, dpin)
+        Ok(n) => resealed_then_finish(dir, n, u, pin, dpin, forget)
     };
 }
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-Int resealed_then_finish(Str dir, DeviceConfig n, Unlocked u, Str pin, Str dpin) {
+Int resealed_then_finish(Str dir, DeviceConfig n, Unlocked u, Str pin, Str dpin, Bool forget) {
     Result(Int, Str) r1 = reseal_duress(dir, n, u, dpin);
     if (match r1 { Err(_) => true, Ok(_) => false }) { return dfail(match r1 { Err(m) => m + " (the device key moved to v2: run the update again)", Ok(_) => "" }); }
     println("security update: the duress profile has its own transport key");
-    Int r = finish_update(dir, n, u, pin, dpin);
+    Int r = finish_update(dir, n, u, pin, dpin, forget);
     return r;
 }
 
@@ -174,12 +181,12 @@ pub Result(Int, Str) duress_pin_check(Str dir, DeviceConfig c, Unlocked u, Str d
 }
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-Int finish_update(Str dir, DeviceConfig c, Unlocked u, Str pin, Str dpin) {
+Int finish_update(Str dir, DeviceConfig c, Unlocked u, Str pin, Str dpin, Bool forget) {
     println("security update: this device's transport key is new (v2)");
     Int left = if (c.log_id.len() == 0) { 0 } else { rewrap_with(dir, c, u, pin) };
     if (!transport_update_record(dir)) { return dfail("cannot record the update"); }
     if (left > 0) { println(f"security update: {left} shared folder(s) get new wraps when next opened"); }
-    Int k = keys_update(dir, c, u, dpin, str_len(dpin) == 0);
+    Int k = keys_update(dir, c, u, dpin, str_len(dpin) == 0, forget);
     return k;
 }
 
@@ -358,8 +365,8 @@ Option(Party) party_in(List(Party) ps, List(Int) id, Int i) {
 // 2 already (keys-v2 recorded) runs alone; last, format 3 (to_format3,
 // format3.resid), which a device with its order runs alone.
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-Int keys_update(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped) {
-    if (keys_update_done(dir)) { Int o = order_then_done(dir, c0, u, dpin, dropped); return o; }
+Int keys_update(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped, Bool forget) {
+    if (keys_update_done(dir)) { Int o = order_then_done(dir, c0, u, dpin, dropped, forget); return o; }
     Option(DeviceConfig) oc = load_config(dir);
     DeviceConfig c = oc else { c0 };
     if (!keys_v2(dir)) {
@@ -382,12 +389,12 @@ Int keys_update(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped) {
     _ = filesystem.remove(dir + "/security-keys.view");
     if (!keys_v2_record(dir)) { return dfail("cannot record the update"); }
     println("security update: each profile has its own sealed list of security keys");
-    Int o = order_then_done(dir, c3, u, dpin, dropped);
+    Int o = order_then_done(dir, c3, u, dpin, dropped, forget);
     return o;
 }
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-Int order_then_done(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped) {
+Int order_then_done(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped, Bool forget) {
     Option(DeviceConfig) oc = load_config(dir);
     DeviceConfig c = oc else { c0 };
     Result(Int, Str) r = order_update(dir, c, u, dpin, dropped);
@@ -395,7 +402,7 @@ Int order_then_done(Str dir, DeviceConfig c0, Unlocked u, Str dpin, Bool dropped
     // Then the profiles to format 3 (format3.resid), with the order in
     // place: the duress PIN is asked of its own unlock key alone.
     if (!keys_v3_done(dir)) {
-        Result(Int, Str) f = to_format3(dir, c, u, dpin, dropped);
+        Result(Int, Str) f = to_format3(dir, c, u, dpin, dropped, forget);
         if (match f { Err(_) => true, Ok(_) => false }) { return dfail(match f { Err(m) => m, Ok(_) => "" }); }
     }
     println("security update: done");

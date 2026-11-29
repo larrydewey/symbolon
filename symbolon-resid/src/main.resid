@@ -36,7 +36,8 @@
 //   symbolon device status DIR                 "security-update due" while the update below has not run
 //   symbolon device scan-leaks DIR             PIN on stdin; checks the mailbox for key material an old
 //                                              build exposed (SPEC 6.2.1); exit 3 when it found some
-//   symbolon device security-update DIR [PRIMES]  PIN, then the duress PIN (empty: none), on stdin; the duress
+//   symbolon device security-update DIR [PRIMES] [--forget-missing-keys]
+//                                              PIN, then the duress PIN (empty: none), on stdin; the duress
 //                                              profile gets its own transport key, the device a new one (D-4)
 //                                              then, once per household, the key refresh after the Paillier
 //                                              nonce fix: a re-share with the cosigner and every other device
@@ -573,6 +574,7 @@ Int main_cmd() {
     if (a1 == "device" && a2 == "security-advice" && (n == 4 || (n == 6 && args.get(4) == "--report"))) { return device_security_advice(args.get(3), if (n == 6) { args.get(5) } else { "" }); }
     if (a1 == "device" && a2 == "scan-leaks" && n == 4) { return device_scan_leaks_kept(args.get(3)); }
     if (a1 == "cosigner" && a2 == "scan-leaks" && n == 4) { return cosigner_scan_leaks(args.get(3)); }
+    if (a1 == "device" && a2 == "security-update" && args.get(n - 1) == "--forget-missing-keys" && (n == 5 || n == 6)) { return device_security_update_opts(args.get(3), if (n == 6) { args.get(4) } else { "" }, true); }
     if (a1 == "device" && a2 == "security-update" && (n == 4 || n == 5)) { return device_security_update(args.get(3), if (n == 5) { args.get(4) } else { "" }); }
     if (a1 == "device" && a2 == "openings" && n == 4) { return device_openings(args.get(3)); }
     if (a1 == "device" && a2 == "protection" && args.get(3) == "enable" && (n == 5 || n == 6)) { return device_protection_enable(args.get(4), if (n == 6) { args.get(5) } else { "" }); }

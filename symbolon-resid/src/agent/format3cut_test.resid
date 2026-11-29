@@ -1,0 +1,378 @@
+// Every change cut between its two file writes (an independent red
+// team's round two, R2-1): a change writes profile_a, then profile_b, each
+// whole; cut after the first, with the real profile in a or in b, then
+// tried again and followed by more changes, neither profile is ever lost.
+// Helpers as format3_test's.
+
+import "../types.resid";
+import "../duress/duress.resid";
+import "state.resid";
+import "common.resid";
+import "device.resid";
+import "fidokey.resid";
+import "keycli.resid";
+import "secupdate.resid";
+import "format3.resid";
+import "enroll.resid";
+import "nextshare.resid";
+import "crypto.resid";
+import "word.resid";
+
+List(Int) rep(Int b, Int n) { return if (n <= 0) { [] } else { [b].concat(rep(b, n - 1)) }; }
+
+@requires(filesystem)
+Str fresh_dir() {
+    _ = filesystem.create_dir("target");
+    _ = filesystem.create_dir("target/test-format3cut");
+    Str d = "target/test-format3cut/" + hex_encode(random_bytes(8));
+    _ = filesystem.create_dir(d);
+    return d;
+}
+
+DeviceConfig cfg_none() {
+    return DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = true, .argon_m_kib = 0, .argon_t = 0, .salt = [],
+        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
+}
+
+DeviceConfig with_params(DeviceConfig c, Int m, Int t) {
+    return DeviceConfig {.relay_host = c.relay_host, .relay_port = c.relay_port, .ca = c.ca, .witnesses = c.witnesses, .unprotected = c.unprotected,
+        .argon_m_kib = m, .argon_t = t, .salt = c.salt, .tpm_dk = c.tpm_dk, .tpm_unlock_a = c.tpm_unlock_a, .tpm_unlock_b = c.tpm_unlock_b,
+        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = c.hpke_pub, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers};
+}
+
+@requires(filesystem)
+DeviceConfig cfg(Str dir) { return load_config(dir) else { cfg_none() }; }
+
+Str pin() { return "11111111"; }
+Str dpin() { return "22222222"; }
+
+// A device with PIN 11111111 and duress PIN `d` ("" for none), its log id set (no relay is asked).
+@requires(filesystem, device, declassify, provision, network, environment)
+DeviceConfig made_with(Str dir, Str d) {
+    _ = device_new_pins(dir, "127.0.0.1", 1, true, false, true, "", pin(), d);
+    DeviceConfig c = with_log(cfg(dir), [], rep(9, 32), 0, []);
+    _ = save_config(dir, c);
+    return c;
+}
+
+@requires(filesystem, device, declassify, provision, network, environment)
+DeviceConfig made(Str dir) { return made_with(dir, dpin()); }
+
+List(Secret(UInt(8))) out_of(Int n) { return secret_bytes(rep(n, 32)); }
+List(Int) cred_of(Int n) { return rep(n, 16); }
+
+@requires(filesystem, device, declassify, provision, network, environment)
+OwnList own_under(Str dir, DeviceConfig c, Str p) {
+    Found f = find_own(dir, c, stretch(c, pin_bytes(p)), true);
+    OwnList o = f.o;
+    return o;
+}
+
+// An unlock as unlock_v2 makes it, with key `n` touched (0: none present).
+@requires(filesystem, device, declassify, provision, network, environment)
+Unlocked touched(Str dir, DeviceConfig c, Str p, Int n) {
+    List(Secret(UInt(8))) st = stretch(c, pin_bytes(p));
+    Found f = find_own(dir, c, st, true);
+    OwnList o = f.o;
+    if (o.which == "") { return unlocked_none(); }
+    KeyList l = o.list;
+    List(Secret(UInt(8))) none = [];
+    List(Secret(UInt(8))) w = if (l.keys.len() == 0) { l.w } else { if (n == 0) { none } else { list_w_for(l, cred_of(n), out_of(n)) } };
+    return with_ukey(with_wrap(with_stretched(unlock(f.k, own_blob(dir, o, w), []), st), w), f.k);
+}
+
+// key add's writes, with key `n` (its touches past), under `p` with key `t` touched.
+@requires(filesystem, device, declassify, provision, network, environment)
+Int add_key(Str dir, DeviceConfig c, Str p, Int t, Str name, Int n) {
+    Int r = key_add_commit(dir, c, touched(dir, c, p, t), name, cred_of(n), [4].concat(rep(2, 64)), out_of(n));
+    return r;
+}
+
+@requires(filesystem, device, declassify, provision, network, environment)
+Int remove_key(Str dir, DeviceConfig c, Str p, Int t, Str name) {
+    Unlocked u = touched(dir, c, p, t);
+    if (u.kind == 0) { return 1; }
+    Int r = key_remove_commit(dir, u, name);
+    return r;
+}
+
+@requires(filesystem, device, declassify, provision, network, environment)
+Str names_under(Str dir, DeviceConfig c, Str p) { return str_join(shown_names(dir, c, stretch(c, pin_bytes(p))), ","); }
+
+@requires(filesystem, declassify)
+Str real_bytes(Unlocked u) { return hex_encode(reveal(u.real.share)) + hex_encode(reveal(u.real.cc)) + hex_encode(reveal(u.real.vault_key)) + hex_encode(reveal(u.real.dek)); }
+
+@requires(filesystem, declassify)
+Str duress_bytes(Unlocked u) { return hex_encode(reveal(u.duress.share)) + hex_encode(reveal(u.duress.subkey)) + hex_encode(reveal(u.duress.vault_key)) + hex_encode(reveal(u.duress.hpke_priv)); }
+
+// A copy of the device's profile files (and its record), as a forensic
+// image would hold them.
+@requires(filesystem)
+Str copy_of(Str dir) {
+    Str d = fresh_dir();
+    _ = filesystem.write_bytes(d + "/profile_a", get_file(profile_file(dir, "a")));
+    _ = filesystem.write_bytes(d + "/profile_b", get_file(profile_file(dir, "b")));
+    _ = filesystem.write_bytes(d + "/security-update", get_file(dir + "/security-update"));
+    return d;
+}
+
+@requires(filesystem)
+Bool put_back(Str dir, Str copy) {
+    return filesystem.write_bytes(profile_file(dir, "a"), get_file(copy + "/profile_a")) && filesystem.write_bytes(profile_file(dir, "b"), get_file(copy + "/profile_b"));
+}
+
+// What a copy's W opens in a file now: its wblob, from under its outer
+// layer (the PIN's list now, `cur`, names the outer key, which is never
+// renewed: a copy's is the same), under W `w` from the copy.
+@requires(declassify)
+Bool copy_opens(KeyList cur, Str which, List(Secret(UInt(8))) w, List(Int) now) {
+    if (w.len() != 32) { return false; }
+    return open_inner(w, which, inner_of(now, which, cur)).len() == blob_len();
+}
+
+// What a copy of the files taken before the first key, opened with PIN
+// `p`, gives against the files now: whether its W opens the current blob
+// of that PIN's profile.
+@requires(filesystem, device, declassify, provision, network, environment)
+Bool old_w_opens(Str dir, Str copy, DeviceConfig c, Str p) {
+    OwnList old = own_under(copy, c, p);
+    OwnList cur = own_under(dir, c, p);
+    KeyList l = old.list;
+    return copy_opens(cur.list, old.which, l.w, get_file(profile_file(dir, old.which)));
+}
+
+// The same under the real PIN for the other profile: whether the copy's
+// peer_w (the duress W the real profile held then) opens the duress blob now.
+@requires(filesystem, device, declassify, provision, network, environment)
+Bool old_peer_w_opens(Str dir, Str copy, DeviceConfig c) {
+    OwnList old = own_under(copy, c, pin());
+    OwnList cur = own_under(dir, c, pin());
+    KeyList l = old.list;
+    Str ow = other_of(old.which);
+    return copy_opens(cur.list, ow, l.peer_w, get_file(profile_file(dir, ow)));
+}
+
+// The oracle a copy gives a PIN's holder: "the copy's W opens the blob now".
+// Under either PIN it must follow what that PIN's own list shows (it says
+// yes only while the list shown has had no key since the copy), never
+// which PIN it is.
+@requires(filesystem, device, declassify, provision, network, environment)
+Str oracle(Str dir, Str copy, DeviceConfig c, Str p) {
+    Bool opens = old_w_opens(dir, copy, c, p);
+    Bool keyless = names_under(dir, c, p) == "";
+    return if (opens == keyless) { "follows the list" } else { "tells the PIN" };
+}
+
+@requires(filesystem)
+List(List(Int)) before_of(Str dir) { return [get_file(profile_file(dir, "a")), get_file(profile_file(dir, "b"))]; }
+
+// The device's files as format 2 had them (a test-only way back): each
+// profile's header as it is, its own list (not its slot's) without the
+// outer keys, its wblob from under the outer layer, its slot as it is; a
+// decoy random. The record without format 3.
+@requires(filesystem, device, declassify, provision, network, environment)
+Bool make_v2(Str dir, DeviceConfig c, Bool has) {
+    OwnList r = own_under(dir, c, pin());
+    OwnList d = if (has) { own_under(dir, c, dpin()) } else { no_own() };
+    Str dw = other_of(r.which);
+    Bool a = v2_file(dir, r);
+    Bool b = if (has) { v2_file(dir, d) } else { random_v2(dir, dw) };
+    return a && b && keys_v2_record(dir);
+}
+
+@requires(filesystem, declassify)
+Bool v2_file(Str dir, OwnList o) {
+    List(Int) f = get_file(profile_file(dir, o.which));
+    Option(KeyList) raw = open_list(o.l, f);
+    KeyList l = raw else { no_list() };
+    List(Int) inner = inner_of(f, o.which, l);
+    List(Int) lst = seal_list(o.l, list_with_outer(l, [], []));
+    List(Int) v2 = hdr_part(f).concat(lst).concat(inner).concat(pslot_part(f));
+    return v2.len() == v2_file_len() && filesystem.write_bytes(profile_file(dir, o.which), v2);
+}
+
+@requires(filesystem)
+Bool random_v2(Str dir, Str which) {
+    List(Int) f = get_file(profile_file(dir, which));
+    return filesystem.write_bytes(profile_file(dir, which), random_bytes(v2_file_len() - pslot_len()).concat(pslot_part(f)));
+}
+
+// A device (PIN, duress PIN) whose real profile is in file `want`.
+@requires(filesystem, device, declassify, provision, network, environment)
+Str dev_real_in(Str want, Int tries) {
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir);
+    OwnList o = own_under(dir, c, pin());
+    if (o.which == want || tries <= 0) { return dir; }
+    return dev_real_in(want, tries - 1);
+}
+
+// What an observer without a PIN sees of the move to format 3 when
+// profile_a cannot be written (e.g. a full or failing disk, or an attacker
+// who made profile_a.new a directory): the message and profile_b's size.
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Str outcome_a_blocked(Str dir) {
+    DeviceConfig c = cfg(dir);
+    if (!make_v2(dir, c, true)) { return "make_v2 failed"; }
+    _ = filesystem.create_dir(profile_file(dir, "a") + ".new");
+    List(Touched) none = [];
+    Str m = match to_format3_with(dir, c, touched(dir, c, pin(), 0), dpin(), false, none) { Ok(_) => "done", Err(e) => e };
+    Int nb = get_file(profile_file(dir, "b")).len();
+    return m + " | profile_b " + f"{nb}" + " bytes";
+}
+
+// Format-1 files (blob_a, blob_b; no profile_ files), as a copy from before
+// format 2 holds them.
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Bool to_legacy(Str dir) {
+    DeviceConfig c = cfg(dir);
+    OwnList o = own_under(dir, c, pin());
+    OwnList d = own_under(dir, c, dpin());
+    KeyList ol = o.list;
+    KeyList dl = d.list;
+    List(Int) rb = own_blob(dir, o, ol.w);
+    List(Int) db = own_blob(dir, d, dl.w);
+    Str rw = o.which;
+    Str dw = other_of(rw);
+    Bool gone = filesystem.remove(profile_file(dir, "a")) && filesystem.remove(profile_file(dir, "b"));
+    return rb.len() == blob_len() && db.len() == blob_len() && gone && filesystem.write_bytes(dir + "/blob_" + rw, rb) && filesystem.write_bytes(dir + "/blob_" + dw, db);
+}
+
+
+// ---------------------------------------------------------------- red team, round 2
+
+// The red team's own case (redteam4_test): the real PIN's first key (the
+// duress list empty: the duress W is renewed inside the duress file) with
+// profile_b's write failing, so that only profile_a is written; then the
+// same add tried again, then the key removed again under the real PIN.
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Str first_key_cut_at_b(Str rw) {
+    Str dir = dev_real_in(rw, 40);
+    DeviceConfig c = cfg(dir);
+    if (own_under(dir, c, pin()).which != rw) { return "no device with the real profile in " + rw; }
+    _ = filesystem.create_dir(profile_file(dir, "b") + ".new");
+    Int r1 = add_key(dir, c, pin(), 0, "main", 5);
+    Str d2 = copy_of(dir);
+    Int r2 = add_key(d2, c, pin(), 5, "main", 5);
+    Int rk = touched(d2, c, pin(), 5).kind;
+    Int dk = touched(d2, c, dpin(), 5).kind;
+    Int r3 = remove_key(d2, c, pin(), 5, "main");
+    Int dk2 = touched(d2, c, dpin(), 0).kind;
+    return f"first add {r1}; again {r2}; real opens {rk}; duress opens with key {dk}; removed {r3}; duress opens without key {dk2}";
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "R2-1: a real first key cut short between the two files, then retried, keeps the duress profile opening (real in a)" {
+    expect(first_key_cut_at_b("a")).toEqual("first add 1; again 0; real opens 1; duress opens with key 2; removed 0; duress opens without key 2");
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "R2-1: a real first key cut short between the two files, then retried, keeps the duress profile opening (real in b)" {
+    expect(first_key_cut_at_b("b")).toEqual("first add 1; again 0; real opens 1; duress opens with key 2; removed 0; duress opens without key 2");
+}
+
+// Every write path. The PINs a profile may have after a PIN change, and
+// the keys tried.
+List(Str) real_pins() { return [pin(), "33333333"]; }
+List(Str) duress_pins() { return [dpin(), "44444444"]; }
+
+@requires(filesystem, device, declassify, provision, network, environment)
+Bool opens_any(Str dir, DeviceConfig c, List(Str) ps, Int kind, Int i) {
+    if (i >= ps.len() * 4) { return false; }
+    List(Int) keys = [0, 5, 6, 7];
+    if (touched(dir, c, ps[i / 4], keys[i % 4]).kind == kind) { return true; }
+    return opens_any(dir, c, ps, kind, i + 1);
+}
+
+@requires(filesystem, device, declassify, provision, network, environment)
+Str both_open(Str dir, DeviceConfig c) {
+    Bool r = opens_any(dir, c, real_pins(), 1, 0);
+    Bool d = opens_any(dir, c, duress_pins(), 2, 0);
+    return if (r && d) { "both open" } else { if (r) { "duress lost" } else { if (d) { "real lost" } else { "both lost" } } };
+}
+
+// Change `op`'s setup (keys enrolled first, or none) and the change.
+Bool keyed_op(Int op) { return op == 3 || op == 4 || op == 5 || op == 8 || op == 9 || op == 10 || op == 11; }
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Int do_op(Str dir, DeviceConfig c, Int op) {
+    if (op == 1) { return add_key(dir, c, pin(), 5, "main", 5); }
+    if (op == 2) { return add_key(dir, c, dpin(), 6, "coerced", 6); }
+    if (op == 3) { return add_key(dir, c, pin(), 5, "backup", 7); }
+    if (op == 4) { return remove_key(dir, c, pin(), 5, "main"); }
+    if (op == 5) { return remove_key(dir, c, dpin(), 5, "main"); }
+    if (op == 6) { return key_fills_pin(dir, "keys", pin()); }
+    if (op == 7) { return key_fills_pin(dir, "keys", dpin()); }
+    if (op == 8) { return device_pin_unlocked(dir, c, touched(dir, c, pin(), 5), "33333333"); }
+    if (op == 9) { return device_pin_unlocked(dir, c, touched(dir, c, dpin(), 5), "44444444"); }
+    if (op == 10) { return device_pin_unlocked(dir, c, touched(dir, c, dpin(), 5), pin()); }
+    Unlocked u = touched(dir, c, pin(), 5);
+    List(Secret(UInt(8))) none = [];
+    List(Secret(UInt(8))) rp = encode_real(u.real) else { none };
+    return if (u.kind == 1 && write_real_blob(dir, u, seal_blob(u.ukey, random_bytes(12), rp))) { 0 } else { 1 };
+}
+
+// More changes afterwards, under the real PIN (whichever it is now): a key
+// added and every key removed, which seal to the duress W the real
+// profile finds.
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Bool more_changes(Str dir, DeviceConfig c, Int i) {
+    if (i >= real_pins().len()) { return true; }
+    List(Str) ps = real_pins();
+    Str p = ps[i];
+    _ = add_key(dir, c, p, 5, "later", 7);
+    _ = remove_key(dir, c, p, 5, "later");
+    _ = remove_key(dir, c, p, 5, "backup");
+    _ = remove_key(dir, c, p, 5, "main");
+    _ = add_key(dir, c, p, 0, "last", 7);
+    return more_changes(dir, c, i + 1);
+}
+
+// Change `op` cut after profile_a (`at` "b": profile_b.new blocked) or
+// before it (`at` "a"), with the real profile in `rw`: whether both open
+// after the cut, after the change tried again, and after more changes.
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Str cut_change(Int op, Str rw, Str at) {
+    Str dir = dev_real_in(rw, 40);
+    DeviceConfig c = cfg(dir);
+    if (own_under(dir, c, pin()).which != rw) { return "no device with the real profile in " + rw; }
+    if (keyed_op(op) && (add_key(dir, c, pin(), 0, "main", 5) != 0 || add_key(dir, c, dpin(), 5, "coerced", 6) != 0)) { return "setup failed"; }
+    _ = filesystem.create_dir(profile_file(dir, at) + ".new");
+    _ = do_op(dir, c, op);
+    Str d2 = copy_of(dir);
+    Str s1 = both_open(d2, c);
+    _ = do_op(d2, c, op);
+    Str s2 = both_open(d2, c);
+    _ = more_changes(d2, c, 0);
+    Str s3 = both_open(d2, c);
+    return f"op {op} real in " + rw + " cut at " + at + ": " + s1 + ", " + s2 + ", " + s3;
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Str all_cuts(Int op) {
+    return cut_change(op, "a", "a") + " | " + cut_change(op, "a", "b") + " | " + cut_change(op, "b", "a") + " | " + cut_change(op, "b", "b");
+}
+
+Str want_cuts(Int op) {
+    Str w = "both open, both open, both open";
+    return f"op {op} real in a cut at a: " + w + f" | op {op} real in a cut at b: " + w + f" | op {op} real in b cut at a: " + w + f" | op {op} real in b cut at b: " + w;
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "every key change cut between its two files, then tried again and followed by more, keeps both profiles opening, the real profile in a or in b" {
+    expect(all_cuts(1)).toEqual(want_cuts(1));
+    expect(all_cuts(2)).toEqual(want_cuts(2));
+    expect(all_cuts(3)).toEqual(want_cuts(3));
+    expect(all_cuts(4)).toEqual(want_cuts(4));
+    expect(all_cuts(5)).toEqual(want_cuts(5));
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "every fill, PIN, acted and real-blob change cut between its two files keeps both profiles opening, the real profile in a or in b" {
+    expect(all_cuts(6)).toEqual(want_cuts(6));
+    expect(all_cuts(7)).toEqual(want_cuts(7));
+    expect(all_cuts(8)).toEqual(want_cuts(8));
+    expect(all_cuts(9)).toEqual(want_cuts(9));
+    expect(all_cuts(10)).toEqual(want_cuts(10));
+    expect(all_cuts(11)).toEqual(want_cuts(11));
+}

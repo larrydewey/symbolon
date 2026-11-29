@@ -1110,7 +1110,10 @@ touched, besides the PIN, before a device opens its profiles
   mirrors into the duress list is that list's first, the duress
   profile's W inside the duress file's outer layer (the real profile
   opens the duress `wblob` with the duress W it holds, wraps the blob
-  again under a new one, seals the mirrored entry to it and keeps it;
+  again under a new one, seals the mirrored entry to it, puts it, sealed
+  to its own slot key, as the `wfor` of the duress list it writes into the
+  slot, and keeps it: written with the duress file, so a change cut short
+  between the two files still finds it;
   when that blob does not open, damaged, the duress W is kept and the
   change goes through as any other);
   under the duress PIN the duress profile's own, which it also seals to
@@ -1184,7 +1187,13 @@ touched, besides the PIN, before a device opens its profiles
   to renew is finished only by renewing both, and without every key
   touched it is refused ("this device's update had begun renewing both
   wrap keys and needs every security key touched to finish ..."), so one
-  W is never renewed without the other. Files older than the record (format 1 under a record naming
+  W is never renewed without the other. When a key is lost for good,
+  `device security-update DIR [PRIMES] --forget-missing-keys` finishes:
+  the entries of keys not touched are taken out of both lists alike and
+  both W renewed, with a warning naming how many keys are no longer
+  enrolled. Taking out an entry only takes away access (a list left with
+  no key holds its new W, as when its last key is removed). Files older
+  than the record (format 1 under a record naming
   `keys-v2` or `keys-v3`, format 2 under one naming `keys-v3`) open under
   no PIN, with the same message whichever PIN ("this device's profile
   files are older than its record of the security update ..."), and once

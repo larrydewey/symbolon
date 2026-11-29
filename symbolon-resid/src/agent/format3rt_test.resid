@@ -532,3 +532,43 @@ test "a format-2 device with keys and a pending duress list: both W renewed when
     expect(hex_encode(reveal(list_w_for(after.list, cred_of(5), out_of(5))))).toEqual(hex_encode(reveal(w_before)));
 }
 
+// R2-2: a move cut after its first rename, having chosen to renew, with a
+// key since lost (here the duress PIN's own): refused without every touch,
+// finished with --forget-missing-keys, which takes the lost key out of
+// both lists alike and renews both W.
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+Str forget_story(Str rw) {
+    Str dir = dev_real_in(rw, 40);
+    DeviceConfig c = cfg(dir);
+    if (own_under(dir, c, pin()).which != rw) { return "no device with the real profile in " + rw; }
+    Bool keyed = add_key(dir, c, dpin(), 0, "coerced", 6) == 0 && add_key(dir, c, pin(), 0, "main", 5) == 0 && make_v2(dir, c, true);
+    if (!keyed) { return "setup failed"; }
+    Unlocked r0 = touched(dir, c, pin(), 5);
+    Unlocked d0 = touched(dir, c, dpin(), 5);
+    Str s1 = cut_at(dir, c, 2, both_touched());
+    Str s2 = run_again(dir, c, one_touched());
+    Str s3 = match to_format3_opts(dir, c, touched(dir, c, pin(), 5), dpin(), false, one_touched(), true) { Ok(_) => "done", Err(m) => m };
+    Unlocked r1 = touched(dir, c, pin(), 5);
+    Unlocked d1 = touched(dir, c, dpin(), 5);
+    Str rk = if (hex_encode(reveal(r1.wrap)) == hex_encode(reveal(r0.wrap))) { "kept" } else { "renewed" };
+    Str dk = if (hex_encode(reveal(d1.wrap)) == hex_encode(reveal(d0.wrap))) { "kept" } else { "renewed" };
+    Int lost = touched(dir, c, dpin(), 6).kind;
+    Str opens = if (r1.kind == 1 && d1.kind == 2 && real_bytes(r1) == real_bytes(r0) && duress_bytes(d1) == duress_bytes(d0) && profiles_state(dir) == 3) { "both open as before" } else { "a profile does not open" };
+    return s1 + "; " + (if (s2 == mig3_touch_all()) { "refused" } else { s2 }) + "; forgetting: " + s3 + "; real W " + rk + ", duress W " + dk
+         + "; duress keys " + names_under(dir, c, dpin()) + "; real keys " + names_under(dir, c, pin()) + f"; the lost key opens {lost}; " + opens;
+}
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "R2-2: a renewing move cut short with a key since lost finishes with --forget-missing-keys, renewing both W, the real profile in a or in b" {
+    Str want = "cut; refused; forgetting: done; real W renewed, duress W renewed; duress keys main; real keys main; the lost key opens 0; both open as before";
+    expect(forget_story("a")).toEqual(want);
+    expect(forget_story("b")).toEqual(want);
+    expect(mig3_touch_all()).toEqual("this device's update had begun renewing both wrap keys and needs every security key touched to finish: run it again with all of them at hand, or with --forget-missing-keys to remove the keys you no longer have from this device");
+    // Under the duress PIN the update, forgetting or not, is refused as
+    // every step of it is.
+    Str dir = fresh_dir();
+    DeviceConfig c = made(dir);
+    expect(make_v2(dir, c, true)).toBeTrue();
+    expect(update_with_opts(dir, c, dpin(), pin(), true) == 0).toBeFalse();
+    expect(profiles_state(dir)).toEqual(2);
+}

@@ -53,37 +53,46 @@ pub type Mig3 = { OwnList r; OwnList d; List(Secret(UInt(8))) kd; Bool has; };
 // The move, its touches asked of the security keys present (one for each
 // credential enrolled in either list, in turn).
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-pub Result(Int, Str) to_format3(Str dir, DeviceConfig c, Unlocked u, Str dpin, Bool dropped) {
+pub Result(Int, Str) to_format3(Str dir, DeviceConfig c, Unlocked u, Str dpin, Bool dropped, Bool forget) {
     Result(Mig3, Str) rm = mig3_open(dir, c, u, dpin, dropped);
     return match rm {
         Err(m) => Err(m),
-        Ok(m) => mig3_finish(dir, m, u, touch_every(mig3_creds(m), m.r.list.salt, 0, ListBuf()))
+        Ok(m) => mig3_finish(dir, m, u, touch_every(mig3_creds(m), m.r.list.salt, 0, ListBuf()), forget)
     };
 }
 
 // The move with the touches given (tests: no security key answers there).
 @requires(filesystem, network, device, declassify, clock, provision, environment)
 pub Result(Int, Str) to_format3_with(Str dir, DeviceConfig c, Unlocked u, Str dpin, Bool dropped, List(Touched) ts) {
+    Result(Int, Str) r = to_format3_opts(dir, c, u, dpin, dropped, ts, false);
+    return r;
+}
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Result(Int, Str) to_format3_opts(Str dir, DeviceConfig c, Unlocked u, Str dpin, Bool dropped, List(Touched) ts, Bool forget) {
     Result(Mig3, Str) rm = mig3_open(dir, c, u, dpin, dropped);
     return match rm {
         Err(m) => Err(m),
-        Ok(m) => mig3_finish(dir, m, u, ts)
+        Ok(m) => mig3_finish(dir, m, u, ts, forget)
     };
 }
 
 @requires(filesystem, declassify, provision)
-Result(Int, Str) mig3_finish(Str dir, Mig3 m, Unlocked u, List(Touched) ts) {
-    Result(Int, Str) r = mig3_write(dir, m, u, ts);
+Result(Int, Str) mig3_finish(Str dir, Mig3 m, Unlocked u, List(Touched) ts, Bool forget) {
+    Result(M3Files, Str) r = mig3_write(dir, m, u, ts, forget);
     return match r {
         Err(e) => Err(e),
-        Ok(n) => mig3_done(dir, n, mig3_creds(m).len())
+        Ok(f) => mig3_done(dir, f, mig3_creds(m).len())
     };
 }
 
 @requires(filesystem)
-Result(Int, Str) mig3_done(Str dir, Int renewed, Int creds) {
+Result(Int, Str) mig3_done(Str dir, M3Files f, Int creds) {
     if (!record_whole(dir, "transport-v2 duress-transport keys-v2 keys-v3\n")) { return Err("cannot record the update (the profile files are written: run the update again)"); }
-    if (renewed == 1) {
+    if (f.forgot > 0) {
+        println(f"security update: warning: {f.forgot} security key(s) were not touched and are no longer enrolled on this device (removed from both its lists); enrol them again to use them");
+    }
+    if (f.renew) {
         println("security update: the profiles are in format 3, each under a new wrap key");
     } else {
         println("security update: the profiles are in format 3");
@@ -203,11 +212,11 @@ Bool file_opens(List(Int) f, Str which, List(Secret(UInt(8))) k, List(Secret(UIn
 }
 
 // Both new files of the move, by name, and whether they renew both W.
-pub type M3Files = { List(Int) fa; List(Int) fb; Bool renew; };
+pub type M3Files = { List(Int) fa; List(Int) fb; Bool renew; Int forgot; };
 
 // The refusal of a run that would leave one W renewed and not the other.
 pub Str mig3_touch_all() {
-    return "this device's update had begun renewing both wrap keys and needs every security key touched to finish: run it again with all of them at hand";
+    return "this device's update had begun renewing both wrap keys and needs every security key touched to finish: run it again with all of them at hand, or with --forget-missing-keys to remove the keys you no longer have from this device";
 }
 
 // The files built and checked: profile_a's and profile_b's new bytes.
@@ -222,23 +231,39 @@ pub Str mig3_touch_all() {
 // wfor (peer_w_now finds it, the other way round).
 @requires(filesystem, declassify, provision)
 pub Result(M3Files, Str) mig3_files(Str dir, Mig3 m, Unlocked u, List(Touched) ts) {
+    Result(M3Files, Str) r = mig3_files_opts(dir, m, u, ts, false);
+    return r;
+}
+
+// With `forget` (`device security-update --forget-missing-keys`): the keys
+// not touched now are taken out of both lists alike, and both W renewed
+// (every key left was touched). Taking out an entry only takes away
+// access: a list left with no key holds its new W, as at a key's removal.
+// For a run that cannot finish otherwise (a key lost after the renewal
+// began), or by choice; real PIN only, as the whole update is.
+@requires(filesystem, declassify, provision)
+pub Result(M3Files, Str) mig3_files_opts(Str dir, Mig3 m, Unlocked u, List(Touched) ts, Bool forget) {
     OwnList ro = m.r;
-    KeyList rl = ro.list;
+    KeyList rl0 = ro.list;
     Str rw = ro.which;
     Str dw = other_of(rw);
     List(Int) fr = get_file(profile_file(dir, rw));
     List(Int) fd = get_file(profile_file(dir, dw));
     // The real blob, under the real W: the list's own without a key, else
     // the touched key's (u.wrap).
-    List(Secret(UInt(8))) wr = if (rl.keys.len() == 0) { rl.w } else { u.wrap };
-    List(Int) br = open_inner(wr, rw, inner_of(fr, rw, rl));
+    List(Secret(UInt(8))) wr = if (rl0.keys.len() == 0) { rl0.w } else { u.wrap };
+    List(Int) br = open_inner(wr, rw, inner_of(fr, rw, rl0));
     if (br.len() != blob_len() || unlock(u.ukey, br, []).kind != 1) { return Err("the profile does not open again under the PIN; nothing changed"); }
-    KeyList dl = m.d.list;
+    KeyList dl0 = m.d.list;
     // The duress blob under the W the real profile finds for it (a wfor,
     // the duress list's own, or peer_w), checked under the duress PIN.
-    List(Secret(UInt(8))) wd = if (m.has) { peer_w_now(dir, ro, Some(dl)) } else { rl.peer_w };
-    List(Int) bd = if (m.has) { open_inner(wd, dw, inner_of(fd, dw, dl)) } else { [] };
+    List(Secret(UInt(8))) wd = if (m.has) { peer_w_now(dir, ro, Some(dl0)) } else { rl0.peer_w };
+    List(Int) bd = if (m.has) { open_inner(wd, dw, inner_of(fd, dw, dl0)) } else { [] };
     if (m.has && (bd.len() != blob_len() || unlock(m.kd, bd, []).kind != 2)) { return Err("the duress profile does not open again; nothing changed"); }
+    // Forgetting: each list keeps the keys whose touch opens its entry.
+    KeyList rl = if (forget) { list_with_keys_kept(rl0, opening_keys(rl0, ts, wr, 0, ListBuf())) } else { rl0 };
+    KeyList dl = if (forget && m.has) { list_with_keys_kept(dl0, opening_keys(dl0, ts, wd, 0, ListBuf())) } else { dl0 };
+    Int forgot = mig3_creds(m).len() - creds_union(dl.keys, 0, creds_union(rl.keys, 0, [])).len();
     Bool all = all_open(rl, ts, wr, 0) && (!m.has || all_open(dl, ts, wd, 0));
     Bool same_keys = file_format(fr) == 3 && file_format(fd) == 3 && hex_encode(reveal(rl.ka)) == hex_encode(reveal(dl.ka));
     Bool begun = m.has && !same_keys && (rl.mig == "renew" || dl.mig == "renew");
@@ -256,7 +281,7 @@ pub Result(M3Files, Str) mig3_files(Str dir, Mig3 m, Unlocked u, List(Touched) t
     List(Int) df = if (m.has) { own_file(m.kd, m.d.l, dl3, wd2, dw, bd) } else { decoy_file(rl.peer_pk) };
     if (df.len() != profile_file_len()) { return Err("too many security keys for one list; remove one first"); }
     if (!file_opens(rf, rw, u.ukey, wr2, 1) || (m.has && !file_opens(df, dw, m.kd, wd2, 2))) { return Err("the new profile files do not open; nothing changed"); }
-    return Ok(M3Files {.fa = if (rw == "a") { rf } else { df }, .fb = if (rw == "a") { df } else { rf }, .renew = renew});
+    return Ok(M3Files {.fa = if (rw == "a") { rf } else { df }, .fb = if (rw == "a") { df } else { rf }, .renew = renew, .forgot = forgot});
 }
 
 // Both files written by name, never by role, so that nothing an observer
@@ -290,8 +315,8 @@ pub Result(Int, Str) mig3_put(Str dir, List(Int) fa, List(Int) fb) {
 // The files built, checked and written: 1 when both W are new, 0 when
 // neither is.
 @requires(filesystem, declassify, provision)
-Result(Int, Str) mig3_write(Str dir, Mig3 m, Unlocked u, List(Touched) ts) {
-    Result(M3Files, Str) rf = mig3_files(dir, m, u, ts);
+Result(M3Files, Str) mig3_write(Str dir, Mig3 m, Unlocked u, List(Touched) ts, Bool forget) {
+    Result(M3Files, Str) rf = mig3_files_opts(dir, m, u, ts, forget);
     return match rf {
         Err(e) => Err(e),
         Ok(f) => mig3_put_then(dir, f)
@@ -299,7 +324,23 @@ Result(Int, Str) mig3_write(Str dir, Mig3 m, Unlocked u, List(Touched) ts) {
 }
 
 @requires(filesystem)
-Result(Int, Str) mig3_put_then(Str dir, M3Files f) {
+Result(M3Files, Str) mig3_put_then(Str dir, M3Files f) {
     Result(Int, Str) r = mig3_put(dir, f.fa, f.fb);
-    return match r { Err(e) => Err(e), Ok(_) => Ok(if (f.renew) { 1 } else { 0 }) };
+    return match r { Err(e) => Err(e), Ok(_) => Ok(f) };
+}
+
+// The keys of list `l` whose touch opens their entry to W `w`.
+@requires(declassify)
+List(SecKey) opening_keys(KeyList l, List(Touched) ts, List(Secret(UInt(8))) w, Int i, ListBuf(SecKey) acc) {
+    if (i >= l.keys.len()) { return acc.finish(); }
+    List(Secret(UInt(8))) got = list_w_for(l, l.keys[i].cred_id, out_for(ts, l.keys[i].cred_id, 0));
+    Bool ok = got.len() == 32 && hex_encode(reveal(got)) == hex_encode(reveal(w));
+    return opening_keys(l, ts, w, i + 1, if (ok) { acc.push(l.keys[i]) } else { acc });
+}
+
+// A list with keys `ks` (its W, via and the rest as they are: list3 seals
+// it to the new W).
+KeyList list_with_keys_kept(KeyList l, List(SecKey) ks) {
+    KeyList n = list_with_keys(l, ks, l.w);
+    return n;
 }

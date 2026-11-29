@@ -977,13 +977,25 @@ Bool opens_inner(List(Secret(UInt(8))) w, Str which, List(Int) inner) {
 pub Bool write_change_w(Str dir, OwnList o, KeyList nl, List(Secret(UInt(8))) k, List(Secret(UInt(8))) w, List(Int) blob, Option(KeyList) next,
                         List(Secret(UInt(8))) old_dw, List(Secret(UInt(8))) new_dw, List(Secret(UInt(8))) wf) {
     if (o.which == "" || profiles_state(dir) != 3) { return false; }
-    List(Int) sealed = seal_wfor(nl.peer_pk, if (wf.len() == 32) { wf } else { random_secret(32) });
-    KeyList nl2 = if (wf.len() == 32) { list_with_wfor(nl, sealed) } else { nl };
+    // The duress profile's new W, whoever renewed it, sealed to the real
+    // profile's slot key (wfor): under the duress PIN into its own list;
+    // under the real PIN into the duress list the slot carries, written
+    // with the duress file, so that a change cut short after that file
+    // (the real list still naming the old duress W) still finds it
+    // (peer_w_now). The same work every change: the real slot key derived,
+    // one seal, of a random W when nothing was renewed.
+    Bool real = nl.peer_l.len() == 32;
+    List(Int) own_pk = slot_pub(nl.sk);
+    List(Int) real_pk = if (real) { own_pk } else { nl.peer_pk };
+    List(Secret(UInt(8))) renewed = if (real) { new_dw } else { wf };
+    List(Int) sealed = seal_wfor(real_pk, if (renewed.len() == 32) { renewed } else { random_secret(32) });
+    KeyList nl2 = if (!real && wf.len() == 32) { list_with_wfor(nl, sealed) } else { nl };
+    Option(KeyList) next2 = match next { None => None, Some(dl) => Some(if (real && new_dw.len() == 32) { list_with_wfor(dl, sealed) } else { dl }) };
     List(Int) mine = own_file(k, o.l, nl2, w, o.which, blob);
     if (mine.len() != profile_file_len()) { return false; }
     Str ow = other_of(o.which);
     Bool live = o.list.peer_l.len() != 32 || match next { None => false, Some(_) => true };
-    List(Int) ob = other_bytes(get_file(profile_file(dir, ow)), ow, o.list, live, old_dw, new_dw, peer_slot(nl2, next));
+    List(Int) ob = other_bytes(get_file(profile_file(dir, ow)), ow, o.list, live, old_dw, new_dw, peer_slot(nl2, next2));
     Bool ok = commit_change(dir, o.which, mine, ob);
     return ok;
 }
