@@ -80,7 +80,7 @@ import "crypto.resid";
 Str hx(List(Int) b) {{ return hex_encode(b); }}
 
 Party test_party(List(Int) id, UInt(8) kind, List(Int) key) {{
-    return Party {{ .id = id, .kind = kind, .auth_key = key, .hpke_key = [], .label = "p", .attestation = NoAttestation }};
+    return Party {{ .id = id, .kind = kind, .auth_key = key, .hpke_key = [], .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = [] }};
 }}
 
 Quorum auth_quorum() {{
@@ -108,8 +108,8 @@ test "a device signature made in Python verifies; every change to it fails" {{
 LogHead log_head() {{
     Policy p = Policy {{
         .device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
-        .witnesses = [WitnessRef {{ .url = "a", .key = {L(wk[0][1])} }}, WitnessRef {{ .url = "b", .key = {L(wk[1][1])} }},
-                      WitnessRef {{ .url = "c", .key = {L(wk[2][1])} }}],
+        .witnesses = [WitnessRef {{ .url = "a", .key = {L(wk[0][1])}, .key2 = [] }}, WitnessRef {{ .url = "b", .key = {L(wk[1][1])}, .key2 = [] }},
+                      WitnessRef {{ .url = "c", .key = {L(wk[2][1])}, .key2 = [] }}],
         .duress_window_sec = 0, .cosigner_policy = NoCosignerPolicy }};
     return LogHead {{ .log_id = {L(log_id)}, .sequence = {seq}, .digest = {L(digest)},
                       .quorum = auth_quorum(), .policy = p }};

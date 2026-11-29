@@ -36,7 +36,7 @@ import "word.resid";
 import "crypto.resid";
 import "clock.resid";
 
-pub Party none_party() { return Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation}; }
+pub Party none_party() { return Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
 
 Int count_devices(List(Party) ps, Int i, Int acc) {
     if (i >= ps.len()) { return acc; }
@@ -70,7 +70,7 @@ EventPayload next_event(VerifiedHead vh, EventBody b, List(List(Int)) digests) {
 pub Result(VerifiedHead, Str) publish_event(DeviceConfig c, EventPayload p, List(Int) enc, List(EventSig) sigs) {
     List(WitnessCosignature) cs = cosigs_for(c.witnesses, c.ca, c.log_id, p.sequence, sha256_bytes(enc), 0, []);
     if (cs.len() < 2) { return Err("too few witnesses co-signed"); }
-    if (!log_put(relay_ep(c), c.log_id, p.sequence, cbor_of_event(StoredEvent {.encoded = enc, .sigs = sigs, .cosigs = cs}))) { return Err("the relay refused the event"); }
+    if (!log_put(relay_ep(c), c.log_id, p.sequence, cbor_of_event(StoredEvent {.encoded = enc, .sigs = sigs, .cosigs = cs, .sigs2 = [], .cosigs2 = []}))) { return Err("the relay refused the event"); }
     return match verified_log(relay_ep(c), c.log_id) { Ok(v) => Ok(v), Err(e) => Err("the log does not verify: " + err_text(e)) };
 }
 
@@ -150,7 +150,7 @@ Int propose(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh, Pa
     Quorum q = vh.head.quorum;
     if (pos1(q.parties, nk.party, 0) != 0) { return dfail("that device is already a party"); }
     Party np = Party {.id = nk.party, .kind = party_kind_device(), .auth_key = nk.auth_key, .hpke_key = nk.hpke_key,
-                      .label = f"device {count_devices(q.parties, 0, 0) + 1}", .attestation = NoAttestation};
+                      .label = f"device {count_devices(q.parties, 0, 0) + 1}", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
     List(SignedEvent) es = fetch_log(relay_ep(c), c.log_id, 0, []);
     // An earlier try that was cut short after its propose-party: the log
     // refuses a second one ("party already known"). If the verified log
@@ -416,7 +416,7 @@ Int join_session(Str dir, DeviceConfig c, Unlocked u, Remote x, ReshareInvite in
     Endpoint relay = relay_ep(c);
     DeviceConfig c1 = with_log(c, c.witnesses, inv.log_id, w.cur.next, c.peers);
     Result(VerifiedHead, SymbolonError) rv = verified_log(relay, inv.log_id);
-    VerifiedHead vh = match rv { Ok(v) => v, Err(_) => VerifiedHead {.head = LogHead {.log_id = [], .sequence = 0, .digest = [], .quorum = Quorum {.parties = [], .t = 0, .root_pubkey = [], .epoch = 0, .transcript_digest = [], .kv_commits = []}, .policy = policy_of_e0([])}, .witness_cosigs = [], .pending = []} };
+    VerifiedHead vh = match rv { Ok(v) => v, Err(_) => VerifiedHead {.head = LogHead {.log_id = [], .sequence = 0, .digest = [], .quorum = Quorum {.parties = [], .t = 0, .root_pubkey = [], .epoch = 0, .transcript_digest = [], .kv_commits = []}, .policy = policy_of_e0([])}, .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = []} };
     if (vh.head.log_id.len() == 0) { return dfail("the log does not verify"); }
     Int me_new = pos1(inv.new_parties, c.party, 0);
     if (me_new == 0 || (Int)vh.head.quorum.epoch + 1 != inv.epoch) { return dfail("this device is not in that re-share"); }

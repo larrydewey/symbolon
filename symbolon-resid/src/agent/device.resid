@@ -317,12 +317,12 @@ Int init_unlocked(Str dir, DeviceConfig c, PartyKeys cos, InitArgs a, Str pin) {
 }
 
 Party party_from(PartyKeys k, UInt(8) kind, Str label) {
-    return Party {.id = k.party, .kind = kind, .auth_key = k.auth_key, .hpke_key = k.hpke_key, .label = label, .attestation = NoAttestation};
+    return Party {.id = k.party, .kind = kind, .auth_key = k.auth_key, .hpke_key = k.hpke_key, .label = label, .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 List(WitnessRef) witness_refs(List(WitnessEp) ws, Int i, List(WitnessRef) acc) {
     if (i >= ws.len()) { return acc; }
-    return witness_refs(ws, i + 1, acc.concat([WitnessRef {.url = "http://" + ws[i].host + ":" + f"{ws[i].port}", .key = ws[i].key}]));
+    return witness_refs(ws, i + 1, acc.concat([WitnessRef {.url = "http://" + ws[i].host + ":" + f"{ws[i].port}", .key = ws[i].key, .key2 = []}]));
 }
 
 @requires(filesystem, network, device, declassify, clock, environment)
@@ -342,7 +342,7 @@ Int after_keygen(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, List(PartyKey
     // cosigner that cannot deal k_v predates both.
     Policy pol = Policy {.device_sigs_for_authority = 1, .recovery_delay_sec = 259200, .guardians = [], .guardian_threshold = 0,
                          .witnesses = witness_refs(a.witnesses, 0, []), .duress_window_sec = 3600,
-                         .cosigner_policy = if (kv.on) { CosignerLimits(Limits {.sign = 60, .eval = 60}) } else { CosignerLimit(60) }};
+                         .cosigner_policy = if (kv.on) { CosignerLimits(Limits {.sign = 60, .eval = 60, .purposes = []}) } else { CosignerLimit(60) }};
     EventPayload e0 = EventPayload {.log_id = None, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(q, pol),
                                     .next_recovery_key_digests = [recovery_key_digest(kit.sign_pub)], .advisory_time = (UInt(64))clock_now_seconds()};
     List(Int) enc = payload_cbor(e0) else { [] };
@@ -389,11 +389,11 @@ Int sign_inception_event(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, List(
     List(EventSig) sigs = [EventSig {.signer = c.party, .sig = mysig}, EventSig {.signer = parties[1].party, .sig = ecdsa_sign_raw(P256, Sha256, kit.sign_priv, enc)},
                            EventSig {.signer = cr.party, .sig = csig}];
     List(WitnessCosignature) cs = cosigs(a.witnesses, c.ca, l, 0, []);
-    SignedEvent se = SignedEvent {.payload = e0, .encoded = enc, .sigs = sigs, .cosigs = cs};
+    SignedEvent se = SignedEvent {.payload = e0, .encoded = enc, .sigs = sigs, .cosigs = cs, .sigs2 = [], .cosigs2 = []};
     Result(VerifiedHead, SymbolonError) v = il_verify(l, [se], last_time([se], policy_of_e0([se])), lambda(p) { false });
     return match v {
         Err(e) => dfail("the inception does not verify: " + err_text(e)),
-        Ok(vh) => publish(dir, c, u, kit, parties, cr, a, mine, kitc, StoredEvent {.encoded = enc, .sigs = sigs, .cosigs = cs}, l, seed, kv)
+        Ok(vh) => publish(dir, c, u, kit, parties, cr, a, mine, kitc, StoredEvent {.encoded = enc, .sigs = sigs, .cosigs = cs, .sigs2 = [], .cosigs2 = []}, l, seed, kv)
     };
 }
 
@@ -601,7 +601,7 @@ pub Option(Party) cosigner_of(List(Party) ps, Int i) {
 Result(List(Int), Str) run_sign(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh, List(UInt(64)) tau, List(Int) m) {
     Quorum q = vh.head.quorum;
     Option(Party) ocos = cosigner_of(q.parties, 0);
-    Party cos = ocos else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation} };
+    Party cos = ocos else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []} };
     if (cos.id.len() == 0) { return Err("no cosigner in the quorum"); }
     List(Int) sid = random_bytes(32);
     List(List(Int)) signers = [c.party, cos.id];
@@ -615,7 +615,7 @@ Result(List(Int), Str) run_sign(Str dir, DeviceConfig c, Unlocked u, CgConfig x,
 @requires(filesystem, network, declassify, clock)
 Result(List(Int), Str) run_sign_core(Str dir, DeviceConfig c, List(Secret(UInt(8))) hpke_sk, CgConfig x, VerifiedHead vh, List(UInt(64)) tau, List(Int) m, List(Int) sid, List(Int) rsig) {
     Quorum q = vh.head.quorum;
-    Party cos = cosigner_of(q.parties, 0) else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation} };
+    Party cos = cosigner_of(q.parties, 0) else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []} };
     if (cos.id.len() == 0) { return Err("no cosigner in the quorum"); }
     List(List(Int)) signers = [c.party, cos.id];
     if (rsig.len() != 64) { return Err("the device key did not sign the request"); }

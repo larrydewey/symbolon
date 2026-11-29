@@ -102,7 +102,7 @@ pub Option(WrappedBlob) blob_of_cbor(List(Int) b) {
 
 pub Option(SignedEvent) signed_of(StoredEvent s) {
     Option(EventPayload) p = payload_decode(s.encoded);
-    return match p { None => None, Some(x) => Some(SignedEvent {.payload = x, .encoded = s.encoded, .sigs = s.sigs, .cosigs = s.cosigs}) };
+    return match p { None => None, Some(x) => Some(SignedEvent {.payload = x, .encoded = s.encoded, .sigs = s.sigs, .cosigs = s.cosigs, .sigs2 = s.sigs2, .cosigs2 = s.cosigs2}) };
 }
 
 // The whole log `l` from the relay, from sequence 0 until the first gap.
@@ -197,11 +197,13 @@ pub Result(VerifiedHead, SymbolonError) verified_log_dir(Str dir, Endpoint relay
 }
 
 // The median witness time of the last event: the `now` a freshly fetched
-// log is verified at.
+// log is verified at. The log is verified to its end for it, under the
+// policy and suite in force at that event (the witnesses and their keys
+// may have changed since E0's; a suite-2 co-signature needs the LK bound
+// later); `pol` is no longer needed. 0 when the log does not verify.
 pub Int last_time(List(SignedEvent) es, Policy pol) {
     if (es.len() == 0) { return 0; }
-    SignedEvent e = es[es.len() - 1];
-    return match witness_time(e.cosigs, pol, e.payload.log_id else { sha256_bytes(e.encoded) }, e.payload.sequence, sha256_bytes(e.encoded)) { Ok(t) => t, Err(_) => 0 };
+    return il_last_time(sha256_bytes(es[0].encoded), es);
 }
 
 pub Policy policy_of_e0(List(SignedEvent) es) {
@@ -237,11 +239,10 @@ Bool same_witnesses(List(WitnessRef) a, List(WitnessRef) b, Int i) {
 @requires(network, clock(readonly), declassify)
 Result(VerifiedHead, SymbolonError) verified_events_now(List(Int) l, List(SignedEvent) es, Str ca, List(WitnessRef) ws0, Int now0) {
     if (es.len() == 0) { return Err(ErrInvalidLog("no log at the relay")); }
-    Int t = last_time(es, policy_of_e0(es));
-    Result(VerifiedHead, SymbolonError) v0 = il_verify(l, es, t, lambda(p) { false });
+    Result(VerifiedHead, SymbolonError) v0 = il_verify(l, es, -1, lambda(p) { false });
     return match v0 {
         Err(e) => Err(e),
-        Ok(vh) => il_verify(l, es, at_least(if (now0 > 0 && same_witnesses(vh.head.policy.witnesses, ws0, 0)) { now0 } else { witness_now(vh.head.policy.witnesses, ca, random_bytes(32)) }, t), lambda(p) { false })
+        Ok(vh) => il_verify(l, es, at_least(if (now0 > 0 && same_witnesses(vh.head.policy.witnesses, ws0, 0)) { now0 } else { witness_now(vh.head.policy.witnesses, ca, random_bytes(32)) }, vh.time), lambda(p) { false })
     };
 }
 
@@ -250,11 +251,10 @@ Result(VerifiedHead, SymbolonError) verified_events_now(List(Int) l, List(Signed
 @requires(network, clock(readonly), declassify)
 pub Result(VerifiedHead, SymbolonError) verified_events(List(Int) l, List(SignedEvent) es, Str ca, Str here) {
     if (es.len() == 0) { return Err(ErrInvalidLog("no log at the relay")); }
-    Int t = last_time(es, policy_of_e0(es));
-    Result(VerifiedHead, SymbolonError) v0 = il_verify(l, es, t, lambda(p) { false });
+    Result(VerifiedHead, SymbolonError) v0 = il_verify(l, es, -1, lambda(p) { false });
     return match v0 {
         Err(e) => Err(e),
-        Ok(vh) => il_verify(l, es, at_least(witness_now(witnesses_at(vh.head.policy.witnesses, here), ca, random_bytes(32)), t), lambda(p) { false })
+        Ok(vh) => il_verify(l, es, at_least(witness_now(witnesses_at(vh.head.policy.witnesses, here), ca, random_bytes(32)), vh.time), lambda(p) { false })
     };
 }
 
@@ -266,7 +266,7 @@ List(WitnessRef) witnesses_local(List(WitnessRef) ws, Str host, Int i, ListBuf(W
     if (i >= ws.len()) { return acc.finish(); }
     List(Str) p = str_split(ws[i].url, ":");
     Str url = if (p.len() >= 2) { host + ":" + p[p.len() - 1] } else { ws[i].url };
-    return witnesses_local(ws, host, i + 1, acc.push(WitnessRef {.url = url, .key = ws[i].key}));
+    return witnesses_local(ws, host, i + 1, acc.push(WitnessRef {.url = url, .key = ws[i].key, .key2 = ws[i].key2}));
 }
 
 Int at_least(Int a, Int b) { return if (a > b) { a } else { b }; }

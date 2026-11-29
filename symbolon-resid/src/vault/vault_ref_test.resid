@@ -186,7 +186,7 @@ List(Int) ref_dk() { return [4, 15, 81, 26, 190, 190, 31, 213, 248, 210, 186, 14
 
 LogHead ref_log_head(UInt(64) seq) {
     Party p = Party { .id = [96, 72, 27, 85, 114, 47, 138, 84, 34, 12, 170, 123, 240, 126, 240, 6, 89, 77, 153, 205, 0, 0, 194, 217, 19, 103, 182, 145, 222, 56, 111, 158], .kind = party_kind_device(), .auth_key = ref_dk(),
-                      .hpke_key = [], .label = "d", .attestation = NoAttestation };
+                      .hpke_key = [], .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = [] };
     return LogHead {
         .log_id = [120, 59, 156, 3, 23, 44, 244, 125, 220, 44, 192, 186, 21, 149, 23, 169, 93, 176, 120, 48, 65, 85, 122, 89, 174, 21, 223, 142, 200, 64, 249, 108], .sequence = seq, .digest = [],
         .quorum = Quorum { .parties = [p], .t = 1, .root_pubkey = [], .epoch = 0, .transcript_digest = [], .kv_commits = [] },

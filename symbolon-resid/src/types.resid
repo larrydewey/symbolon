@@ -27,6 +27,13 @@ pub UInt(8) recover_path_guardians() { return 2; }
 // is r || s (64 bytes). Epoch is UInt(32); sequence numbers and timestamps
 // are UInt(64).
 
+// Fields added after a format was in use are left out of the derived CBOR
+// while they hold their default, so older encodings stay byte for byte.
+pub Bool no_bytes(List(Int) b) { return b.len() == 0; }
+pub Bool int_zero(Int n) { return n == 0; }
+pub Bool suite_one(UInt(8) s) { return s <= 1; }
+pub Bool no_seqs(List(UInt(64)) xs) { return xs.len() == 0; }
+
 // ============================================================================
 // Parties and quorum (SPEC Section 7)
 // ============================================================================
@@ -36,8 +43,12 @@ type AttestationRef = NoAttestation | Attested(AttestationDigest);
 //@ serial
 type AttestationDigest = { Str format; List(Int) digest; };
 
+// key2: the witness's suite-2 log key (composite ML-DSA-87 + Ed25519,
+// 2624 bytes), [] before suite 2 (SPEC 6.3.3, witness-ref field 3).
 //@ serial
-type WitnessRef = { Str url; List(Int) key; };
+type WitnessRef = { Str url; List(Int) key;
+    List(Int) key2; //@ default, skip_encoding_if = "no_bytes"
+};
 
 //@ serial
 type Party = {
@@ -47,6 +58,11 @@ type Party = {
     List(Int) hpke_key;       // share transport
     Str label;
     AttestationRef attestation;
+    // Suite 2 (SPEC 6.3.2): the log key LK (composite signature public key,
+    // 2624 bytes) and the KEM key KK (hybrid ML-KEM-1024 + X25519
+    // encapsulation key, 1600 bytes); both [] before suite 2.
+    List(Int) sig2_key; //@ default, skip_encoding_if = "no_bytes"
+    List(Int) kem2_key; //@ default, skip_encoding_if = "no_bytes"
 };
 
 //@ serial
@@ -64,8 +80,18 @@ type Quorum = {
 
 // Signatures and protected-item evaluations per device per hour
 // (cosigner-policy fields 1 and 3, SPEC 18.10.4).
+// purposes: application grants per device per hour, by purpose
+// (cosigner-policy field 4, SPEC 12.5); a purpose absent here has 30, and
+// one listed with 0 is off. Sorted as deterministic CBOR orders map keys.
 //@ serial
-type Limits = { UInt(32) sign; UInt(32) eval; };
+type Limits = { UInt(32) sign; UInt(32) eval;
+    List(PurposeLimit) purposes; //@ default, skip_encoding_if = "no_purposes"
+};
+
+//@ serial
+type PurposeLimit = { Str purpose; UInt(32) per_hour; };
+
+pub Bool no_purposes(List(PurposeLimit) xs) { return xs.len() == 0; }
 
 // CosignerLimits: both limits; CosignerLimit, a policy without field 3,
 // allows 60 evaluations.
@@ -91,6 +117,10 @@ type RecoverBodyInner = {
     List(List(Int)) guardian_approvals;      // COSE_Sign1 encodings
 };
 
+// A suite-2 key binding of a migrate event (SPEC 6.3.6): a party by its id
+// with its LK and KK, or a witness by its suite-1 key with its LK (kk []).
+type PqBinding = { List(Int) id; List(Int) lk; List(Int) kk; };
+
 type EventBody =
     InceptionBody(Quorum, Policy)
   | ProposePartyBody(Party, List(Int))
@@ -100,7 +130,7 @@ type EventBody =
   | RotateRecoveryBody
   | RecoverBody(RecoverBodyInner)
   | VetoBody(UInt(64))
-  | MigrateBody(UInt(8));
+  | MigrateBody(UInt(8), List(PqBinding), List(PqBinding));   // new suite, parties, witnesses
 
 type EventPayload = {
     Option(List(Int)) log_id;                // None only in event 0
@@ -148,9 +178,27 @@ type WitnessCosignature = {
     UInt(64) witness_time;
 };
 
-// Constructed only by the log verifier (SPEC 23.2).
+// A delayed event at the head (SPEC 8.2, 13.4): its sequence, its body tag
+// (6 recover, otherwise an authority event) and the witness time at which
+// it takes effect without a veto.
 //@ serial
-type VerifiedHead = { LogHead head; List(WitnessCosignature) witness_cosigs; List(UInt(64)) pending; };
+type PendingInfo = { UInt(64) seq; Int tag; Int ready_at; };
+
+pub Bool no_pending_info(List(PendingInfo) xs) { return xs.len() == 0; }
+
+// Constructed only by the log verifier (SPEC 23.2). suite: 1 or 2 (0 in a
+// record kept before suite 2: read it as 1); time: the witness time of the
+// last event; pending_info: the pending events in full; vetoes: consecutive
+// vetoes of recoveries (2 or more: contested); vetoed: the sequences of
+// every event a veto cancelled.
+//@ serial
+type VerifiedHead = { LogHead head; List(WitnessCosignature) witness_cosigs; List(UInt(64)) pending;
+    UInt(8) suite; //@ default, skip_encoding_if = "suite_one"
+    Int time; //@ default, skip_encoding_if = "int_zero"
+    List(PendingInfo) pending_info; //@ default, skip_encoding_if = "no_pending_info"
+    Int vetoes; //@ default, skip_encoding_if = "int_zero"
+    List(UInt(64)) vetoed; //@ default, skip_encoding_if = "no_seqs"
+};
 
 // ============================================================================
 // Vault (SPEC Section 18)

@@ -65,8 +65,8 @@ Int recover_event(Str dir, DeviceConfig c, KitKeys kit, VerifiedHead vh) {
     Party cos = cosigner_of(q.parties, 0) else { none_party() };
     List(Int) new_seed = random_bytes(32);
     KitKeys nk = kit_keys(new_seed) else { kit };
-    Party me = Party {.id = c.party, .kind = party_kind_device(), .auth_key = c.dk_pub, .hpke_key = c.hpke_pub, .label = "recovered device", .attestation = NoAttestation};
-    Party nkp = Party {.id = recovery_key_digest(nk.sign_pub), .kind = party_kind_kit(), .auth_key = nk.sign_pub, .hpke_key = nk.hpke_pub, .label = "recovery kit", .attestation = NoAttestation};
+    Party me = Party {.id = c.party, .kind = party_kind_device(), .auth_key = c.dk_pub, .hpke_key = c.hpke_pub, .label = "recovered device", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
+    Party nkp = Party {.id = recovery_key_digest(nk.sign_pub), .kind = party_kind_kit(), .auth_key = nk.sign_pub, .hpke_key = nk.hpke_pub, .label = "recovery kit", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
     List(Party) np = if (cos.id.len() > 0) { [me, nkp, cos] } else { [me, nkp] };
     Result(SignedEvent, SymbolonError) re = recover_by_kit(vh.head, kit, np, [recovery_key_digest(nk.sign_pub)], (UInt(64))clock_now_seconds());
     return match re {

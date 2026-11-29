@@ -163,7 +163,7 @@ Bool refused_in(List(Got) gs, List(Int) sid, Int i) {
 Option(AlertState) alert_request(Str dir, DeviceConfig c, Unlocked u, Bool set, Str person, List(AlertContact) cs) {
     Option(Party) ocos = cosigner_party(dir, c);
     Int epoch = epoch_of(dir, c);
-    Party cos = ocos else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation} };
+    Party cos = ocos else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []} };
     if (cos.id.len() == 0) { return None; }
     AlertConfig a0 = AlertConfig {.session_id = random_bytes(32), .log_id = c.log_id, .epoch = epoch, .set = set, .person = person, .contacts = cs, .requester = c.party, .sig = []};
     List(Int) sig = sign_as(c, u, request_tbs(a0.session_id, alert_config_message(a0), (UInt(32))epoch, c.party, request_alert_config()));

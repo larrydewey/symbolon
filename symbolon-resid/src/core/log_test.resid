@@ -22,7 +22,7 @@ List(Int) id32(Int n) { return sha256_bytes([n]); }
 Party test_device(Int n) {
     return Party {
         .id = id32(n), .kind = party_kind_device(), .auth_key = pubk(n), .hpke_key = pubk(n),
-        .label = "d", .attestation = NoAttestation };
+        .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = [] };
 }
 
 Quorum quorum2() {
@@ -34,7 +34,7 @@ Quorum quorum2() {
 Policy policy(UInt(64) delay) {
     return Policy {
         .device_sigs_for_authority = 2, .recovery_delay_sec = delay, .guardians = [],
-        .guardian_threshold = 0, .witnesses = [WitnessRef {.url = "w1", .key = pubk(7)}, WitnessRef {.url = "w2", .key = pubk(8)}, WitnessRef {.url = "w3", .key = pubk(11)}],
+        .guardian_threshold = 0, .witnesses = [WitnessRef {.url = "w1", .key = pubk(7), .key2 = []}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3", .key = pubk(11), .key2 = []}],
         .duress_window_sec = 3600, .cosigner_policy = NoCosignerPolicy };
 }
 
@@ -63,7 +63,7 @@ SignedEvent e0(List(Int) who) {
         .next_recovery_key_digests = [id32(50)], .advisory_time = 0 };
     return SignedEvent {
         .payload = ep, .encoded = encoded, .sigs = sigs(who, encoded, 0, []),
-        .cosigs = cosig(l, 0, l, 1000) };
+        .cosigs = cosig(l, 0, l, 1000), .sigs2 = [], .cosigs2 = [] };
 }
 
 List(Int) log_id() { return sha256_bytes(enc(0)); }
@@ -77,7 +77,7 @@ SignedEvent next(Int tag, UInt(64) seq, List(Int) prev_enc, EventBody body, List
         .suite = 1, .body = body, .next_recovery_key_digests = [id32(50)], .advisory_time = 0 };
     return SignedEvent {
         .payload = ep, .encoded = encoded, .sigs = sigs(who, encoded, 0, []),
-        .cosigs = cosig(l, seq, d, time) };
+        .cosigs = cosig(l, seq, d, time), .sigs2 = [], .cosigs2 = [] };
 }
 
 Bool no_approvals(RecoverBodyInner r) { return false; }
@@ -156,7 +156,7 @@ test "a forged signature is refused" {
         .payload = ev.payload, .encoded = ev.encoded,
         .sigs = [EventSig {.signer = id32(2), .sig = sign(2, ev.encoded)},
                  EventSig {.signer = id32(3), .sig = sign(4, ev.encoded)}],
-        .cosigs = ev.cosigs };
+        .cosigs = ev.cosigs, .sigs2 = [], .cosigs2 = [] };
     Result(VerifiedHead, SymbolonError) r = il_verify(l, [e0([2, 3]), forged], 2000, lambda(x) { false });
     // One valid signature: delayed, not immediate.
     expect(pending_n(r)).toEqual(1);
@@ -166,7 +166,7 @@ test "too few witnesses is refused" {
     List(Int) l = log_id();
     SignedEvent ev = next(1, 1, enc(0), SetPolicyBody(policy(172800)), [2, 3], 2000);
     SignedEvent bare = SignedEvent {
-        .payload = ev.payload, .encoded = ev.encoded, .sigs = ev.sigs, .cosigs = [] };
+        .payload = ev.payload, .encoded = ev.encoded, .sigs = ev.sigs, .cosigs = [], .sigs2 = [], .cosigs2 = [] };
     expect(ok(il_verify(l, [e0([2, 3]), bare], 2000, lambda(x) { false }))).toBeFalse();
 }
 
@@ -178,7 +178,7 @@ SignedEvent e0_kit(List(Int) who) {
         .log_id = p.log_id, .sequence = p.sequence, .predecessor_digest = p.predecessor_digest,
         .suite = p.suite, .body = p.body,
         .next_recovery_key_digests = [sha256_bytes(pubk(20))], .advisory_time = 0 };
-    return SignedEvent {.payload = kp, .encoded = base.encoded, .sigs = base.sigs, .cosigs = base.cosigs};
+    return SignedEvent {.payload = kp, .encoded = base.encoded, .sigs = base.sigs, .cosigs = base.cosigs, .sigs2 = [], .cosigs2 = []};
 }
 
 SignedEvent recover_ev(Int tag, UInt(64) seq, List(Int) prev_enc, Int kit, UInt(64) time) {
@@ -212,7 +212,7 @@ SignedEvent with_digests(SignedEvent e, List(List(Int)) ds) {
         .payload = EventPayload {
             .log_id = p.log_id, .sequence = p.sequence, .predecessor_digest = p.predecessor_digest,
             .suite = p.suite, .body = p.body, .next_recovery_key_digests = ds, .advisory_time = 0 },
-        .encoded = e.encoded, .sigs = e.sigs, .cosigs = e.cosigs };
+        .encoded = e.encoded, .sigs = e.sigs, .cosigs = e.cosigs, .sigs2 = [], .cosigs2 = [] };
 }
 
 test "a vetoed recovery does not install" {
@@ -234,7 +234,7 @@ Policy two_witness_policy() {
     return Policy {
         .device_sigs_for_authority = p.device_sigs_for_authority, .recovery_delay_sec = p.recovery_delay_sec,
         .guardians = [], .guardian_threshold = 0,
-        .witnesses = [WitnessRef {.url = "w1", .key = pubk(7)}, WitnessRef {.url = "w2", .key = pubk(8)}],
+        .witnesses = [WitnessRef {.url = "w1", .key = pubk(7), .key2 = []}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = []}],
         .duress_window_sec = 3600, .cosigner_policy = NoCosignerPolicy };
 }
 
@@ -246,7 +246,7 @@ test "a policy naming fewer than three witnesses is refused (SPEC 20.3)" {
         .body = InceptionBody(quorum2(), two_witness_policy()),
         .next_recovery_key_digests = [id32(50)], .advisory_time = 0 };
     SignedEvent e = SignedEvent {
-        .payload = ep, .encoded = encoded, .sigs = sigs([2, 3], encoded, 0, []), .cosigs = cosig(l, 0, l, 1000) };
+        .payload = ep, .encoded = encoded, .sigs = sigs([2, 3], encoded, 0, []), .cosigs = cosig(l, 0, l, 1000), .sigs2 = [], .cosigs2 = [] };
     expect(ok(il_verify(l, [e], 1000, lambda(x) { false }))).toBeFalse();
 }
 
@@ -254,7 +254,7 @@ test "one co-signature out of three witnesses is not a majority" {
     List(Int) l = log_id();
     SignedEvent ev = next(1, 1, enc(0), SetPolicyBody(policy(172800)), [2, 3], 2000);
     SignedEvent one = SignedEvent {
-        .payload = ev.payload, .encoded = ev.encoded, .sigs = ev.sigs, .cosigs = [ev.cosigs[0]] };
+        .payload = ev.payload, .encoded = ev.encoded, .sigs = ev.sigs, .cosigs = [ev.cosigs[0]], .sigs2 = [], .cosigs2 = [] };
     expect(ok(il_verify(l, [e0([2, 3]), one], 2000, lambda(x) { false }))).toBeFalse();
 }
 

@@ -80,11 +80,24 @@ RB r_cose_key(List(Int) b, Int p) {
 
 type RParty = { Party v; Int next; };
 
-Party no_party() { return Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation}; }
+Party no_party() { return Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
 
+// Six fields, or eight with the suite-2 LK and KK (SPEC 6.3.3).
 RParty r_party(List(Int) b, Int p) {
+    Int a8 = map_at(b, p, 8);
+    RParty r = r_party6(b, if (a8 >= 0) { a8 } else { map_at(b, p, 6) });
+    if (a8 < 0 || r.next < 0) { return r; }
+    RB lk = r_bytes(b, r_key(b, r.next, 7));
+    RB kk = r_bytes(b, r_key(b, lk.next, 8));
+    if (kk.next < 0) { return RParty {.v = no_party(), .next = -1}; }
+    Party q = r.v;
+    return RParty {.v = Party {.id = q.id, .kind = q.kind, .auth_key = q.auth_key, .hpke_key = q.hpke_key, .label = q.label, .attestation = q.attestation,
+                               .sig2_key = lk.v, .kem2_key = kk.v}, .next = kk.next};
+}
+
+// The six suite-1 fields, from `a`, just past the map's head.
+RParty r_party6(List(Int) b, Int a) {
     RParty bad = RParty {.v = no_party(), .next = -1};
-    Int a = map_at(b, p, 6);
     RB id = r_bytes(b, r_key(b, a, 1));
     RU kind = r_uint(b, r_key(b, id.next, 2));
     RB ak = r_cose_key(b, r_key(b, kind.next, 3));
@@ -93,14 +106,14 @@ RParty r_party(List(Int) b, Int p) {
     Int ap = r_key(b, label.next, 6);
     if (a < 0 || label.next < 0 || ap < 0 || kind.v > 255) { return bad; }
     if (is_null(b, ap)) {
-        return RParty {.v = Party {.id = id.v, .kind = (UInt(8))kind.v, .auth_key = ak.v, .hpke_key = hk.v, .label = label.v, .attestation = NoAttestation}, .next = ap + 1};
+        return RParty {.v = Party {.id = id.v, .kind = (UInt(8))kind.v, .auth_key = ak.v, .hpke_key = hk.v, .label = label.v, .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}, .next = ap + 1};
     }
     Int m = map_at(b, ap, 2);
     RT fmt = r_text(b, r_key(b, m, 1));
     RB dg = r_bytes(b, r_key(b, fmt.next, 2));
     if (m < 0 || dg.next < 0) { return bad; }
     return RParty {.v = Party {.id = id.v, .kind = (UInt(8))kind.v, .auth_key = ak.v, .hpke_key = hk.v, .label = label.v,
-                               .attestation = Attested(AttestationDigest {.format = fmt.v, .digest = dg.v})}, .next = dg.next};
+                               .attestation = Attested(AttestationDigest {.format = fmt.v, .digest = dg.v}), .sig2_key = [], .kem2_key = []}, .next = dg.next};
 }
 
 type RParties = { List(Party) v; Int next; };
@@ -178,13 +191,49 @@ RWs r_witnesses(List(Int) b, Int p) {
     return r_ws_n(b, h.next, h.val, []);
 }
 
+// Two fields, or three with the witness's suite-2 LK (SPEC 6.3.3).
 RWs r_ws_n(List(Int) b, Int p, Int n, List(WitnessRef) acc) {
     if (n == 0) { return RWs {.v = acc, .next = p}; }
-    Int a = map_at(b, p, 2);
+    Int a3 = map_at(b, p, 3);
+    Int a = if (a3 >= 0) { a3 } else { map_at(b, p, 2) };
     RT u = r_text(b, r_key(b, a, 1));
     RB k = r_cose_key(b, r_key(b, u.next, 2));
-    if (a < 0 || k.next < 0) { return RWs {.v = [], .next = -1}; }
-    return r_ws_n(b, k.next, n - 1, acc.concat([WitnessRef {.url = u.v, .key = k.v}]));
+    RB k2 = if (a3 >= 0) { r_bytes(b, r_key(b, k.next, 3)) } else { RB {.v = [], .next = k.next} };
+    if (a < 0 || k.next < 0 || k2.next < 0) { return RWs {.v = [], .next = -1}; }
+    return r_ws_n(b, k2.next, n - 1, acc.concat([WitnessRef {.url = u.v, .key = k.v, .key2 = k2.v}]));
+}
+
+type RPb = { List(PqBinding) v; Int next; };
+
+// A migrate's party bindings, [party-id, lk, kk] each, at most 16.
+RPb r_party_bindings(List(Int) b, Int p) {
+    Rd h = rd(b, p);
+    if (h.major != 4 || h.val > 16) { return RPb {.v = [], .next = -1}; }
+    return r_pb_n(b, h.next, h.val, ListBuf());
+}
+
+RPb r_pb_n(List(Int) b, Int p, Int n, ListBuf(PqBinding) acc) {
+    if (n == 0) { return RPb {.v = acc.finish(), .next = p}; }
+    RB id = r_bytes(b, arr_at(b, p, 3));
+    RB lk = r_bytes(b, id.next);
+    RB kk = r_bytes(b, lk.next);
+    if (kk.next < 0) { _ = acc.finish(); return RPb {.v = [], .next = -1}; }
+    return r_pb_n(b, kk.next, n - 1, acc.push(PqBinding {.id = id.v, .lk = lk.v, .kk = kk.v}));
+}
+
+// A migrate's witness bindings, [COSE_Key, lk] each, at most 32.
+RPb r_witness_bindings(List(Int) b, Int p) {
+    Rd h = rd(b, p);
+    if (h.major != 4 || h.val > 32) { return RPb {.v = [], .next = -1}; }
+    return r_wb_n(b, h.next, h.val, ListBuf());
+}
+
+RPb r_wb_n(List(Int) b, Int p, Int n, ListBuf(PqBinding) acc) {
+    if (n == 0) { return RPb {.v = acc.finish(), .next = p}; }
+    RB k = r_cose_key(b, arr_at(b, p, 2));
+    RB lk = r_bytes(b, k.next);
+    if (k.next < 0 || lk.next < 0) { _ = acc.finish(); return RPb {.v = [], .next = -1}; }
+    return r_wb_n(b, lk.next, n - 1, acc.push(PqBinding {.id = k.v, .lk = lk.v, .kk = []}));
 }
 
 type RPolicy = { Policy v; Int next; };
@@ -208,18 +257,40 @@ RPolicy r_policy(List(Int) b, Int p) {
         return RPolicy {.v = Policy {.device_sigs_for_authority = (UInt(8))dev.v, .recovery_delay_sec = (UInt(64))delay.v, .guardians = gs.v,
             .guardian_threshold = (UInt(8))gt.v, .witnesses = ws.v, .duress_window_sec = (UInt(64))dw.v, .cosigner_policy = NoCosignerPolicy}, .next = cp + 1};
     }
-    // Two fields, or three with the evaluation limit (SPEC 18.10.4).
+    // Two fields, three with the evaluation limit (SPEC 18.10.4), four with
+    // the application grants per purpose (SPEC 12.5).
     Int m2 = map_at(b, cp, 2);
-    Int m3 = map_at(b, cp, 3);
+    Int m4 = map_at(b, cp, 4);
+    Int m3 = if (m4 >= 0) { m4 } else { map_at(b, cp, 3) };
     Int m = if (m2 >= 0) { m2 } else { m3 };
     RU lim = r_uint(b, r_key(b, m, 1));
     Int f = r_key(b, lim.next, 2);
     if (m < 0 || f < 0 || f >= b.len() || b[f] != 244 || lim.v > 4294967295) { return bad; }
     RU ev = if (m3 >= 0) { r_uint(b, r_key(b, f + 1, 3)) } else { RU {.v = 0, .next = f + 1} };
     if (ev.next < 0 || ev.v > 4294967295) { return bad; }
-    CosignerPolicy cpol = if (m3 >= 0) { CosignerLimits(Limits {.sign = (UInt(32))lim.v, .eval = (UInt(32))ev.v}) } else { CosignerLimit((UInt(32))lim.v) };
+    RPurp pu = if (m4 >= 0) { r_purposes(b, r_key(b, ev.next, 4)) } else { RPurp {.v = [], .next = ev.next} };
+    if (pu.next < 0 || (m4 >= 0 && pu.v.len() == 0)) { return bad; }
+    CosignerPolicy cpol = if (m3 >= 0) { CosignerLimits(Limits {.sign = (UInt(32))lim.v, .eval = (UInt(32))ev.v, .purposes = pu.v}) } else { CosignerLimit((UInt(32))lim.v) };
     return RPolicy {.v = Policy {.device_sigs_for_authority = (UInt(8))dev.v, .recovery_delay_sec = (UInt(64))delay.v, .guardians = gs.v,
-        .guardian_threshold = (UInt(8))gt.v, .witnesses = ws.v, .duress_window_sec = (UInt(64))dw.v, .cosigner_policy = cpol}, .next = ev.next};
+        .guardian_threshold = (UInt(8))gt.v, .witnesses = ws.v, .duress_window_sec = (UInt(64))dw.v, .cosigner_policy = cpol}, .next = pu.next};
+}
+
+type RPurp = { List(PurposeLimit) v; Int next; };
+
+// Field 4: { * tstr => uint }, at most 32 purposes, keys strictly in
+// deterministic order (so none twice).
+RPurp r_purposes(List(Int) b, Int p) {
+    Rd h = rd(b, p);
+    if (p < 0 || h.major != 5 || h.val > 32) { return RPurp {.v = [], .next = -1}; }
+    return r_purp_n(b, h.next, h.val, ListBuf(), "");
+}
+
+RPurp r_purp_n(List(Int) b, Int p, Int n, ListBuf(PurposeLimit) acc, Str prev) {
+    if (n == 0) { return RPurp {.v = acc.finish(), .next = p}; }
+    RT k = r_text(b, p);
+    RU v = r_uint(b, k.next);
+    if (v.next < 0 || v.v > 4294967295 || (str_len(prev) > 0 && !purpose_before(prev, k.v))) { _ = acc.finish(); return RPurp {.v = [], .next = -1}; }
+    return r_purp_n(b, v.next, n - 1, acc.push(PurposeLimit {.purpose = k.v, .per_hour = (UInt(32))v.v}), k.v);
 }
 
 type RBody = { Option(EventBody) v; Int next; };
@@ -274,7 +345,7 @@ RBody r_recover(List(Int) b, Int p) {
 
 RBody r_body(List(Int) b, Int p) {
     Rd h = rd(b, p);
-    if (h.major != 4 || h.val < 1 || h.val > 3) { return no_body(); }
+    if (h.major != 4 || h.val < 1 || h.val > 4) { return no_body(); }
     RU k = r_uint(b, h.next);
     Int n = h.val;
     if (k.v == 0 && n == 3) {
@@ -293,7 +364,12 @@ RBody r_body(List(Int) b, Int p) {
     if (k.v == 5 && n == 1) { return RBody {.v = Some(RotateRecoveryBody), .next = k.next}; }
     if (k.v == 6 && n == 2) { return r_recover(b, k.next); }
     if (k.v == 7 && n == 2) { RU s = r_uint(b, k.next); return if (s.next < 0) { no_body() } else { RBody {.v = Some(VetoBody((UInt(64))s.v)), .next = s.next} }; }
-    if (k.v == 10 && n == 2) { RU s = r_uint(b, k.next); return if (s.next < 0 || s.v > 255) { no_body() } else { RBody {.v = Some(MigrateBody((UInt(8))s.v)), .next = s.next} }; }
+    if (k.v == 10 && n == 4) {
+        RU s = r_uint(b, k.next);
+        RPb pb = r_party_bindings(b, s.next);
+        RPb wb = r_witness_bindings(b, pb.next);
+        return if (s.next < 0 || s.v > 255 || wb.next < 0) { no_body() } else { RBody {.v = Some(MigrateBody((UInt(8))s.v, pb.v, wb.v)), .next = wb.next} };
+    }
     return no_body();
 }
 

@@ -54,7 +54,7 @@ pub List(Int) recovery_key_digest(List(Int) pubkey) { return sha256_bytes(pubkey
 // ============================================================================
 
 pub SignedEvent signed_event(EventPayload p, List(Int) encoded, List(EventSig) sigs) {
-    return SignedEvent {.payload = p, .encoded = encoded, .sigs = sigs, .cosigs = []};
+    return SignedEvent {.payload = p, .encoded = encoded, .sigs = sigs, .cosigs = [], .sigs2 = [], .cosigs2 = []};
 }
 
 // One signature r || s over the payload bytes.
@@ -92,7 +92,7 @@ pub Result(SignedEvent, SymbolonError) veto(LogHead h, UInt(64) target, List(Lis
 }
 
 pub SignedEvent add_signature(SignedEvent e, EventSig s) {
-    return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs.concat([s]), .cosigs = e.cosigs};
+    return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs.concat([s]), .cosigs = e.cosigs, .sigs2 = e.sigs2, .cosigs2 = e.cosigs2};
 }
 
 // ============================================================================

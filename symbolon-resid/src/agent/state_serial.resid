@@ -132,51 +132,59 @@ Result(Parsed(DeviceConfig, F), SerialError) derive_device_config_done(F s, Opti
 }
 Decode(DeviceConfig, F) = derive_device_config_decode;
 
-// ── StoredEvent (line 29)
+// ── StoredEvent (line 33)
 /// The serialized field names of `StoredEvent`, in declaration order.
-pub List(Str) derive_stored_event_names() { return ["encoded", "sigs", "cosigs"]; }
+pub List(Str) derive_stored_event_names() { return ["encoded", "sigs", "cosigs", "sigs2", "cosigs2"]; }
 /// Encodes a `StoredEvent` through the encoder `s`.
 @needs(Encoder(F))
 pub Result(F, SerialError) derive_stored_event_encode(StoredEvent v, F s) {
-    Int n = 3;
+    Int n = 3 + (if (no_sigs(v.sigs2)) { 0 } else { 1 }) + (if (no_cosigs(v.cosigs2)) { 0 } else { 1 });
     F s0 = write_struct_begin(s, "StoredEvent", n)?;
     F s1 = write_named(s0, "encoded", v.encoded)?;
     F s2 = write_named(s1, "sigs", v.sigs)?;
     F s3 = write_named(s2, "cosigs", v.cosigs)?;
-    return write_struct_end(s3);
+    F s4 = write_named_if(s3, !no_sigs(v.sigs2), "sigs2", v.sigs2)?;
+    F s5 = write_named_if(s4, !no_cosigs(v.cosigs2), "cosigs2", v.cosigs2)?;
+    return write_struct_end(s5);
 }
 Encode(StoredEvent, F) = derive_stored_event_encode;
 /// Decodes a `StoredEvent` from the decoder `s`, with the input left over.
 @needs(Decoder(F))
 pub Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_decode(F s) {
     F s0 = read_struct_begin(s, "StoredEvent", derive_stored_event_names())?;
-    return derive_stored_event_fields(s0, None, None, None);
+    return derive_stored_event_fields(s0, None, None, None, None, None);
 }
 @needs(Decoder(F))
-Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_fields(F s, Option(List(Int)) f_encoded, Option(List(EventSig)) f_sigs, Option(List(WitnessCosignature)) f_cosigs) {
+Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_fields(F s, Option(List(Int)) f_encoded, Option(List(EventSig)) f_sigs, Option(List(WitnessCosignature)) f_cosigs, Option(List(EventSig)) f_sigs2, Option(List(WitnessCosignature)) f_cosigs2) {
     Parsed(FieldKey, F) k = read_field(s, derive_stored_event_names())?;
     FieldKey key = k.value;
     return match key {
-        KnownField(i) => derive_stored_event_field(k.rest, i, f_encoded, f_sigs, f_cosigs),
-        UnknownField(name) => derive_stored_event_fields(skip_unknown(k.rest, name, derive_stored_event_names(), false)?, f_encoded, f_sigs, f_cosigs),
-        EndOfFields => derive_stored_event_done(k.rest, f_encoded, f_sigs, f_cosigs)
+        KnownField(i) => derive_stored_event_field(k.rest, i, f_encoded, f_sigs, f_cosigs, f_sigs2, f_cosigs2),
+        UnknownField(name) => derive_stored_event_fields(skip_unknown(k.rest, name, derive_stored_event_names(), false)?, f_encoded, f_sigs, f_cosigs, f_sigs2, f_cosigs2),
+        EndOfFields => derive_stored_event_done(k.rest, f_encoded, f_sigs, f_cosigs, f_sigs2, f_cosigs2)
     };
 }
 @needs(Decoder(F))
-Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_field(F s, Int i, Option(List(Int)) f_encoded, Option(List(EventSig)) f_sigs, Option(List(WitnessCosignature)) f_cosigs) {
-    if (i == 0) { Parsed(Option(List(Int)), F) p = read_slot(s, f_encoded, "encoded")?; return derive_stored_event_fields(p.rest, p.value, f_sigs, f_cosigs); }
-    if (i == 1) { Parsed(Option(List(EventSig)), F) p = read_slot(s, f_sigs, "sigs")?; return derive_stored_event_fields(p.rest, f_encoded, p.value, f_cosigs); }
-    Parsed(Option(List(WitnessCosignature)), F) p = read_slot(s, f_cosigs, "cosigs")?; return derive_stored_event_fields(p.rest, f_encoded, f_sigs, p.value);
+Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_field(F s, Int i, Option(List(Int)) f_encoded, Option(List(EventSig)) f_sigs, Option(List(WitnessCosignature)) f_cosigs, Option(List(EventSig)) f_sigs2, Option(List(WitnessCosignature)) f_cosigs2) {
+    if (i == 0) { Parsed(Option(List(Int)), F) p = read_slot(s, f_encoded, "encoded")?; return derive_stored_event_fields(p.rest, p.value, f_sigs, f_cosigs, f_sigs2, f_cosigs2); }
+    if (i == 1) { Parsed(Option(List(EventSig)), F) p = read_slot(s, f_sigs, "sigs")?; return derive_stored_event_fields(p.rest, f_encoded, p.value, f_cosigs, f_sigs2, f_cosigs2); }
+    if (i == 2) { Parsed(Option(List(WitnessCosignature)), F) p = read_slot(s, f_cosigs, "cosigs")?; return derive_stored_event_fields(p.rest, f_encoded, f_sigs, p.value, f_sigs2, f_cosigs2); }
+    if (i == 3) { Parsed(Option(List(EventSig)), F) p = read_slot(s, f_sigs2, "sigs2")?; return derive_stored_event_fields(p.rest, f_encoded, f_sigs, f_cosigs, p.value, f_cosigs2); }
+    Parsed(Option(List(WitnessCosignature)), F) p = read_slot(s, f_cosigs2, "cosigs2")?; return derive_stored_event_fields(p.rest, f_encoded, f_sigs, f_cosigs, f_sigs2, p.value);
 }
-Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_done(F s, Option(List(Int)) f_encoded, Option(List(EventSig)) f_sigs, Option(List(WitnessCosignature)) f_cosigs) {
+Result(Parsed(StoredEvent, F), SerialError) derive_stored_event_done(F s, Option(List(Int)) f_encoded, Option(List(EventSig)) f_sigs, Option(List(WitnessCosignature)) f_cosigs, Option(List(EventSig)) f_sigs2, Option(List(WitnessCosignature)) f_cosigs2) {
     List(Int) d_encoded = require(f_encoded, "encoded")?;
     List(EventSig) d_sigs = require(f_sigs, "sigs")?;
     List(WitnessCosignature) d_cosigs = require(f_cosigs, "cosigs")?;
-    return parsed(StoredEvent {.encoded = d_encoded, .sigs = d_sigs, .cosigs = d_cosigs}, s);
+    List(EventSig) d_sigs2_absent = [];
+    List(EventSig) d_sigs2 = or_default(f_sigs2, d_sigs2_absent);
+    List(WitnessCosignature) d_cosigs2_absent = [];
+    List(WitnessCosignature) d_cosigs2 = or_default(f_cosigs2, d_cosigs2_absent);
+    return parsed(StoredEvent {.encoded = d_encoded, .sigs = d_sigs, .cosigs = d_cosigs, .sigs2 = d_sigs2, .cosigs2 = d_cosigs2}, s);
 }
 Decode(StoredEvent, F) = derive_stored_event_decode;
 
-// ── CosignerConfig (line 33)
+// ── CosignerConfig (line 40)
 /// The serialized field names of `CosignerConfig`, in declaration order.
 pub List(Str) derive_cosigner_config_names() { return ["relay_host", "relay_port", "ca", "party", "dk_pub", "hpke_pub", "log_id", "mbox_next", "peers", "accept_inception"]; }
 /// Encodes a `CosignerConfig` through the encoder `s`.

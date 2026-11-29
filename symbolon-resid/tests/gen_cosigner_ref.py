@@ -101,7 +101,7 @@ import "crypto.resid";
 Str hx(List(Int) b) {{ return hex_encode(b); }}
 
 Party pt(List(Int) id, UInt(8) kind, List(Int) key) {{
-    return Party {{ .id = id, .kind = kind, .auth_key = key, .hpke_key = [], .label = "p", .attestation = NoAttestation }};
+    return Party {{ .id = id, .kind = kind, .auth_key = key, .hpke_key = [], .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = [] }};
 }}
 
 LogHead head_at(UInt(64) seq, List(Int) dig) {{
@@ -116,7 +116,7 @@ LogHead head_at(UInt(64) seq, List(Int) dig) {{
     return LogHead {{ .log_id = {L(log_id)}, .sequence = seq, .digest = dig, .quorum = q, .policy = p }};
 }}
 
-VerifiedHead vh(UInt(64) seq, List(Int) dig) {{ return VerifiedHead {{ .head = head_at(seq, dig), .witness_cosigs = [], .pending = [] }}; }}
+VerifiedHead vh(UInt(64) seq, List(Int) dig) {{ return VerifiedHead {{ .head = head_at(seq, dig), .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = [] }}; }}
 
 CosignerState fresh() {{
     return cosigner_new(vh(9, {L(digest)}), [DuressKey {{ .party = {L(a_id)}, .subkey = {L(a_dur_pub)} }}]);
