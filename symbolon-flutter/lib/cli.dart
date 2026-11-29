@@ -100,6 +100,20 @@ class AgentConversation {
   String get errors => _err.toString();
 }
 
+/// [input] to [p]'s standard input, then closed. An agent that stops
+/// before reading it all (no device, a bad argument) closes the pipe: its
+/// exit code and standard error then say why, not a write error.
+Future<void> _feed(Process p, List<String> input) async {
+  try {
+    for (final l in input) {
+      p.stdin.writeln(l);
+    }
+    await p.stdin.close();
+  } on IOException {
+    // The pipe is closed; the run's result follows.
+  }
+}
+
 /// Runs the agent. [binary] is the path to `symbolon`.
 class SymbolonCli {
   final String binary;
@@ -117,10 +131,7 @@ class SymbolonCli {
     }
     final out = p.stdout.transform(utf8.decoder).join();
     final err = p.stderr.transform(utf8.decoder).join();
-    for (final l in input) {
-      p.stdin.writeln(l);
-    }
-    await p.stdin.close();
+    await _feed(p, input);
     final code = await p.exitCode.timeout(timeout, onTimeout: () {
       p.kill();
       return 124;
@@ -149,10 +160,7 @@ class SymbolonCli {
       err.writeln(l);
       onLine(l);
     }).asFuture<void>();
-    for (final l in input) {
-      p.stdin.writeln(l);
-    }
-    await p.stdin.close();
+    await _feed(p, input);
     final code = await p.exitCode.timeout(timeout, onTimeout: () {
       p.kill();
       return 124;
@@ -201,8 +209,12 @@ class SymbolonCli {
       if (l.startsWith('fingerprint ')) confirm(l.substring(12).trim()).then(answer, onError: (_) => answer(false));
     }).asFuture<void>();
     final e = p.stderr.transform(utf8.decoder).listen(err.write).asFuture<void>();
-    p.stdin.writeln(link);
-    p.stdin.writeln(pin);
+    try {
+      p.stdin.writeln(link);
+      p.stdin.writeln(pin);
+    } on IOException {
+      // It stopped before reading them: its exit code says why.
+    }
     final code = await p.exitCode.timeout(const Duration(minutes: 30), onTimeout: () {
       p.kill();
       return 124;

@@ -169,6 +169,17 @@ void main() {
     expect(r.problem, contains('cannot run'));
   });
 
+  test('an agent that stops before reading its input is reported, not thrown', () async {
+    // It quits at once (as with no device here); the PIN and the rest of
+    // standard input then meet a closed pipe.
+    final quits = File('${agent.dir.path}/quits');
+    await quits.writeAsString('#!/bin/bash\necho "no device at /d" >&2\nexit 3\n');
+    await Process.run('chmod', ['+x', quits.path]);
+    final r = await SymbolonCli(quits.path).run(['device', 'vault', 'list', '/d'], input: List.filled(4000, 'x' * 100));
+    expect(r.code, 3);
+    expect(r.err, contains('no device at /d'));
+  });
+
   test('a run past its timeout is killed', () async {
     final slow = File('${agent.dir.path}/slow');
     await slow.writeAsString('#!/bin/bash\nsleep 30\n');
