@@ -28,6 +28,8 @@ void main() {
   test('a real box: setup over the pinned connection, once; a forged fingerprint refused; pairing with the token, once', () async {
     final d = await Directory.systemTemp.createTemp('symbolon-home');
     final base = 30000 + (pid % 2000) * 10;
+    // --fast-kdf (a cheap passphrase stretch) is refused outside tests.
+    const testEnv = {'SYMBOLON_TEST_FAST_KDF': '1'};
     Process? serve;
     try {
       // Two witnesses outside the box (named only: this test does not run
@@ -40,12 +42,12 @@ void main() {
       await File('${d.path}/pass').writeAsString('household passphrase\n');
       final init = await Process.run(bin.path, ['home', 'init', '${d.path}/box', '127.0.0.1', '--ports', '$base',
           '--witness', 'pc.lan:47110:${keys[0]}', '--witness', 'w.example.org:443:${keys[1]}',
-          '--seal', 'passphrase', '--passphrase-file', '${d.path}/pass', '--fast-kdf']);
+          '--seal', 'passphrase', '--passphrase-file', '${d.path}/pass', '--fast-kdf'], environment: testEnv);
       expect(init.exitCode, 0, reason: '${init.stderr}');
       final inv = await Process.run(bin.path, ['home', 'invite', '${d.path}/box', 'alice']);
       expect(inv.exitCode, 0, reason: '${inv.stderr}');
       final link = HomeLink.parse((inv.stdout as String).trim())!;
-      serve = await Process.start(bin.path, ['home', 'serve', '${d.path}/box', '--passphrase-file', '${d.path}/pass']);
+      serve = await Process.start(bin.path, ['home', 'serve', '${d.path}/box', '--passphrase-file', '${d.path}/pass'], environment: testEnv);
       for (var i = 0; i < 100; i++) {
         try {
           (await Socket.connect('127.0.0.1', base)).destroy();
@@ -79,7 +81,7 @@ void main() {
       expect(s.caPem, contains('BEGIN CERTIFICATE'));
       expect(s.caPem, await File('${d.path}/box/tls/ca.pem').readAsString());
 
-      final made = await SymbolonCli(bin.path).deviceNew('${d.path}/dev', s.relayHost, s.relayPort, '2468', '', unprotected: true, fastKdf: true);
+      final made = await SymbolonCli(bin.path, env: testEnv).deviceNew('${d.path}/dev', s.relayHost, s.relayPort, '24682468', '', unprotected: true, fastKdf: true);
       expect(made.ok, isTrue, reason: made.err);
       // The setup spent the code: a second one is refused.
       await expectLater(HomeClient(link).setup(), throwsA(isA<HomeError>().having((e) => e.message, 'message', contains('used or has expired'))));

@@ -13,8 +13,9 @@ void main() {
   test('device new and status with the real agent', () async {
     final d = await Directory.systemTemp.createTemp('symbolon-ui-real');
     try {
-      final cli = SymbolonCli(bin.path);
-      final made = await cli.deviceNew('${d.path}/dev', '127.0.0.1', 1, '2468', '1357', unprotected: true, fastKdf: true);
+      // --fast-kdf is refused outside tests; PINs are 8 characters or more.
+      final cli = SymbolonCli(bin.path, env: const {'SYMBOLON_TEST_FAST_KDF': '1'});
+      final made = await cli.deviceNew('${d.path}/dev', '127.0.0.1', 1, '24682468', '13571357', unprotected: true, fastKdf: true);
       expect(made.ok, isTrue, reason: made.err);
       expect(made.lines.last, matches(RegExp(r'^[0-9a-f]+$')));
       final s = DeviceStatus.parse(await cli.status('${d.path}/dev'));
