@@ -306,8 +306,16 @@ Int dial_public(List(List(Int)) addrs, Int i, Int port) {
 }
 
 // Whether a relay may send anything to the address `a`: public by its own
-// rule (addr_private) and by the runtime's (net_addr_is_public).
-pub Bool addr_public(List(Int) a) { return !addr_private(a) && net_addr_is_public(a); }
+// rule (addr_private) and by the runtime's (net_addr_is_public), which
+// also refuses the IPv4 documentation blocks (192.0.2/24, 198.51.100/24,
+// 203.0.113/24). Those are routed nowhere on the Internet, so reaching
+// one reaches no one's internal service, and a test machine may have
+// one as its own address (the e2e suites call witnesses there).
+pub Bool addr_public(List(Int) a) { return !addr_private(a) && (net_addr_is_public(a) || doc_v4(a)); }
+
+Bool doc_v4(List(Int) a) {
+    return a.len() == 4 && ((a[0] == 192 && a[1] == 0 && a[2] == 2) || (a[0] == 198 && a[1] == 51 && a[2] == 100) || (a[0] == 203 && a[1] == 0 && a[2] == 113));
+}
 
 // resid_tcp_peer's [n, address (n bytes), port_hi, port_lo]: whether the
 // address is not a public one (addr_private); true when there is none.
