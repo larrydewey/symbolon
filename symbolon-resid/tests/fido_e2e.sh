@@ -151,6 +151,13 @@ grep -q " keys-v3" "$W/dev/security-update" || fail "format 3 not recorded"
 [ "$(get after)" = secret-1 ] || fail "the backup key after the move: $(cat "$W/get.err")"
 [ "$(printf '13571357\n' | run 30 "$BIN" device key list "$W/dev" --pin | grep -v "^fills ")" = "$(printf backup | od -v -An -tx1 | tr -d ' \n')" ] || fail "key list under the duress PIN after the move"
 echo "format 3 cut short: changes refused alike under either PIN; the update again renews the wrap keys with every key touched"
+# --forget-missing-keys with the key present: nothing to forget, both renewed.
+sed -i 's/ keys-v3//' "$W/dev/security-update"
+printf '24682468\n13571357\n' | run 600 "$BIN" device security-update "$W/dev" "$W/device.primes" --forget-missing-keys > "$W/f3f.log" 2>&1 || fail "security-update --forget-missing-keys: $(cat "$W/f3f.log")"
+grep -q "each under a new wrap key" "$W/f3f.log" || fail "forget: $(cat "$W/f3f.log")"
+grep -q "no longer enrolled" "$W/f3f.log" && fail "a present key was forgotten: $(cat "$W/f3f.log")"
+[ "$(get after)" = secret-1 ] || fail "the backup key after --forget-missing-keys: $(cat "$W/get.err")"
+echo "--forget-missing-keys with every key present forgets none"
 
 present backup
 printf '24682468\n' | run 300 "$BIN" device key remove "$W/dev" backup > "$W/rm2.log" 2>&1 || fail "remove the last key: $(cat "$W/rm2.log")"
