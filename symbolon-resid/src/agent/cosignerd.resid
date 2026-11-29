@@ -310,6 +310,7 @@ Handled handle_all(Cosigner c, List(Got) gs, Int i, List(List(UInt(64))) primes,
         WAlertConfig(a) => Handled {.c = on_alert_config(c, gs[i].from, a), .kept = kept},
         WEndDuress(e) => Handled {.c = on_end_duress(c, gs[i].from, e), .kept = kept},
         WAlertKey(k) => Handled {.c = on_alert_key(c, k), .kept = kept},
+        WAppGrant(r) => Handled {.c = on_app_grant(c, gs[i].from, r), .kept = kept},
         _ => Handled {.c = c, .kept = kept}
     };
     return handle_all(h.c, gs, i + 1, primes, primes2, h.kept);
@@ -1040,6 +1041,47 @@ Cosigner evaluated(Cosigner c, List(Int) from, EvalRequest r, CosignerState s, T
     Option(Remote) rr = remote_of_party(c, from);
     _ = match rr { None => false, Some(x) => send_to(relay_of(c.cfg), me_of(c), x, WEvalAnswer(EvalAnswer {.session_id = r.session_id, .elements = e.elements, .proof = e.proof})) };
     println(f"cosigner: evaluated {r.blinded.len()} protected item element(s), purpose {r.purpose}");
+    return c;
+}
+
+// ─── Application grants (SPEC 12.5) ─────────────────────────────
+//
+// Checked as a signing request is, against the purpose's hourly budget;
+// answered during a duress window, restricted when the duress sub-key
+// asked. The cosigner signs the grant with its DK (and, in a suite-2 log,
+// would with its LK too: the cosigner's suite-2 keys come with the migrate
+// flow, which is not built yet, so sig2 is empty). It never learns what
+// the digest stands for.
+
+@requires(network, filesystem, declassify, clock)
+Cosigner on_app_grant(Cosigner c, List(Int) from, AppGrantRequest r) {
+    if (c.cfg.log_id.len() == 0 || !bytes_eq(r.log_id, c.cfg.log_id) || !bytes_eq(from, r.requester) || r.epoch < 0) { return refuse(c, from, r.session_id); }
+    Result(VerifiedHead, SymbolonError) rv = verified_log_at(relay_of(c.cfg), c.cfg.log_id, local_host(c.dir));
+    return match rv {
+        Err(_) => refuse(c, from, r.session_id),
+        Ok(vh) => app_grant_decide(c, from, r, vh)
+    };
+}
+
+@requires(network, filesystem, declassify, clock)
+Cosigner app_grant_decide(Cosigner c, List(Int) from, AppGrantRequest r, VerifiedHead vh) {
+    CosignerState st = load_state(c, vh);
+    AppRequest req = AppRequest {.session_id = r.session_id, .purpose = r.purpose, .digest = r.digest, .epoch = (UInt(32))r.epoch, .requester = r.requester, .sig = r.sig};
+    Int now = policy_now(c, vh);
+    AppOutcome o = cosign_decide_app(st, req, now);
+    return match o {
+        AppRefused(s, _) => refused_saved(c, from, r.session_id, s),
+        Granted(s, restricted) => app_granted(c, from, s, grant_of(s, req, restricted, now))
+    };
+}
+
+@requires(network, filesystem, declassify, clock)
+Cosigner app_granted(Cosigner c, List(Int) from, CosignerState s, AppGrant g) {
+    _ = filesystem.write_bytes(c.dir + "/state.cbor", cbor_of_state(s));
+    List(Int) sig = sw_sign(cos_dk(c.root), grant_tbs(g));
+    Option(Remote) rr = remote_of_party(c, from);
+    _ = match rr { None => false, Some(x) => send_to(relay_of(c.cfg), me_of(c), x, WAppGranted(AppGrantAnswer {.session_id = g.session_id, .restricted = g.restricted, .time = g.time, .sig = sig, .sig2 = []})) };
+    println("cosigner: an application grant, purpose " + g.purpose);
     return c;
 }
 

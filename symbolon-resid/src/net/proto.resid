@@ -117,6 +117,18 @@ pub type AlertState = { List(Int) session_id; Str person; List(AlertContact) con
 //@ serial
 pub type EndDuressReq = { List(Int) log_id; Int started_at; List(List(Int)) signers; List(List(Int)) sigs; };
 
+// An application grant request (SPEC 12.5): the requester's DK, or its
+// duress sub-key, signs app_request_tbs(session_id, purpose, digest, epoch,
+// requester) (src/cosigner/cosigner.resid).
+//@ serial
+pub type AppGrantRequest = { List(Int) session_id; List(Int) log_id; Int epoch; Str purpose; List(Int) digest; List(Int) requester; List(Int) sig; };
+
+// The grant for that request: what grant_tbs covers besides the request's
+// own fields, the cosigner's ES256 signature and, in a suite-2 log, its
+// composite one ([] otherwise).
+//@ serial
+pub type AppGrantAnswer = { List(Int) session_id; Bool restricted; Int time; List(Int) sig; List(Int) sig2; };
+
 //@ serial
 pub type Packet =
     WKeygen(KeygenInvite)
@@ -141,7 +153,9 @@ pub type Packet =
   | WAlertConfig(AlertConfig)             // the duress alert settings, asked for or set
   | WAlertState(AlertState)               // and answered
   | WEndDuress(EndDuressReq)              // end a duress window early (SPEC 14.3)
-  | WAlertKey(List(Int));                 // the sender's alert key (household alerts, SPEC 14.4)
+  | WAlertKey(List(Int))                  // the sender's alert key (household alerts, SPEC 14.4)
+  | WAppGrant(AppGrantRequest)            // an application grant request (SPEC 12.5)
+  | WAppGranted(AppGrantAnswer);          // its grant; a refusal is WRefused(session id)
 
 // What the relay carries: sender and recipient party ids, and the HPKE
 // mode_auth encapsulation and ciphertext of one Packet value.
