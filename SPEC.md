@@ -613,6 +613,17 @@ the vault keys (Section 18.6) and the chain code for new credentials
 refresh, so that the keys in use no longer depend on material that crossed
 the sync service under suite 1.
 
+`symbolon device rotate-keys DIR` does the first and the last: a new vault
+key, every standard item sealed again under it (its id derived again from
+the new key), the vault published and the profile sealed with the key,
+then a refresh of the shares with the cosigner, which also wraps the kit's
+material again in suite 2. A new key waits sealed under the DEK until the
+profile holds it, so an interrupted rotation can run again. It runs from a
+quorum with one device (another device would have to receive the new key
+inside the refresh) and refuses protected items, whose keys sit under the
+OPRF (Section 18.10). The chain code is not rotated yet (Section 28, item
+20), nor the duress profile's vault key.
+
 #### 6.3.7 What stays classical, and why
 
 - **Passkeys.** Relying parties verify ES256 and nothing else; a
