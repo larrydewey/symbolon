@@ -324,7 +324,7 @@ class _SetupPageState extends State<SetupPage> {
         }),
       ]),
       const SizedBox(height: 8),
-      TextButton(onPressed: () => setState(() => otherWays = !otherWays), child: Text(otherWays ? 'Hide other ways' : 'Other ways to connect')),
+      TextButton(key: const Key('other-ways'), onPressed: () => setState(() => otherWays = !otherWays), child: Text(otherWays ? 'Hide other ways' : 'Other ways to connect')),
       if (otherWays) ...[
       // The demo stack is for developing Symbolon: not in release builds.
       if (!kReleaseMode)

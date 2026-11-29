@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Another app's sign-in screen, for AutofillFillTest: it belongs to
+             the test package (dev.symbolon.app.test), so Symbolon's autofill
+             service treats it as any other requesting app. Exported: the
+             test runs in the app's process, another uid, and opens it. -->
+        <activity
+            android:name="dev.symbolon.symbolon_ui.LoginActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+    </application>
+</manifest>

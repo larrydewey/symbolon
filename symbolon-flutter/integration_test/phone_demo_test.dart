@@ -5,16 +5,23 @@
 // show a card in the vault. The real agent runs, bundled in the app.
 //
 //   flutter test integration_test/phone_demo_test.dart -d <device> \
-//     --dart-define=DEMO_URL=http://<host>:47000
+//     --dart-define=DEMO_URL=http://<host>:47000 \
+//     [--dart-define=TEST_APP_CERT=<SHA-256 of the debug signing key>]
+//
+// With TEST_APP_CERT it also saves a login for the autofill test app, which
+// AutofillFillTest (android/app/src/androidTest) then fills: see
+// tools/autofill_e2e.sh.
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:symbolon_ui/cli.dart';
 import 'package:symbolon_ui/links.dart';
 import 'package:symbolon_ui/main.dart';
 import 'package:symbolon_ui/recovery_sheet.dart';
 
 const demoUrl = String.fromEnvironment('DEMO_URL');
+const testAppCert = String.fromEnvironment('TEST_APP_CERT');
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -74,6 +81,9 @@ void main() {
     expect(find.byKey(const Key('tutorial-skip')), findsNothing, reason: 'the tutorial does not close');
     await waitFor(t, find.byKey(const Key('start-setup')));
     await press(t, const Key('start-setup'));
+    // The demo stack is under "Other ways to connect", below Symbolon Home.
+    await waitFor(t, find.byKey(const Key('other-ways')));
+    await press(t, const Key('other-ways'));
     await waitFor(t, find.byKey(const Key('demo-url')));
 
     await t.enterText(find.byKey(const Key('demo-url')), demoUrl);
@@ -81,6 +91,11 @@ void main() {
     await waitFor(t, find.byKey(const Key('pin')));
     await t.enterText(find.byKey(const Key('pin')), '246813');
     await t.enterText(find.byKey(const Key('pin2')), '246813');
+    await press(t, const Key('pin-next'));
+    // The recovery kit's passphrase.
+    await waitFor(t, find.byKey(const Key('kit-pass')));
+    await t.enterText(find.byKey(const Key('kit-pass')), 'demo kit passphrase');
+    await t.enterText(find.byKey(const Key('kit-pass2')), 'demo kit passphrase');
     await press(t, const Key('create'));
     await waitFor(t, find.byKey(const Key('setup-done')), limit: const Duration(minutes: 15));
 
@@ -90,8 +105,8 @@ void main() {
     await waitFor(t, find.text('Your identity is verified'), limit: const Duration(minutes: 2));
     // A phone with the Android Keystore (Android 9+) uses it by default.
     if (settings.keystoreAvailable) {
-      await t.drag(find.byType(Scrollable).first, const Offset(0, -600));
-      await t.pump(const Duration(seconds: 1));
+      // Below the cards that offer passkeys and autofill: scrolled to.
+      await t.scrollUntilVisible(find.textContaining('Protected by'), 300, scrollable: find.byType(Scrollable).first);
       expect(find.text('Protected by the Android Keystore and your PIN'), findsOneWidget);
     }
 
@@ -121,12 +136,28 @@ void main() {
     await press(t, const Key('add-card'));
     await waitFor(t, find.byKey(const Key('item-name')));
     await t.enterText(find.byKey(const Key('item-name')), 'phone card');
-    await t.enterText(find.byKey(const Key('edit-number')), '4111 1111 1111 1111');
-    await t.enterText(find.byKey(const Key('edit-expiry')), '08/29');
+    // Below the card's preview: scrolled to, as the list builds them.
+    for (final (k, v) in [('edit-number', '4111 1111 1111 1111'), ('edit-expiry', '08/29')]) {
+      await t.scrollUntilVisible(find.byKey(Key(k)), 200, scrollable: find.byType(Scrollable).first);
+      await t.enterText(find.byKey(Key(k)), v);
+    }
     await press(t, const Key('item-save'));
     await waitFor(t, find.byKey(const Key('item-phone card')), limit: const Duration(minutes: 3));
     await press(t, const Key('item-phone card'));
-    await waitFor(t, find.text('4111111111111111'), limit: const Duration(minutes: 3));
+    // The number is masked, as on the card face, until shown.
+    await waitFor(t, find.byKey(const Key('field-number')), limit: const Duration(minutes: 3));
+    await t.scrollUntilVisible(find.byKey(const Key('field-number')), 200, scrollable: find.byType(Scrollable).first);
+    await t.tap(find.descendant(of: find.byKey(const Key('field-number')), matching: find.byTooltip('Show')));
+    await waitFor(t, find.text('4111111111111111'));
     expect(find.byKey(const Key('secret-field')), findsNothing);
+
+    // A login for the autofill test app (android/app/src/androidTest,
+    // AutofillFillTest), which then fills it through the system.
+    if (testAppCert.isNotEmpty) {
+      final s = await loadSettings();
+      final saved = await SymbolonCli(s.binary, env: s.agentEnv).vaultSet(s.deviceDir, 'autofill test login', 'login',
+          {'apps': 'dev.symbolon.app.test ${testAppCert.replaceAll(':', '').toLowerCase()}', 'username': 'autofill-user', 'current': 'autofill-Pass-7q2x'}, '246813');
+      expect(saved.ok, isTrue, reason: saved.err);
+    }
   }, timeout: const Timeout(Duration(minutes: 30)));
 }

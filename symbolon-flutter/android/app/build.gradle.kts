@@ -29,6 +29,8 @@ android {
         versionName = flutter.versionName
         // The agent binary exists for these two (tools/bundle-agent.sh).
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        // src/androidTest: autofill through the system (tools/autofill_e2e.sh).
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     // Keep native libraries extracted on disk: the agent is executed, not loaded.
@@ -81,4 +83,9 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.11.2")
     // The QR decoder (Apache-2.0, no dependencies), with the platform camera: QrScanner.kt.
     implementation("com.google.zxing:core:3.5.3")
+
+    // src/androidTest: another app's screen, driven through the system UI.
+    // The versions integration_test already puts in the debug app.
+    androidTestImplementation("androidx.test:runner:1.3.0")
+    androidTestImplementation("androidx.test.uiautomator:uiautomator:2.2.0")
 }
