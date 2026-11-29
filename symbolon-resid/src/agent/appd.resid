@@ -33,6 +33,7 @@ import "crypto.resid";
 import "word.resid";
 import "clock.resid";
 import "cose.resid";
+import "ed25519g.resid";
 
 pub type Sub = { Int fd; Bool epoch; Bool recovery; };
 
@@ -89,13 +90,15 @@ Bool grants_ok(List(Str) gs, Int i) { return i >= gs.len() || (grant_name_ok(gs[
 // executable as it is now, by its SHA-256. The real PIN only: under the
 // duress PIN this is refused as a wrong PIN is, as other lasting changes are.
 @requires(filesystem, device, network, declassify, clock, environment, provision)
-pub Int app_allow(Str dir, Str name, Str exe, List(Str) grants, Bool name_only) {
+pub Int app_allow(Str dir, Str name, Str exe, List(Str) grants, Bool name_only, Str key_hex) {
     Option(DeviceConfig) oc = load_config(dir);
     if (str_len(name) == 0 || str_len(name) > 64 || !grants_ok(grants, 0) || grants.len() == 0) { return dfail("app allow DIR NAME EXECUTABLE GRANT... (grants: log, duress, grant:PURPOSE)"); }
     if (!filesystem.exists(exe)) { return dfail("no such executable: " + exe); }
+    List(Int) key = if (str_len(key_hex) > 0) { cose_hex_decode(key_hex) } else { [] };
+    if (str_len(key_hex) > 0 && key.len() != 32) { return dfail("--key takes the application's Ed25519 public key, 64 hex digits"); }
     return match oc {
         None => dfail("not set up"),
-        Some(c) => allow_unlocked(dir, unlock_dir(dir, c, read_pin()), AppEntry {.name = name, .path = exe, .digest = filesystem.sha256(exe), .grants = grants, .name_only = name_only})
+        Some(c) => allow_unlocked(dir, unlock_dir(dir, c, read_pin()), AppEntry {.name = name, .path = exe, .digest = filesystem.sha256(exe), .grants = grants, .name_only = name_only && key.len() == 0, .key = key})
     };
 }
 
@@ -103,7 +106,8 @@ pub Int app_allow(Str dir, Str name, Str exe, List(Str) grants, Bool name_only) 
 Int allow_unlocked(Str dir, Unlocked u, AppEntry e) {
     if (u.kind != 1) { return dfail("wrong PIN"); }
     if (!save_apps(dir, apps_with(load_apps(dir), e))) { return dfail("cannot write the allow list"); }
-    println("allowed " + e.name + " " + hex_encode(e.digest) + " " + str_join(e.grants, ",") + (if (e.name_only) { " (also by process name " + comm_of(e.path) + " when its executable is hidden)" } else { "" }));
+    println("allowed " + e.name + " " + hex_encode(e.digest) + " " + str_join(e.grants, ",") + (if (e.name_only) { " (also by process name " + comm_of(e.path) + " when its executable is hidden)" } else { "" })
+            + (if (e.key.len() > 0) { " (or by its key " + hex_encode(e.key) + ")" } else { "" }));
     return 0;
 }
 
@@ -133,7 +137,8 @@ pub Int app_list(Str dir) {
 
 Bool print_apps(List(AppEntry) es, Int i) {
     if (i >= es.len()) { return true; }
-    println(es[i].name + " " + hex_encode(es[i].digest) + " " + str_join(es[i].grants, ",") + " " + es[i].path + (if (es[i].name_only) { " name-only" } else { "" }));
+    println(es[i].name + " " + hex_encode(es[i].digest) + " " + str_join(es[i].grants, ",") + " " + es[i].path + (if (es[i].name_only) { " name-only" } else { "" })
+            + (if (es[i].key.len() > 0) { " key " + hex_encode(es[i].key) } else { "" }));
     return print_apps(es, i + 1);
 }
 
@@ -305,7 +310,21 @@ AppD on_conn(AppD d, Int fd, Int now) {
     Option(AppReq) or = match ob { None => None, Some(b) => request_decode(b) };
     return match or {
         None => closed(d, fd, if (same_user) { reply(fd, 0, st_unknown(), None) } else { false }),
-        Some(r) => on_request(d, fd, pid, r, now)
+        Some(r) => if (r.method == "challenge") { challenged(d, fd, pid, r, now) } else { on_request(d, fd, pid, r, now, []) }
+    };
+}
+
+// An application that holds a key (SPEC 22.4.1) asks for a challenge
+// first: 32 fresh bytes for this connection, which its next request signs.
+@requires(filesystem, device, network, declassify, clock, environment)
+AppD challenged(AppD d, Int fd, Int pid, AppReq r, Int now) {
+    List(Int) nonce = random_bytes(32);
+    if (!reply(fd, r.id, st_ok(), Some(CvMap([cv_ik(1, CvBytes(nonce))])))) { return closed(d, fd, false); }
+    Option(List(Int)) ob = read_frame(fd);
+    Option(AppReq) or = match ob { None => None, Some(b) => request_decode(b) };
+    return match or {
+        None => closed(d, fd, reply(fd, 0, st_unknown(), None)),
+        Some(r2) => on_request(d, fd, pid, r2, now, nonce)
     };
 }
 
@@ -313,20 +332,28 @@ AppD on_conn(AppD d, Int fd, Int now) {
 AppD closed(AppD d, Int fd, Bool sent) { _ = resid_unix_close(fd); return d; }
 
 @requires(filesystem, device, network, declassify, clock, environment)
-AppD on_request(AppD d, Int fd, Int pid, AppReq r, Int now) {
-    // The executable the kernel runs for the peer, by its contents. The
-    // kernel hides it from this user when the peer is not dumpable (every
-    // Resid program in secret mode); then only an entry allowed by name
-    // matches, by the name the process gives itself.
+AppD on_request(AppD d, Int fd, Int pid, AppReq r, Int now, List(Int) nonce) {
+    // Who asks (SPEC 22.4.1), strongest first: an application key the
+    // request proves it holds, for this connection's challenge; the
+    // executable the kernel runs for the peer, by its contents; and, when
+    // the kernel hides that (the peer is not dumpable, as every Resid
+    // program in secret mode is), an entry allowed by name, by the name the
+    // process gives itself. A proof that does not verify is refused, not
+    // passed over.
+    Bool proved = r.proof_key.len() > 0;
+    Bool proof_good = proved && proof_ok(r, nonce);
     Str exe = "/proc/" + f"{pid}" + "/exe";
     List(Int) dg = if (pid > 0 && filesystem.exists(exe)) { filesystem.sha256(exe) } else { [] };
     Bool hidden = dg.len() != 32;
     Str comm = claimed_name(pid);
-    Option(AppEntry) oe = if (hidden) { app_by_name(d.apps, comm, 0) } else { app_by_digest(d.apps, dg, 0) };
+    Option(AppEntry) oe = if (proved) { if (proof_good) { app_by_key(d.apps, r.proof_key, 0) } else { None } }
+                          else { if (hidden) { app_by_name(d.apps, comm, 0) } else { app_by_digest(d.apps, dg, 0) } };
     Str g = grant_for(r);
+    Str how = if (proved) { ", by its key)" } else { if (hidden) { ", by process name only)" } else { ")" } };
     Str who = match oe {
-        None => "unknown (" + comm + if (hidden) { ", executable hidden)" } else { ", sha256 " + hex_encode(dg) + ")" },
-        Some(e) => e.name + " (" + e.path + if (hidden) { ", by process name only)" } else { ")" }
+        None => "unknown (" + comm + if (proved) { if (proof_good) { ", a key not on the list)" } else { ", a proof that does not verify)" } }
+                                     else { if (hidden) { ", executable hidden)" } else { ", sha256 " + hex_encode(dg) + ")" } },
+        Some(e) => e.name + " (" + e.path + how
     };
     if (g == "?") { _ = audit(d.dir, who, pid, r.method, st_unknown()); return closed(d, fd, reply(fd, r.id, st_unknown(), None)); }
     return match oe {
@@ -494,6 +521,32 @@ Option(AppGrantAnswer) grant_for_sid(List(Got) gs, List(Int) sid, Int i) {
 // "status N" and the result (bytes in hex); for `subscribe`, then each
 // event as it comes, until COUNT have come or `wait` seconds pass.
 
+// With an application key (a 32-byte Ed25519 seed in `key_file`): the
+// challenge, then the request signed over it (SPEC 22.4.1).
+@requires(network, filesystem, declassify)
+Bool send_proved(Int fd, Str method, Cv args, Str key_file) {
+    List(Int) seed = filesystem.read_bytes(key_file);
+    if (seed.len() != 32 || !resid_unix_send(fd, frame(request_encode("challenge", 1, CvMap([]))))) { return false; }
+    Option(List(Int)) ob = read_frame(fd);
+    Option(Cv) ov = match ob { None => None, Some(b) => cv_decode(b) };
+    List(Int) nonce = match ov { None => [], Some(v) => cv_bytes(cv_get(body_of(v), 1)) };
+    if (nonce.len() != 32) { return false; }
+    List(Secret(UInt(8))) sk = secret_bytes(seed);
+    List(Int) sig = ed25519g_sign(sk, proof_message(nonce, method, 2, args));
+    return resid_unix_send(fd, frame(request_encode_proved(method, 2, args, ed25519g_pub(sk), sig)));
+}
+
+// `symbolon app keygen FILE`: an application key (an Ed25519 seed, kept
+// only by the application); prints its public key for `app allow --key`.
+@requires(filesystem, declassify)
+pub Int app_keygen(Str file) {
+    if (filesystem.exists(file)) { return dfail(file + " exists"); }
+    List(Int) seed = random_bytes(32);
+    if (!filesystem.write_secret(file, seed)) { return dfail("cannot write " + file); }
+    println(hex_encode(ed25519g_pub(secret_bytes(seed))));
+    return 0;
+}
+
 Cv call_args(Str method, List(Str) a) {
     if (method == "cosign_grant" && a.len() >= 2) { return CvMap([cv_ik(1, CvText(a[0])), cv_ik(2, CvBytes(hex_bytes(a[1])))]); }
     if (method == "subscribe" && a.len() >= 1) { return CvMap([cv_ik(1, CvArr(texts(str_split(a[0], ","), 0, ListBuf())))]); }
@@ -502,12 +555,13 @@ Cv call_args(Str method, List(Str) a) {
 
 List(Int) hex_bytes(Str h) { return if (str_len(h) % 2 == 0) { cose_hex_decode(h) } else { [] }; }
 
-@requires(network, clock)
-pub Int app_call(Str sock, Str method, List(Str) a, Int count, Int wait) {
+@requires(network, clock, filesystem, declassify)
+pub Int app_call(Str sock, Str method, List(Str) a, Int count, Int wait, Str key_file) {
     Int fd = resid_unix_connect(sock);
     if (fd < 0) { eprintln("app call: cannot connect to " + sock); return 1; }
-    if (!resid_unix_send(fd, frame(request_encode(method, 1, call_args(method, a))))) { eprintln("app call: cannot send"); return 1; }
     _ = resid_unix_deadline(fd, wait * 1000);
+    Bool sent = if (str_len(key_file) > 0) { send_proved(fd, method, call_args(method, a), key_file) } else { resid_unix_send(fd, frame(request_encode(method, 1, call_args(method, a)))) };
+    if (!sent) { eprintln("app call: cannot send"); return 1; }
     Option(List(Int)) ob = read_frame(fd);
     List(Int) b = ob else { [] };
     Option(Cv) ov = cv_decode(b);

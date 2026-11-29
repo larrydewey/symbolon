@@ -2622,6 +2622,20 @@ For each connection the agent:
 An update of the application changes its digest, and the principal allows
 it again. Identity by path would accept a replaced binary.
 
+**Application keys.** An application that keeps secrets can prove who it
+is instead: it holds an Ed25519 key, sealed with its own secrets, and the
+principal allows it with `symbolon app allow ... --key PUBKEY`. On each
+connection it asks for a challenge (`{1: "challenge"}`, answered with 32
+fresh bytes) and sends its request with field 4, `{1: public key, 2:
+signature}` over `["symbolon v1 app proof", challenge]` followed by the
+request without its proof. A request with a proof is matched only by that
+key, and one whose proof does not verify is refused; an entry with a key is
+never matched by process name. This is a real-time check on one machine,
+so a classical signature is enough: nothing an adversary records helps it
+later. The key is as strong as the application's keeping of it: Hythe
+keeps its app key in its sealed store, which a process of the same user
+cannot read while Hythe is not dumpable and its store is locked.
+
 **Hidden executables.** The kernel hides `/proc/PID/exe` from processes of
 the same user when the peer is not dumpable, and a program that keeps
 secrets makes itself so: every Resid program in secret mode does, Hythe
@@ -2630,12 +2644,12 @@ The agent then cannot read what the peer runs. It matches such a peer only
 against an entry the principal allowed with `--name-only`, by the process
 name (`/proc/PID/comm`, the executable's file name), and the audit line
 says "by process name only". A process name is whatever the process sets,
-so for these applications the allow list records consent and nothing
-more; the grants it gives are the ones the principal chose for that name.
-A stronger identity for hardened programs needs the platform: a Linux
-security module label (`SO_PEERSEC`) where one confines the application,
-or, on Android, the calling package and its signing certificate (Section
-28, item 19).
+so without a key, for these applications the allow list records consent
+and nothing more; the grants it gives are the ones the principal chose for
+that name. An application key (above) removes that limit, as would the
+platform: a Linux security module label (`SO_PEERSEC`) where one confines
+the application, or, on Android, the calling package and its signing
+certificate (Section 28, item 19).
 
 On Android the agent service checks the calling app's package and signing
 certificate, as for SSH (Section 16.1.1), in place of the digest.
@@ -3178,7 +3192,8 @@ it are verified; this table is not a claim of security.
 - An allowed application is trusted with the restricted bit and with
   grants for its purposes; on Linux the allow list does not stop malware
   running as the user, and an application that hardens itself (Hythe) is
-  known to the agent by its process name only (22.4.1, B-11).
+  known by its process name only unless it holds an application key
+  (22.4.1, B-11).
 - A filled password is a replayable secret. The page or app that receives
   it can keep it, and malware with accessibility access can read filled
   fields. 22.5 to 22.7 decide who receives a value and whether the
@@ -3603,9 +3618,13 @@ compromise rules under which the lemma must hold.
 17. Choosing the dated point of B-01 (Appendix B) with the operators of
     independent witnesses, and publishing it before it passes.
 18. Suite-2 keys in hardware once secure elements run ML-DSA and ML-KEM.
-19. A strong local identity for applications that are not dumpable
-    (22.4.1): an LSM label, or a launcher the agent trusts that hands the
-    application a connected socket.
+19. Platform identities for applications beside application keys
+    (22.4.1): an LSM label (`SO_PEERSEC`), or a launcher the agent trusts
+    that hands the application a connected socket.
+20. Rotating the chain code after a migrate (6.3.6, 11.2): credentials
+    made under the old chain code keep its tweaks, so a rotation needs a
+    chain-code generation per credential; until then the chain code is
+    not rotated, only the vault key and the shares.
 
 ---
 
@@ -4038,7 +4057,9 @@ with the first implementation. Severities as in Appendix A.
 | B-08 | Medium | The restricted bit, once given to an application, can leak: shown on screen, logged, or answered with a different size or timing. | One bit, the same frame in both profiles, only to allowed executables with the `duress` grant; an application MUST NOT display it and refuses as 14.3 does (22.4.3). Residual: an application that does not follow this exposes the principal, which is why it needs the principal's allow. |
 | B-09 | Medium | A grant could be replayed for another request, or used by a party long after. | It binds the application's own request digest, the requester, the epoch and the cosigner's witness time; the application's party checks the digest and the request's lifetime (12.5). Session identifiers are single-use at the cosigner. |
 | B-10 | Medium | One application asks for another's purpose and spends its budget, or a compromised application on an unlocked device asks for grants at the limit. | Purposes are granted per executable (`grant:PURPOSE`, 22.4.1) and counted per device and purpose (12.5). Residual: a compromised allowed application gets grants up to its budget, as a compromised device gets signatures up to field 1. |
-| B-11 | Medium | Found while testing: a process that is not dumpable hides `/proc/PID/exe` from its own user, and every Resid program in secret mode is one, Hythe included. The digest check cannot see such an application; identity by path would accept a replaced binary, and by name, any program that names itself so. | The digest of `/proc/PID/exe` where the kernel shows it; for a hidden one, only an entry the principal allowed `--name-only`, by process name, said so in the audit (22.4.1). Residual: on Linux without a security module, a hardened application's identity is a name; a pid reused between the connection and the read needs the asking process to exit first. |
+| B-11 | Medium | Found while testing: a process that is not dumpable hides `/proc/PID/exe` from its own user, and every Resid program in secret mode is one, Hythe included. The digest check cannot see such an application; identity by path would accept a replaced binary, and by name, any program that names itself so. | An application key proved for each connection's challenge (`--key`, 22.4.1); the digest of `/proc/PID/exe` where the kernel shows it; for a hidden application without a key, only an entry the principal allowed `--name-only`, said so in the audit. Residual: an application key is as safe as the application keeps it; a name-only entry stays a name. |
+| B-14 | Medium | A proof replayed from another connection, or a key-holding application answered by name when its key is missing. | Each challenge is fresh per connection and signed over with the request; a keyed entry is matched only by its key; a proof that does not verify is refused rather than ignored (22.4.1). |
+| B-15 | Medium | A party could bind another's suite-2 key in a migrate, or a relay could swap a witness's LK at `GET /pq`. | Each party checks that the migrate binds exactly its own keys before it signs (6.3.6); a witness LK counts only with that witness's ES256 and composite co-signatures under it. |
 | B-12 | Low | Suite-2 envelopes are not deniable. | Stated (6.3.4); between one principal's parties it costs nothing. |
 | B-13 | Low | `log_head` gives an allowed application the log id and every party's public keys. | Public by design (any holder of the log id can fetch the log); still behind the `log` grant. |
 

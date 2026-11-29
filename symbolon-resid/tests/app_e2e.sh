@@ -98,5 +98,33 @@ S="$W/r.sock"
 printf '\n' | ( ulimit -s unlimited; exec "$BIN" app serve "$W/dev" "$S" ) > "$W/server.log" 2>&1 & PIDS+=($!)
 wait_sock "$S" || fail "the socket did not appear"
 call "$S" hello > "$W/hr.log" 2>&1; grep -q "^status 1$" "$W/hr.log" || fail "revoked, still answered: $(cat "$W/hr.log")"
+kill "${PIDS[-1]}"
 
-echo "PASS: app socket: allow list by digest or by name (hidden executables) under the real PIN, locked answers, other executables refused and audited, the restricted bit under each PIN"
+# An application key (SPEC 22.4.1): a hidden executable known by the key
+# it proves it holds, for each connection's challenge; never by its name.
+KPUB=$(run 30 "$BIN" app keygen "$W/app.key") || fail "app keygen"
+OTHER=$(run 30 "$BIN" app keygen "$W/other.key") || fail "app keygen (other)"
+printf '2468\n' | run 120 "$BIN" app allow "$W/dev" keyed "$BIN" log duress --name-only --key "$KPUB" > "$W/allowk.log" 2>&1 || fail "allow --key: $(cat "$W/allowk.log")"
+run 30 "$BIN" app list "$W/dev" | grep -q "^keyed .* key $KPUB$" || fail "list: no key"
+S="$W/k.sock"
+printf '1357\n' | ( ulimit -s unlimited; exec "$BIN" app serve "$W/dev" "$S" ) > "$W/servek.log" 2>&1 & PIDS+=($!)
+wait_sock "$S" || fail "the socket did not appear"
+call "$S" duress_state --key-file "$W/app.key" > "$W/k1.log" 2>&1; grep -q "^result.1 true$" "$W/k1.log" || fail "by key: $(cat "$W/k1.log")"
+grep -q "app keyed ($BIN, by its key) pid [0-9]* duress_state status 0" "$W/dev/app-audit" || fail "audit: $(tail -2 "$W/dev/app-audit")"
+call "$S" hello --key-file "$W/other.key" > "$W/k2.log" 2>&1; grep -q "^status 1$" "$W/k2.log" || fail "another key was answered: $(cat "$W/k2.log")"
+grep -q "a key not on the list" "$W/dev/app-audit" || fail "audit: $(tail -2 "$W/dev/app-audit")"
+# Without the key, the same program is not known by its name (--name-only does not apply to a keyed entry).
+call "$S" hello > "$W/k3.log" 2>&1; grep -q "^status 1$" "$W/k3.log" || fail "a keyed entry matched by name: $(cat "$W/k3.log")"
+# A proof for another connection's challenge does not verify (python replays a signed request without asking).
+python3 - "$S" "$W/k1.log" > "$W/k4.log" 2>&1 <<'EOF' || fail "replay: $(cat "$W/k4.log")"
+import socket, struct, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
+# {1: "hello", 2: 2, 3: {}, 4: {1: 32 zero bytes, 2: 64 zero bytes}}: a proof for no challenge
+body = bytes([0xa4, 0x01, 0x65]) + b'hello' + bytes([0x02, 0x02, 0x03, 0xa0, 0x04, 0xa2, 0x01, 0x58, 32]) + bytes(32) + bytes([0x02, 0x58, 64]) + bytes(64)
+s.sendall(struct.pack('>I', len(body)) + body)
+n = struct.unpack('>I', s.recv(4))[0]; r = s.recv(n)
+assert r == bytes([0xa2, 0x02, 0x02, 0x04, 0x01]), r.hex()
+print('refused')
+EOF
+
+echo "PASS: app socket: allow list by digest, by name (hidden executables) or by an application key under the real PIN, locked answers, other executables and keys refused and audited, the restricted bit under each PIN"

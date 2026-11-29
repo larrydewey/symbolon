@@ -6,6 +6,7 @@ import "appapi.resid";
 import "cborv.resid";
 import "crypto.resid";
 import "hash.resid";
+import "ed25519g.resid";
 
 Party party(Int n, UInt(8) kind, Bool pq) {
     return Party {.id = sha256_bytes([n]), .kind = kind, .auth_key = [4, n], .hpke_key = [], .label = f"p{n}", .attestation = NoAttestation,
@@ -49,12 +50,12 @@ test "requests decode with a method, an id and map arguments, or not at all" {
 }
 
 test "each method names the grant it needs" {
-    expect(grant_for(AppReq {.method = "hello", .id = 1, .args = CvMap([])})).toEqual("");
-    expect(grant_for(AppReq {.method = "log_head", .id = 1, .args = CvMap([])})).toEqual("log");
-    expect(grant_for(AppReq {.method = "subscribe", .id = 1, .args = CvMap([])})).toEqual("log");
-    expect(grant_for(AppReq {.method = "recovery_status", .id = 1, .args = CvMap([])})).toEqual("log");
-    expect(grant_for(AppReq {.method = "duress_state", .id = 1, .args = CvMap([])})).toEqual("duress");
-    expect(grant_for(AppReq {.method = "export_vault", .id = 1, .args = CvMap([])})).toEqual("?");
+    expect(grant_for(AppReq {.method = "hello", .id = 1, .args = CvMap([]), .proof_key = [], .proof_sig = []})).toEqual("");
+    expect(grant_for(AppReq {.method = "log_head", .id = 1, .args = CvMap([]), .proof_key = [], .proof_sig = []})).toEqual("log");
+    expect(grant_for(AppReq {.method = "subscribe", .id = 1, .args = CvMap([]), .proof_key = [], .proof_sig = []})).toEqual("log");
+    expect(grant_for(AppReq {.method = "recovery_status", .id = 1, .args = CvMap([]), .proof_key = [], .proof_sig = []})).toEqual("log");
+    expect(grant_for(AppReq {.method = "duress_state", .id = 1, .args = CvMap([]), .proof_key = [], .proof_sig = []})).toEqual("duress");
+    expect(grant_for(AppReq {.method = "export_vault", .id = 1, .args = CvMap([]), .proof_key = [], .proof_sig = []})).toEqual("?");
 }
 
 test "responses and events are deterministic maps" {
@@ -67,8 +68,8 @@ test "responses and events are deterministic maps" {
 }
 
 test "the allow list round-trips and is matched by digest" {
-    AppEntry h = AppEntry {.name = "hythe", .path = "/usr/bin/hythed", .digest = sha256_bytes([42]), .grants = ["log", "duress", "grant:hythe unlock"], .name_only = true};
-    AppEntry o = AppEntry {.name = "other", .path = "/usr/bin/other", .digest = sha256_bytes([43]), .grants = ["log"], .name_only = false};
+    AppEntry h = AppEntry {.name = "hythe", .path = "/usr/bin/hythed", .digest = sha256_bytes([42]), .grants = ["log", "duress", "grant:hythe unlock"], .name_only = true, .key = []};
+    AppEntry o = AppEntry {.name = "other", .path = "/usr/bin/other", .digest = sha256_bytes([43]), .grants = ["log"], .name_only = false, .key = []};
     List(AppEntry) es = apps_decode(apps_encode([h, o]));
     expect(es.len()).toEqual(2);
     expect(match app_by_digest(es, sha256_bytes([42]), 0) { None => "", Some(e) => e.name + " " + e.path }).toEqual("hythe /usr/bin/hythed");
@@ -80,7 +81,7 @@ test "the allow list round-trips and is matched by digest" {
     expect(match app_by_name(es, "hythed", 0) { None => "", Some(e) => e.name }).toEqual("hythe");
     expect(match app_by_name(es, "other", 0) { None => true, Some(_) => false }).toBeTrue();
     expect(comm_of("/opt/a/very-long-program-name")).toEqual("very-long-progr");
-    AppEntry h2 = AppEntry {.name = "hythe", .path = "/usr/bin/hythed", .digest = sha256_bytes([45]), .grants = ["log"], .name_only = false};
+    AppEntry h2 = AppEntry {.name = "hythe", .path = "/usr/bin/hythed", .digest = sha256_bytes([45]), .grants = ["log"], .name_only = false, .key = []};
     List(AppEntry) es2 = apps_with(es, h2);
     expect(es2.len()).toEqual(2);
     expect(match app_by_digest(es2, sha256_bytes([42]), 0) { None => true, Some(_) => false }).toBeTrue();
@@ -132,4 +133,28 @@ test "recovery events: a recovery appears, is vetoed, is filed again and takes e
     // Filed and vetoed between two checks: reported pending, then vetoed.
     VerifiedHead h6 = head(10, 2, [], [pi(4, 6, 90000), pi(6, 6, 200000), pi(9, 6, 500000)], 3, true);
     expect(states(recovery_events(h5, h6), 0, "")).toEqual("9:6:pending! 9:6:vetoed!");
+}
+
+@requires(declassify)
+test "an application key proves itself over this connection's challenge and its request" {
+    List(Secret(UInt(8))) sk = secret_bytes(sha256_bytes([7]));
+    List(Int) pk = ed25519g_pub(sk);
+    List(Int) nonce = sha256_bytes([8]);
+    Cv args = CvMap([cv_ik(1, CvText("hythe unlock"))]);
+    List(Int) sig = ed25519g_sign(sk, proof_message(nonce, "cosign_grant", 2, args));
+    AppReq r = request_decode(request_encode_proved("cosign_grant", 2, args, pk, sig)) else { AppReq {.method = "", .id = 0, .args = CvMap([]), .proof_key = [], .proof_sig = []} };
+    expect(r.method).toEqual("cosign_grant");
+    expect(bytes_eq(r.proof_key, pk)).toBeTrue();
+    expect(proof_ok(r, nonce)).toBeTrue();
+    // Another connection's challenge, another method or arguments, no challenge.
+    expect(proof_ok(r, sha256_bytes([9]))).toBeFalse();
+    expect(proof_ok(AppReq {.method = "export_vault", .id = r.id, .args = r.args, .proof_key = r.proof_key, .proof_sig = r.proof_sig}, nonce)).toBeFalse();
+    expect(proof_ok(AppReq {.method = r.method, .id = r.id, .args = CvMap([cv_ik(1, CvText("other"))]), .proof_key = r.proof_key, .proof_sig = r.proof_sig}, nonce)).toBeFalse();
+    expect(proof_ok(r, [])).toBeFalse();
+    // Matched by key only; a keyed entry is not matched by its name.
+    AppEntry k = AppEntry {.name = "hythe", .path = "/usr/bin/hythed", .digest = sha256_bytes([42]), .grants = ["log"], .name_only = true, .key = pk};
+    List(AppEntry) es = apps_decode(apps_encode([k]));
+    expect(match app_by_key(es, pk, 0) { None => "", Some(e) => e.name }).toEqual("hythe");
+    expect(match app_by_key(es, sha256_bytes([1]), 0) { None => true, Some(_) => false }).toBeTrue();
+    expect(match app_by_name(es, "hythed", 0) { None => true, Some(_) => false }).toBeTrue();
 }

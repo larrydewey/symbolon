@@ -12,6 +12,8 @@ import "../types.resid";
 import "../core/log.resid";
 import "cborv.resid";
 import "crypto.resid";
+import "ed25519.resid";
+import "cose.resid";
 
 pub Int api_version() { return 1; }
 pub Int max_frame() { return 1048576; }
@@ -37,7 +39,9 @@ pub Int frame_len(List(Int) h) {
     return if (n < 1 || n > max_frame()) { -1 } else { n };
 }
 
-pub type AppReq = { Str method; Int id; Cv args; };
+// proof_key, proof_sig: an application key's proof (SPEC 22.4.1, field 4
+// {1: Ed25519 public key, 2: signature}), [] when the request has none.
+pub type AppReq = { Str method; Int id; Cv args; List(Int) proof_key; List(Int) proof_sig; };
 
 // A request: a map with a text method, an id, and arguments (a map) or
 // none. None for anything else.
@@ -50,7 +54,25 @@ pub Option(AppReq) request_decode(List(Int) b) {
     Cv args = oa else { CvMap([]) };
     Bool args_ok = match args { CvMap(_) => true, _ => false };
     if (str_len(method) == 0 || id < 0 || !args_ok) { return None; }
-    return Some(AppReq {.method = method, .id = id, .args = args});
+    Option(Cv) op = cv_get(m, 4);
+    Cv pf = op else { CvMap([]) };
+    return Some(AppReq {.method = method, .id = id, .args = args, .proof_key = cv_bytes(cv_get(pf, 1)), .proof_sig = cv_bytes(cv_get(pf, 2))});
+}
+
+// What an application key signs: ["symbolon v1 app proof", nonce] (the
+// agent's challenge for this connection) then the request without its proof.
+pub List(Int) proof_message(List(Int) nonce, Str method, Int id, Cv args) {
+    return cbe_bytes(nonce, cbe_text("symbolon v1 app proof", cbe_array(2, []))).concat(request_encode(method, id, args));
+}
+
+pub Bool proof_ok(AppReq r, List(Int) nonce) {
+    return nonce.len() == 32 && r.proof_key.len() == 32 && r.proof_sig.len() == 64
+        && verify_sig_bytes(proof_message(nonce, r.method, r.id, r.args), r.proof_sig, r.proof_key);
+}
+
+// A request with its proof (field 4), as a client that holds a key sends it.
+pub List(Int) request_encode_proved(Str method, Int id, Cv args, List(Int) key, List(Int) sig) {
+    return cv_encode(CvMap([cv_ik(1, CvText(method)), cv_ik(2, CvInt(id)), cv_ik(3, args), cv_ik(4, CvMap([cv_ik(1, CvBytes(key)), cv_ik(2, CvBytes(sig))]))]));
 }
 
 pub List(Int) request_encode(Str method, Int id, Cv args) {
@@ -73,7 +95,9 @@ pub List(Int) event_encode(Str name, Cv body) {
 // "grant:PURPOSE"). name_only: the principal allowed it to be known by its
 // process name when the kernel hides its executable (a program that is
 // not dumpable, as every Resid program in secret mode is: SPEC 22.4.1).
-pub type AppEntry = { Str name; Str path; List(Int) digest; List(Str) grants; Bool name_only; };
+// key: an Ed25519 public key the application proves it holds on each
+// connection; with one, the entry is never matched by name.
+pub type AppEntry = { Str name; Str path; List(Int) digest; List(Str) grants; Bool name_only; List(Int) key; };
 
 List(Cv) texts_cv(List(Str) xs, Int i, ListBuf(Cv) acc) {
     if (i >= xs.len()) { return acc.finish(); }
@@ -87,7 +111,7 @@ List(Str) texts_of(List(Cv) xs, Int i, ListBuf(Str) acc) {
 }
 
 Cv entry_cv(AppEntry e) {
-    return CvMap([cv_ik(1, CvText(e.name)), cv_ik(2, CvText(e.path)), cv_ik(3, CvBytes(e.digest)), cv_ik(4, CvArr(texts_cv(e.grants, 0, ListBuf()))), cv_ik(5, CvBool(e.name_only))]);
+    return CvMap([cv_ik(1, CvText(e.name)), cv_ik(2, CvText(e.path)), cv_ik(3, CvBytes(e.digest)), cv_ik(4, CvArr(texts_cv(e.grants, 0, ListBuf()))), cv_ik(5, CvBool(e.name_only)), cv_ik(6, CvBytes(e.key))]);
 }
 
 List(Cv) entries_cv(List(AppEntry) es, Int i, ListBuf(Cv) acc) {
@@ -101,7 +125,7 @@ List(AppEntry) entries_of(List(Cv) xs, Int i, ListBuf(AppEntry) acc) {
     if (i >= xs.len()) { return acc.finish(); }
     Cv x = xs[i];
     List(Int) d = cv_bytes(cv_get(x, 3));
-    AppEntry e = AppEntry {.name = cv_str(cv_get(x, 1)), .path = cv_str(cv_get(x, 2)), .digest = d, .grants = texts_of(cv_list(cv_get(x, 4)), 0, ListBuf()), .name_only = cv_bool(cv_get(x, 5), false)};
+    AppEntry e = AppEntry {.name = cv_str(cv_get(x, 1)), .path = cv_str(cv_get(x, 2)), .digest = d, .grants = texts_of(cv_list(cv_get(x, 4)), 0, ListBuf()), .name_only = cv_bool(cv_get(x, 5), false), .key = cv_bytes(cv_get(x, 6))};
     return entries_of(xs, i + 1, if (d.len() == 32 && str_len(e.name) > 0) { acc.push(e) } else { acc });
 }
 
@@ -118,6 +142,12 @@ pub Option(AppEntry) app_by_digest(List(AppEntry) es, List(Int) d, Int i) {
     return app_by_digest(es, d, i + 1);
 }
 
+pub Option(AppEntry) app_by_key(List(AppEntry) es, List(Int) k, Int i) {
+    if (i >= es.len() || k.len() != 32) { return None; }
+    if (bytes_eq(es[i].key, k)) { return Some(es[i]); }
+    return app_by_key(es, k, i + 1);
+}
+
 // The name the kernel gives a process run from `path` (/proc/PID/comm):
 // the file's name, at most 15 bytes.
 pub Str comm_of(Str path) {
@@ -130,7 +160,7 @@ pub Str comm_of(Str path) {
 // entry allowed by name matches (SPEC 22.4.1).
 pub Option(AppEntry) app_by_name(List(AppEntry) es, Str comm, Int i) {
     if (i >= es.len() || str_len(comm) == 0) { return None; }
-    if (es[i].name_only && comm_of(es[i].path) == comm) { return Some(es[i]); }
+    if (es[i].name_only && es[i].key.len() == 0 && comm_of(es[i].path) == comm) { return Some(es[i]); }
     return app_by_name(es, comm, i + 1);
 }
 
