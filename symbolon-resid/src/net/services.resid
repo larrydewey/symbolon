@@ -55,6 +55,7 @@ import "crypto.resid";
 import "clock.resid";
 import "wire.resid";
 import "tlsclient.resid";
+import "net.resid";
 import "tlswire.resid";
 import "tlskey.resid";
 import "chain.resid";
