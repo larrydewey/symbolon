@@ -27,7 +27,7 @@ List(Int) id32(Int n) { return sha256_bytes(pubk(n)); }
 Party test_device(Int n) {
     return Party {
         .id = id32(n), .kind = party_kind_device(), .auth_key = pubk(n), .hpke_key = pubk(n),
-        .label = "d", .attestation = NoAttestation };
+        .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = [] };
 }
 
 Quorum quorum2() {
@@ -39,7 +39,7 @@ Quorum quorum2() {
 Policy policy(UInt(64) delay) {
     return Policy {
         .device_sigs_for_authority = 2, .recovery_delay_sec = delay, .guardians = [],
-        .guardian_threshold = 0, .witnesses = [WitnessRef {.url = "w1", .key = pubk(7)}, WitnessRef {.url = "w2", .key = pubk(8)}, WitnessRef {.url = "w3", .key = pubk(11)}],
+        .guardian_threshold = 0, .witnesses = [WitnessRef {.url = "w1", .key = pubk(7), .key2 = []}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3", .key = pubk(11), .key2 = []}],
         .duress_window_sec = 3600, .sequencer = [], .cosigner_policy = NoCosignerPolicy };
 }
 
@@ -53,10 +53,10 @@ List(EventSig) sigs(List(Int) who, List(Int) msg, Int i, List(EventSig) acc) {
 List(WitnessCosignature) cosig(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time) {
     return [WitnessCosignature {
                 .log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7),
-                .signature = sign(7, witness_message(l, seq, d)), .witness_time = time },
+                .signature = sign(7, witness_message(l, seq, d)), .witness_time = time, .signature_t = [] },
             WitnessCosignature {
                 .log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8),
-                .signature = sign(8, witness_message(l, seq, d)), .witness_time = time }];
+                .signature = sign(8, witness_message(l, seq, d)), .witness_time = time, .signature_t = [] }];
 }
 
 SignedEvent e0(List(Int) who) {
@@ -68,7 +68,7 @@ SignedEvent e0(List(Int) who) {
         .next_recovery_key_digests = [id32(50)], .advisory_time = 0 };
     return SignedEvent {
         .payload = ep, .encoded = encoded, .sigs = sigs(who, encoded, 0, []),
-        .cosigs = cosig(l, 0, l, 1000) };
+        .cosigs = cosig(l, 0, l, 1000), .sigs2 = [], .cosigs2 = [] };
 }
 
 List(Int) log_id() { return sha256_bytes(enc(0)); }
@@ -82,7 +82,7 @@ SignedEvent next(Int tag, UInt(64) seq, List(Int) prev_enc, EventBody body, List
         .suite = 1, .body = body, .next_recovery_key_digests = [id32(50)], .advisory_time = 0 };
     return SignedEvent {
         .payload = ep, .encoded = encoded, .sigs = sigs(who, encoded, 0, []),
-        .cosigs = cosig(l, seq, d, time) };
+        .cosigs = cosig(l, seq, d, time), .sigs2 = [], .cosigs2 = [] };
 }
 
 Bool no_approvals(RecoverBodyInner r) { return false; }
@@ -161,7 +161,7 @@ test "a forged signature is refused" {
         .payload = ev.payload, .encoded = ev.encoded,
         .sigs = [EventSig {.signer = id32(2), .sig = sign(2, ev.encoded)},
                  EventSig {.signer = id32(3), .sig = sign(4, ev.encoded)}],
-        .cosigs = ev.cosigs };
+        .cosigs = ev.cosigs, .sigs2 = [], .cosigs2 = [] };
     Result(VerifiedHead, SymbolonError) r = il_verify(l, [e0([2, 3]), forged], 2000, lambda(x) { false });
     // One valid signature: delayed, not immediate.
     expect(pending_n(r)).toEqual(1);
@@ -171,7 +171,7 @@ test "too few witnesses is refused" {
     List(Int) l = log_id();
     SignedEvent ev = next(1, 1, enc(0), SetPolicyBody(policy(172800)), [2, 3], 2000);
     SignedEvent bare = SignedEvent {
-        .payload = ev.payload, .encoded = ev.encoded, .sigs = ev.sigs, .cosigs = [] };
+        .payload = ev.payload, .encoded = ev.encoded, .sigs = ev.sigs, .cosigs = [], .sigs2 = [], .cosigs2 = [] };
     expect(ok(il_verify(l, [e0([2, 3]), bare], 2000, lambda(x) { false }))).toBeFalse();
 }
 
@@ -183,7 +183,7 @@ SignedEvent e0_kit(List(Int) who) {
         .log_id = p.log_id, .sequence = p.sequence, .predecessor_digest = p.predecessor_digest,
         .suite = p.suite, .body = p.body,
         .next_recovery_key_digests = [sha256_bytes(pubk(20))], .advisory_time = 0 };
-    return SignedEvent {.payload = kp, .encoded = base.encoded, .sigs = base.sigs, .cosigs = base.cosigs};
+    return SignedEvent {.payload = kp, .encoded = base.encoded, .sigs = base.sigs, .cosigs = base.cosigs, .sigs2 = [], .cosigs2 = []};
 }
 
 SignedEvent recover_ev(Int tag, UInt(64) seq, List(Int) prev_enc, Int kit, UInt(64) time) {
@@ -217,7 +217,7 @@ SignedEvent with_digests(SignedEvent e, List(List(Int)) ds) {
         .payload = EventPayload {
             .log_id = p.log_id, .sequence = p.sequence, .predecessor_digest = p.predecessor_digest,
             .suite = p.suite, .body = p.body, .next_recovery_key_digests = ds, .advisory_time = 0 },
-        .encoded = e.encoded, .sigs = e.sigs, .cosigs = e.cosigs };
+        .encoded = e.encoded, .sigs = e.sigs, .cosigs = e.cosigs, .sigs2 = [], .cosigs2 = [] };
 }
 
 test "a vetoed recovery does not install" {
@@ -239,7 +239,7 @@ Policy two_witness_policy() {
     return Policy {
         .device_sigs_for_authority = p.device_sigs_for_authority, .recovery_delay_sec = p.recovery_delay_sec,
         .guardians = [], .guardian_threshold = 0,
-        .witnesses = [WitnessRef {.url = "w1", .key = pubk(7)}, WitnessRef {.url = "w2", .key = pubk(8)}],
+        .witnesses = [WitnessRef {.url = "w1", .key = pubk(7), .key2 = []}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = []}],
         .duress_window_sec = 3600, .sequencer = [], .cosigner_policy = NoCosignerPolicy };
 }
 
@@ -251,7 +251,7 @@ test "a policy naming fewer than three witnesses is refused (SPEC 20.3)" {
         .body = InceptionBody(quorum2(), two_witness_policy()),
         .next_recovery_key_digests = [id32(50)], .advisory_time = 0 };
     SignedEvent e = SignedEvent {
-        .payload = ep, .encoded = encoded, .sigs = sigs([2, 3], encoded, 0, []), .cosigs = cosig(l, 0, l, 1000) };
+        .payload = ep, .encoded = encoded, .sigs = sigs([2, 3], encoded, 0, []), .cosigs = cosig(l, 0, l, 1000), .sigs2 = [], .cosigs2 = [] };
     expect(ok(il_verify(l, [e], 1000, lambda(x) { false }))).toBeFalse();
 }
 
@@ -259,7 +259,7 @@ test "one co-signature out of three witnesses is not a majority" {
     List(Int) l = log_id();
     SignedEvent ev = next(1, 1, enc(0), SetPolicyBody(policy(172800)), [2, 3], 2000);
     SignedEvent one = SignedEvent {
-        .payload = ev.payload, .encoded = ev.encoded, .sigs = ev.sigs, .cosigs = [ev.cosigs[0]] };
+        .payload = ev.payload, .encoded = ev.encoded, .sigs = ev.sigs, .cosigs = [ev.cosigs[0]], .sigs2 = [], .cosigs2 = [] };
     expect(ok(il_verify(l, [e0([2, 3]), one], 2000, lambda(x) { false }))).toBeFalse();
 }
 
@@ -352,7 +352,7 @@ test "a kit recovery keeps the vault OPRF key" {
 
 Bool next_ok(Result(Int, SymbolonError) r) { return match r { Ok(_) => true, Err(_) => false }; }
 
-SignedEvent bare(SignedEvent e) { return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = []}; }
+SignedEvent bare(SignedEvent e) { return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = [], .sigs2 = [], .cosigs2 = []}; }
 
 test "a second recover while one is pending is refused (one recover at a time)" {
     List(Int) l = log_id();
@@ -407,8 +407,8 @@ List(EventSig) fakes(Int who, List(Int) msg, Int n, List(EventSig) acc) {
     return fakes(who, msg, n - 1, acc.concat([EventSig {.signer = id32(who), .sig = sign(4, msg)}]));
 }
 
-SignedEvent with_sigs(SignedEvent e, List(EventSig) ss) { return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = ss, .cosigs = e.cosigs}; }
-SignedEvent with_cosigs(SignedEvent e, List(WitnessCosignature) cs) { return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = cs}; }
+SignedEvent with_sigs(SignedEvent e, List(EventSig) ss) { return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = ss, .cosigs = e.cosigs, .sigs2 = [], .cosigs2 = []}; }
+SignedEvent with_cosigs(SignedEvent e, List(WitnessCosignature) cs) { return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = cs, .sigs2 = [], .cosigs2 = []}; }
 
 test "an event padded with signature entries beyond its signers is refused before they are verified" {
     List(Int) l = log_id();
@@ -563,15 +563,15 @@ Int next_sequencers(Result(NextOk, SymbolonError) r) { return match r { Ok(n) =>
 
 test "a policy names at most one sequencing relay, and dropping it is a weakening" {
     List(Int) l = log_id();
-    List(WitnessRef) one = [WitnessRef {.url = "relay:1", .key = pubk(30)}];
+    List(WitnessRef) one = [WitnessRef {.url = "relay:1", .key = pubk(30), .key2 = []}];
     SignedEvent add = next(1, 1, enc(0), SetPolicyBody(policy_seq(one)), [2, 3], 2000);
     Result(VerifiedHead, SymbolonError) r = il_verify(l, [e0([2, 3]), add], 2000, lambda(x) { false });
     expect(pending_n(r)).toEqual(0);
     expect(sequencers_of(r)).toEqual(1);
     // Two relays, or one whose key is not a point: refused.
-    SignedEvent two = next(1, 1, enc(0), SetPolicyBody(policy_seq(one.concat([WitnessRef {.url = "relay:2", .key = pubk(31)}]))), [2, 3], 2000);
+    SignedEvent two = next(1, 1, enc(0), SetPolicyBody(policy_seq(one.concat([WitnessRef {.url = "relay:2", .key = pubk(31), .key2 = []}]))), [2, 3], 2000);
     expect(ok(il_verify(l, [e0([2, 3]), two], 2000, lambda(x) { false }))).toBeFalse();
-    SignedEvent badkey = next(1, 1, enc(0), SetPolicyBody(policy_seq([WitnessRef {.url = "relay:1", .key = [4, 1, 2]}])), [2, 3], 2000);
+    SignedEvent badkey = next(1, 1, enc(0), SetPolicyBody(policy_seq([WitnessRef {.url = "relay:1", .key = [4, 1, 2], .key2 = []}])), [2, 3], 2000);
     expect(ok(il_verify(l, [e0([2, 3]), badkey], 2000, lambda(x) { false }))).toBeFalse();
     // Dropping the relay is delayed even with two signatures.
     SignedEvent drop = next(2, 2, enc(1), SetPolicyBody(policy(86400)), [2, 3], 3000);
@@ -587,7 +587,7 @@ test "a policy names at most one sequencing relay, and dropping it is a weakenin
 
 test "a claim is the named relay's signature on exactly (log, sequence, digest)" {
     List(Int) l = log_id();
-    WitnessRef sq = WitnessRef {.url = "relay:1", .key = pubk(30)};
+    WitnessRef sq = WitnessRef {.url = "relay:1", .key = pubk(30), .key2 = []};
     List(Int) d = id32(5);
     RelayClaim c = RelayClaim {.time = 1000, .sig = sign(30, claim_message("relay:1", l, 3, d, 1000))};
     expect(claim_problem([sq], l, 3, d, Some(c))).toEqual("");
@@ -595,7 +595,7 @@ test "a claim is the named relay's signature on exactly (log, sequence, digest)"
     expect(str_len(claim_problem([sq], l, 3, id32(6), Some(c))) > 0).toBeTrue();
     expect(str_len(claim_problem([sq], l, 4, d, Some(c))) > 0).toBeTrue();
     expect(str_len(claim_problem([sq], id32(1), 3, d, Some(c))) > 0).toBeTrue();
-    expect(str_len(claim_problem([WitnessRef {.url = "relay:1", .key = pubk(31)}], l, 3, d, Some(c))) > 0).toBeTrue();
+    expect(str_len(claim_problem([WitnessRef {.url = "relay:1", .key = pubk(31), .key2 = []}], l, 3, d, Some(c))) > 0).toBeTrue();
     expect(str_len(claim_problem([sq], l, 3, d, Some(RelayClaim {.time = 1001, .sig = c.sig}))) > 0).toBeTrue();
     // No relay named, or E0: no claim needed.
     expect(claim_problem([], l, 3, d, None)).toEqual("");
@@ -603,7 +603,7 @@ test "a claim is the named relay's signature on exactly (log, sequence, digest)"
 }
 
 test "policy field 8 is written only when a relay is named, and reads back" {
-    List(WitnessRef) one = [WitnessRef {.url = "relay:1", .key = pubk(30)}];
+    List(WitnessRef) one = [WitnessRef {.url = "relay:1", .key = pubk(30), .key2 = []}];
     EventPayload withp = EventPayload {.log_id = Some(log_id()), .sequence = 1, .predecessor_digest = Some(id32(1)), .suite = 1,
                                       .body = SetPolicyBody(policy_seq(one)), .next_recovery_key_digests = [id32(50)], .advisory_time = 0};
     EventPayload without = EventPayload {.log_id = Some(log_id()), .sequence = 1, .predecessor_digest = Some(id32(1)), .suite = 1,
@@ -627,7 +627,7 @@ test "policy field 8 is written only when a relay is named, and reads back" {
 // Party 2's key under the id of party 5: a log could otherwise claim
 // someone else's party id (and with it their relay mailbox).
 Party stolen_id_device() {
-    return Party {.id = id32(5), .kind = party_kind_device(), .auth_key = pubk(2), .hpke_key = pubk(2), .label = "d", .attestation = NoAttestation};
+    return Party {.id = id32(5), .kind = party_kind_device(), .auth_key = pubk(2), .hpke_key = pubk(2), .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 test "an inception listing a party id that is not SHA-256 of its key is refused" {
@@ -638,21 +638,21 @@ test "an inception listing a party id that is not SHA-256 of its key is refused"
     EventPayload ep = EventPayload {.log_id = None, .sequence = 0, .predecessor_digest = None, .suite = 1,
                                     .body = InceptionBody(q, policy(86400)), .next_recovery_key_digests = [id32(50)], .advisory_time = 0};
     List(EventSig) ss = [EventSig {.signer = id32(5), .sig = sign(2, encoded)}, EventSig {.signer = id32(3), .sig = sign(3, encoded)}];
-    expect(ok(il_verify(l, [SignedEvent {.payload = ep, .encoded = encoded, .sigs = ss, .cosigs = cosig(l, 0, l, 1000)}], 1000, lambda(x) { false }))).toBeFalse();
+    expect(ok(il_verify(l, [SignedEvent {.payload = ep, .encoded = encoded, .sigs = ss, .cosigs = cosig(l, 0, l, 1000), .sigs2 = [], .cosigs2 = []}], 1000, lambda(x) { false }))).toBeFalse();
     // Negative control: the honest inception, same shape, verifies.
     expect(ok(il_verify(log_id(), [e0([2, 3])], 1000, lambda(x) { false }))).toBeTrue();
 }
 
 test "a proposal of a party whose id is not SHA-256 of its key is refused" {
     List(Int) l = log_id();
-    Party bad = Party {.id = id32(6), .kind = party_kind_device(), .auth_key = pubk(4), .hpke_key = pubk(4), .label = "d", .attestation = NoAttestation};
+    Party bad = Party {.id = id32(6), .kind = party_kind_device(), .auth_key = pubk(4), .hpke_key = pubk(4), .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
     expect(ok(il_verify(l, [e0([2, 3]), next(1, 1, enc(0), ProposePartyBody(bad, id32(44)), [2, 3], 2000)], 2000, lambda(x) { false }))).toBeFalse();
     expect(ok(il_verify(l, [e0([2, 3]), next(1, 1, enc(0), ProposePartyBody(test_device(4), id32(44)), [2, 3], 2000)], 2000, lambda(x) { false }))).toBeTrue();
 }
 
 test "a recover whose new party id is not SHA-256 of its key is refused" {
     List(Int) l = log_id();
-    Party bad = Party {.id = id32(6), .kind = party_kind_device(), .auth_key = pubk(4), .hpke_key = pubk(4), .label = "d", .attestation = NoAttestation};
+    Party bad = Party {.id = id32(6), .kind = party_kind_device(), .auth_key = pubk(4), .hpke_key = pubk(4), .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
     RecoverBodyInner r = RecoverBodyInner {.path = recover_path_kit(), .new_parties = [bad],
                                            .revealed_recovery_key = Some(pubk(20)), .guardian_approvals = []};
     expect(ok(il_verify(l, [e0_kit([2, 3]), next(1, 1, enc(0), RecoverBody(r), [20], 2000)], 2000, lambda(x) { false }))).toBeFalse();
@@ -661,7 +661,7 @@ test "a recover whose new party id is not SHA-256 of its key is refused" {
 
 // ─── A witness change (`device witnesses`, SPEC 8.2, 20.3) ──────
 
-WitnessRef wref(Str url, Int k) { return WitnessRef {.url = url, .key = pubk(k)}; }
+WitnessRef wref(Str url, Int k) { return WitnessRef {.url = url, .key = pubk(k), .key2 = []}; }
 
 Policy changed(Result(Policy, Str) r) { return match r { Ok(p) => p, Err(_) => policy(1) }; }
 
@@ -670,7 +670,7 @@ Str change_err(Result(Policy, Str) r) { return match r { Ok(_) => "", Err(m) => 
 Int witnesses_of(Result(VerifiedHead, SymbolonError) r) { return match r { Ok(v) => v.head.policy.witnesses.len(), Err(_) => -1 }; }
 
 test "a witness change keeps every other field, the sequencing relay above all" {
-    List(WitnessRef) one = [WitnessRef {.url = "relay:1", .key = pubk(30)}];
+    List(WitnessRef) one = [WitnessRef {.url = "relay:1", .key = pubk(30), .key2 = []}];
     Result(Policy, Str) r = policy_with_witnesses(policy_seq(one), quorum2(), [wref("http://w4:1", 12), wref("http://w5:1", 13)], []);
     expect(change_err(r)).toEqual("");
     Policy p = changed(r);
@@ -688,7 +688,7 @@ test "a witness change keeps every other field, the sequencing relay above all" 
 test "a witness change is refused with a bad key, too few witnesses, or an address it does not hold" {
     Policy p = policy(86400);
     // A key that is not a P-256 point.
-    expect(str_len(change_err(policy_with_witnesses(p, quorum2(), [WitnessRef {.url = "http://w4:1", .key = [4, 1, 2]}], []))) > 0).toBeTrue();
+    expect(str_len(change_err(policy_with_witnesses(p, quorum2(), [WitnessRef {.url = "http://w4:1", .key = [4, 1, 2], .key2 = []}], []))) > 0).toBeTrue();
     // A key the policy holds already (under another address), or an address it holds.
     expect(str_len(change_err(policy_with_witnesses(p, quorum2(), [wref("http://w9:1", 7)], []))) > 0).toBeTrue();
     expect(str_len(change_err(policy_with_witnesses(p, quorum2(), [wref("w1", 12)], []))) > 0).toBeTrue();
@@ -720,7 +720,7 @@ test "a witness change that leaves an even number of witnesses is refused, at th
     List(Int) l4 = sha256_bytes(enc4);
     EventPayload ep = EventPayload {.log_id = None, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(quorum2(), four),
                                     .next_recovery_key_digests = [id32(50)], .advisory_time = 0};
-    SignedEvent old4 = SignedEvent {.payload = ep, .encoded = enc4, .sigs = sigs([2, 3], enc4, 0, []), .cosigs = cosig3(l4, 0, l4, 1000)};
+    SignedEvent old4 = SignedEvent {.payload = ep, .encoded = enc4, .sigs = sigs([2, 3], enc4, 0, []), .cosigs = cosig3(l4, 0, l4, 1000), .sigs2 = [], .cosigs2 = []};
     expect(ok(il_verify(l4, [old4], 1000, lambda(x) { false }))).toBeTrue();
     Policy other4 = Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
                             .witnesses = [p.witnesses[0], p.witnesses[1], wref("w4", 12), wref("w5", 13)], .duress_window_sec = 3600, .sequencer = [], .cosigner_policy = NoCosignerPolicy};
@@ -730,11 +730,11 @@ test "a witness change that leaves an even number of witnesses is refused, at th
 // Co-signatures by three witnesses (keys 7, 8, 11): a majority of four.
 List(WitnessCosignature) cosig3(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time) {
     return cosig(l, seq, d, time).concat([WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(11),
-                                                               .signature = sign(11, witness_message(l, seq, d)), .witness_time = time}]);
+                                                               .signature = sign(11, witness_message(l, seq, d)), .witness_time = time, .signature_t = []}]);
 }
 
 SignedEvent three_cosigs(SignedEvent e) {
-    return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = cosig3(log_id(), e.payload.sequence, sha256_bytes(e.encoded), e.cosigs[0].witness_time)};
+    return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = cosig3(log_id(), e.payload.sequence, sha256_bytes(e.encoded), e.cosigs[0].witness_time), .sigs2 = [], .cosigs2 = []};
 }
 
 test "moving a witness's key to another address weakens the policy (R4-7)" {
@@ -799,7 +799,7 @@ test "replacing a witness is delayed even with every device's signature" {
 // kit whose key is 50.
 
 Party kit_of_key(Int n) {
-    return Party {.id = sha256_bytes(pubk(n)), .kind = party_kind_kit(), .auth_key = pubk(n), .hpke_key = pubk(n), .label = "k", .attestation = NoAttestation};
+    return Party {.id = sha256_bytes(pubk(n)), .kind = party_kind_kit(), .auth_key = pubk(n), .hpke_key = pubk(n), .label = "k", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 Quorum quorum_kit(UInt(32) epoch, Int kit) {
@@ -813,7 +813,7 @@ SignedEvent e0_with_kit() {
     EventPayload kp = EventPayload {
         .log_id = p.log_id, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(quorum_kit(0, 20), policy(86400)),
         .next_recovery_key_digests = [sha256_bytes(pubk(20))], .advisory_time = 0 };
-    return SignedEvent {.payload = kp, .encoded = base.encoded, .sigs = base.sigs, .cosigs = base.cosigs};
+    return SignedEvent {.payload = kp, .encoded = base.encoded, .sigs = base.sigs, .cosigs = base.cosigs, .sigs2 = [], .cosigs2 = []};
 }
 
 List(List(Int)) old_f6() { return [sha256_bytes(pubk(20))]; }
@@ -921,7 +921,7 @@ SignedEvent e0_one() {
         .log_id = p.log_id, .sequence = p.sequence, .predecessor_digest = p.predecessor_digest,
         .suite = p.suite, .body = InceptionBody(quorum_one(), policy_one()),
         .next_recovery_key_digests = p.next_recovery_key_digests, .advisory_time = 0 };
-    return SignedEvent {.payload = op, .encoded = base.encoded, .sigs = base.sigs, .cosigs = base.cosigs};
+    return SignedEvent {.payload = op, .encoded = base.encoded, .sigs = base.sigs, .cosigs = base.cosigs, .sigs2 = [], .cosigs2 = []};
 }
 
 // E0 (device 2 alone), device 2 proposes device 3, both re-share to the
@@ -1025,7 +1025,7 @@ test "authority_sigs: policy[1] raised to two with two live devices, kept with o
 // sequencing, policy field 8, is left out: this verifier test has no relay
 // claims; it does not touch the signing rule.)
 Party cosigner_party(Int n) {
-    return Party {.id = id32(n), .kind = party_kind_cosigner(), .auth_key = pubk(n), .hpke_key = pubk(n), .label = "cosigner", .attestation = NoAttestation};
+    return Party {.id = id32(n), .kind = party_kind_cosigner(), .auth_key = pubk(n), .hpke_key = pubk(n), .label = "cosigner", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 List(SignedEvent) enrolled_as_cli() {
@@ -1036,7 +1036,7 @@ List(SignedEvent) enrolled_as_cli() {
     EventPayload ip = EventPayload {
         .log_id = p.log_id, .sequence = 0, .predecessor_digest = None, .suite = 1,
         .body = InceptionBody(q1, policy_one()), .next_recovery_key_digests = [id32(50)], .advisory_time = 0 };
-    SignedEvent ev0 = SignedEvent {.payload = ip, .encoded = base.encoded, .sigs = base.sigs, .cosigs = base.cosigs};
+    SignedEvent ev0 = SignedEvent {.payload = ip, .encoded = base.encoded, .sigs = base.sigs, .cosigs = base.cosigs, .sigs2 = [], .cosigs2 = []};
     SignedEvent prop = next(1, 1, enc(0), ProposePartyBody(test_device(3), id32(43)), [2], 1500);
     Quorum q2 = Quorum {.parties = [test_device(2), kit_of_key(50), cosigner_party(6), test_device(3)], .t = 2, .root_pubkey = pubk(9),
                         .epoch = 2, .transcript_digest = id32(98), .kv_commits = []};
@@ -1112,7 +1112,7 @@ SignedEvent next6(Int tag, UInt(64) seq, List(Int) prev_enc, EventBody body, Lis
     EventPayload p = b.payload;
     EventPayload q = EventPayload {.log_id = p.log_id, .sequence = p.sequence, .predecessor_digest = p.predecessor_digest, .suite = 1,
                                    .body = p.body, .next_recovery_key_digests = f6, .advisory_time = 0};
-    return SignedEvent {.payload = q, .encoded = b.encoded, .sigs = b.sigs, .cosigs = b.cosigs};
+    return SignedEvent {.payload = q, .encoded = b.encoded, .sigs = b.sigs, .cosigs = b.cosigs, .sigs2 = [], .cosigs2 = []};
 }
 
 Str why(Result(VerifiedHead, SymbolonError) r) {
@@ -1134,7 +1134,7 @@ SignedEvent e0_three(Int need) {
     EventPayload op = EventPayload {
         .log_id = p.log_id, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(q, pn),
         .next_recovery_key_digests = p.next_recovery_key_digests, .advisory_time = 0 };
-    return SignedEvent {.payload = op, .encoded = base.encoded, .sigs = base.sigs, .cosigs = base.cosigs};
+    return SignedEvent {.payload = op, .encoded = base.encoded, .sigs = base.sigs, .cosigs = base.cosigs, .sigs2 = [], .cosigs2 = []};
 }
 
 Bool next_claimless(Result(NextOk, SymbolonError) r) { return match r { Ok(n) => n.claimless, Err(_) => true }; }
@@ -1189,7 +1189,7 @@ test "a confirm is bound to its log, the pending event's sequence and its digest
     EventPayload gp = good.payload;
     SignedEvent other = SignedEvent {.payload = EventPayload {.log_id = Some(id32(77)), .sequence = gp.sequence, .predecessor_digest = gp.predecessor_digest,
                                      .suite = 1, .body = gp.body, .next_recovery_key_digests = gp.next_recovery_key_digests, .advisory_time = 0},
-                                     .encoded = good.encoded, .sigs = good.sigs, .cosigs = good.cosigs};
+                                     .encoded = good.encoded, .sigs = good.sigs, .cosigs = good.cosigs, .sigs2 = [], .cosigs2 = []};
     expect(refused_for(il_verify(l, es.concat([rot, other]), now_after(2100), lambda(x) { false }), "log id")).toBeTrue();
     // Replayed once it has taken effect: nothing is pending at 3 any more.
     SignedEvent again = confirm_of(5, 5, enc(4), 3, 3, [2], after(2200));
@@ -1206,7 +1206,7 @@ test "a forged confirm counts for nothing" {
     SignedEvent good = confirm_of(4, 4, enc(3), 3, 3, [2], after(2100));
     // Signed by key 5, claimed as device 2.
     SignedEvent forged = SignedEvent {.payload = good.payload, .encoded = good.encoded,
-                                      .sigs = [EventSig {.signer = id32(2), .sig = sign(5, good.encoded)}], .cosigs = good.cosigs};
+                                      .sigs = [EventSig {.signer = id32(2), .sig = sign(5, good.encoded)}], .cosigs = good.cosigs, .sigs2 = [], .cosigs2 = []};
     expect(refused_for(il_verify(l, es.concat([rot, forged]), now_after(2100), lambda(x) { false }), "did not sign")).toBeTrue();
     // Signed by a key that is no party of the quorum.
     SignedEvent stranger = confirm_of(4, 4, enc(3), 3, 3, [5], after(2100));
@@ -1297,7 +1297,7 @@ test "a recover and a weakening set-policy cannot be confirmed" {
 
 test "a confirm needs the relay's claim (never claimless)" {
     List(Int) l = log_id();
-    List(WitnessRef) one = [WitnessRef {.url = "relay:1", .key = pubk(30)}];
+    List(WitnessRef) one = [WitnessRef {.url = "relay:1", .key = pubk(30), .key2 = []}];
     SignedEvent add = next(1, 1, enc(0), SetPolicyBody(policy_seq(one)), [2, 3], 2000);
     SignedEvent rot = next(2, 2, enc(1), RotateRecoveryBody, [2], 3000);
     SignedEvent conf = confirm_of(3, 3, enc(2), 2, 2, [3], 3100);
@@ -1560,7 +1560,7 @@ SignedEvent e0_ws(List(WitnessRef) ws) {
     EventPayload op = EventPayload {
         .log_id = p.log_id, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(quorum2(), with_ws(ws)),
         .next_recovery_key_digests = p.next_recovery_key_digests, .advisory_time = 0 };
-    return SignedEvent {.payload = op, .encoded = base.encoded, .sigs = base.sigs, .cosigs = []};
+    return SignedEvent {.payload = op, .encoded = base.encoded, .sigs = base.sigs, .cosigs = [], .sigs2 = [], .cosigs2 = []};
 }
 
 test "R5-3, R5-5: an inception from the cutover on names each witness once, in canonical spelling" {
@@ -1592,4 +1592,76 @@ test "R5-5: witness_url_ok takes one spelling of HOST:PORT" {
     // What the weakening test compares is what the agents dial.
     expect(witness_addr("https://w1.example:443")).toEqual("w1.example:443");
     expect(witnesses_distinct(dup_ws()).len()).toEqual(3);
+}
+
+// ─── B-01: witness co-signatures that sign their time (SPEC 20.3) ───
+
+// The witnesses' timed form, `t_signed` the time they signed (the time
+// carried may differ, as a relay that moves it makes it).
+List(WitnessCosignature) cosig_t(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time, UInt(64) t_signed) {
+    return [WitnessCosignature {
+                .log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7),
+                .signature = sign(7, witness_message(l, seq, d)), .witness_time = time, .signature_t = sign(7, witness_message_t(l, seq, d, t_signed)) },
+            WitnessCosignature {
+                .log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8),
+                .signature = sign(8, witness_message(l, seq, d)), .witness_time = time, .signature_t = sign(8, witness_message_t(l, seq, d, t_signed)) }];
+}
+
+SignedEvent timed(SignedEvent e, UInt(64) time, UInt(64) t_signed) {
+    List(Int) d = sha256_bytes(e.encoded);
+    Option(List(Int)) ol = e.payload.log_id;
+    List(Int) l = ol else { d };
+    return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = cosig_t(l, e.payload.sequence, d, time, t_signed), .sigs2 = [], .cosigs2 = []};
+}
+
+test "an untimed suite-1 log still verifies, as before" {
+    List(Int) l = log_id();
+    SignedEvent ev = next(1, 1, enc(0), SetPolicyBody(policy(172800)), [2, 3], 2000);
+    expect(delay_of(il_verify(l, [e0([2, 3]), ev], 2000, lambda(x) { false }))).toEqual(172800);
+}
+
+test "once an event's time is signed, every later one's must be" {
+    List(Int) l = log_id();
+    SignedEvent ev = timed(next(1, 1, enc(0), SetPolicyBody(policy(172800)), [2, 3], 2000), 2000, 2000);
+    SignedEvent untimed = next(2, 2, enc(1), SetPolicyBody(policy(259200)), [2, 3], 3000);
+    expect(ok(il_verify(l, [e0([2, 3]), ev], 3000, lambda(x) { false }))).toBeTrue();
+    // A relay that strips the timed signatures cannot take the log back.
+    expect(ok(il_verify(l, [e0([2, 3]), ev, untimed], 3000, lambda(x) { false }))).toBeFalse();
+    expect(ok(il_verify(l, [e0([2, 3]), ev, timed(untimed, 3000, 3000)], 3000, lambda(x) { false }))).toBeTrue();
+}
+
+test "a timed recovery's delay runs from its signed time, and a moved time is not signed" {
+    List(Int) l = log_id();
+    UInt(64) t = (UInt(64))(b01_cutoff() + 5000);
+    SignedEvent first = timed(next(1, 1, enc(0), SetPolicyBody(policy(86400)), [2, 3], 1500), 1500, 1500);
+    SignedEvent rec = timed(recover_ev(2, 2, enc(1), 20, t), t, t);
+    List(SignedEvent) es = [e0_kit([2, 3]), retarget(first), rec];
+    // After the dated point a timed recovery still takes effect, at its signed time plus the delay.
+    expect(pending_n(il_verify(l, es, (Int)t + 86399, lambda(x) { false }))).toEqual(1);
+    expect(pending_n(il_verify(l, es, (Int)t + 86400, lambda(x) { false }))).toEqual(0);
+    // The relay sets the recovery's time back to its predecessor's: the
+    // timed signatures cover the real time, so the moved one is unsigned,
+    // which this log (timed since event 1) refuses.
+    SignedEvent moved = timed(recover_ev(2, 2, enc(1), 20, t), 1500, t);
+    expect(ok(il_verify(l, [e0_kit([2, 3]), retarget(first), moved], (Int)t + 10, lambda(x) { false }))).toBeFalse();
+}
+
+// e0_kit's field 6 for event 1 (recover_ev keeps [id32(50)] only after a recover).
+SignedEvent retarget(SignedEvent e) {
+    EventPayload p = e.payload;
+    EventPayload kp = EventPayload {.log_id = p.log_id, .sequence = p.sequence, .predecessor_digest = p.predecessor_digest, .suite = p.suite, .body = p.body,
+                                    .next_recovery_key_digests = [sha256_bytes(pubk(20))], .advisory_time = 0};
+    return SignedEvent {.payload = kp, .encoded = e.encoded, .sigs = e.sigs, .cosigs = e.cosigs, .sigs2 = [], .cosigs2 = []};
+}
+
+test "an untimed recovery takes effect only before the dated point (B-01)" {
+    List(Int) l = log_id();
+    SignedEvent ev = recover_ev(1, 1, enc(0), 20, 2000);
+    // Before it: as before, at a signed now once the delay has run.
+    expect(pending_n(il_verify(l, [e0_kit([2, 3]), ev], 2000 + 86400, lambda(x) { false }))).toEqual(0);
+    // After it: never; the recovery must be filed again with timed witnesses.
+    expect(pending_n(il_verify(l, [e0_kit([2, 3]), ev], b01_cutoff() + 1, lambda(x) { false }))).toEqual(1);
+    // A veto of it still works.
+    SignedEvent veto = retarget(next(2, 2, enc(1), VetoBody(1), [2], 3000));
+    expect(pending_n(il_verify(l, [e0_kit([2, 3]), ev, veto], b01_cutoff() + 1, lambda(x) { false }))).toEqual(0);
 }

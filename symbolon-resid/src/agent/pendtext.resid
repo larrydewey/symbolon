@@ -32,7 +32,7 @@ pub Str event_what(EventPayload pl, List(Party) ps, Policy pol) {
         SetPolicyBody(np) => "set-policy: " + policy_change(pol, np),
         RotateRecoveryBody => "rotate-recovery: a new kit, id " + kit_ids(pl.next_recovery_key_digests, 0, ""),
         RecoverBody(_) => "recover",
-        MigrateBody(_) => "migrate",
+        MigrateBody(_, _, _) => "migrate",
         _ => "other"
     };
 }

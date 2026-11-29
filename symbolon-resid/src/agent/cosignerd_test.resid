@@ -48,7 +48,7 @@ Policy no_policy() {
 
 LogView view_at(Int seq, Int d) {
     VerifiedHead vh = VerifiedHead {.head = LogHead {.log_id = rep(7, 32), .sequence = (UInt(64))seq, .digest = rep(d, 32), .quorum = quorum_at(1), .policy = no_policy()},
-                                    .witness_cosigs = [], .pending = []};
+                                    .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = []};
     return LogView {.vh = vh, .events = []};
 }
 
@@ -71,7 +71,7 @@ test "the cosigner refuses a log below the head it has seen, or another one at t
 // ─── A re-share's outcome is held apart until the log has it ───
 
 Party pt(Int n, UInt(8) kind) {
-    return Party {.id = rep(n, 32), .kind = kind, .auth_key = [], .hpke_key = [], .label = "p", .attestation = NoAttestation};
+    return Party {.id = rep(n, 32), .kind = kind, .auth_key = [], .hpke_key = [], .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 // The device 4 (requester), this cosigner (1) and the kit 6.
@@ -93,7 +93,7 @@ Quorum q_of(Int epoch, List(Int) digest, List(List(Int)) kv) {
 SignedEvent ev(Int seq, EventBody b) {
     return SignedEvent {.payload = EventPayload {.log_id = None, .sequence = (UInt(64))seq, .predecessor_digest = None, .suite = 1, .body = b,
                                                  .next_recovery_key_digests = [], .advisory_time = 0},
-                        .encoded = [seq], .sigs = [], .cosigs = []};
+                        .encoded = [seq], .sigs = [], .cosigs = [], .sigs2 = [], .cosigs2 = []};
 }
 
 SignedEvent inception() { return ev(0, InceptionBody(q_of(1, rep(1, 32), []), no_policy())); }
@@ -225,7 +225,7 @@ test "a re-share's outcome becomes its epoch's when the log holds its reshare ev
 }
 
 List(Int) raw(List(Int) enc, Int cos) {
-    return cbor_of_event(StoredEvent {.encoded = enc, .sigs = [], .cosigs = if (cos == 0) { [] } else { [WitnessCosignature {.log_id = [], .sequence = 0, .digest = [], .witness_key = [], .signature = [cos], .witness_time = 0}] }});
+    return cbor_of_event(StoredEvent {.encoded = enc, .sigs = [], .cosigs = if (cos == 0) { [] } else { [WitnessCosignature {.log_id = [], .sequence = 0, .digest = [], .witness_key = [], .signature = [cos], .witness_time = 0, .signature_t = []}] }, .sigs2 = [], .cosigs2 = []});
 }
 
 test "a kept log copy is replaced only by a log that holds every kept event unchanged" {

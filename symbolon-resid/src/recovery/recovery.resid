@@ -54,7 +54,7 @@ pub List(Int) recovery_key_digest(List(Int) pubkey) { return sha256_bytes(pubkey
 // ============================================================================
 
 pub SignedEvent signed_event(EventPayload p, List(Int) encoded, List(EventSig) sigs) {
-    return SignedEvent {.payload = p, .encoded = encoded, .sigs = sigs, .cosigs = []};
+    return SignedEvent {.payload = p, .encoded = encoded, .sigs = sigs, .cosigs = [], .sigs2 = [], .cosigs2 = []};
 }
 
 // One signature r || s over the payload bytes.
@@ -62,17 +62,23 @@ pub EventSig event_sig(List(Int) signer, List(Int) priv, List(Int) encoded) {
     return EventSig {.signer = signer, .sig = ecdsa_sign_raw(P256, Sha256, priv, encoded)};
 }
 
-EventPayload next_payload(LogHead h, EventBody b, List(List(Int)) next_digests, UInt(64) time) {
+EventPayload next_payload(LogHead h, EventBody b, List(List(Int)) next_digests, UInt(64) time, UInt(8) suite) {
     return EventPayload {.log_id = Some(h.log_id), .sequence = h.sequence + 1, .predecessor_digest = Some(h.digest),
-                         .suite = 1, .body = b, .next_recovery_key_digests = next_digests, .advisory_time = time};
+                         .suite = suite, .body = b, .next_recovery_key_digests = next_digests, .advisory_time = time};
 }
 
 // R2 (SPEC 13.2 step 2): recover by the kit, revealing its key, signed by
 // it. `next_digests` names the new kit's key; the spent key must not be in it.
 pub Result(SignedEvent, SymbolonError) recover_by_kit(LogHead h, KitKeys kit, List(Party) new_parties, List(List(Int)) next_digests, UInt(64) time) {
+    return recover_by_kit_s(h, kit, new_parties, next_digests, time, 1);
+}
+
+// As recover_by_kit, in a log at `suite` (a suite-2 log needs the kit's
+// composite signature added too: SPEC 6.3.6).
+pub Result(SignedEvent, SymbolonError) recover_by_kit_s(LogHead h, KitKeys kit, List(Party) new_parties, List(List(Int)) next_digests, UInt(64) time, UInt(8) suite) {
     RecoverBodyInner r = RecoverBodyInner {.path = recover_path_kit(), .new_parties = new_parties,
                                            .revealed_recovery_key = Some(kit.sign_pub), .guardian_approvals = []};
-    EventPayload p = next_payload(h, RecoverBody(r), next_digests, time);
+    EventPayload p = next_payload(h, RecoverBody(r), next_digests, time, suite);
     Option(List(Int)) oe = payload_cbor(p);
     return match oe {
         None => Err(ErrRecoveryFailed("a key in the event is not a P-256 point")),
@@ -83,7 +89,7 @@ pub Result(SignedEvent, SymbolonError) recover_by_kit(LogHead h, KitKeys kit, Li
 // A veto of the pending event `target`, by a device of the quorum preceding
 // it (SPEC 13.4); a contested recovery needs two (src/core/log.resid).
 pub Result(SignedEvent, SymbolonError) veto(LogHead h, UInt(64) target, List(List(Int)) digests, UInt(64) time, List(Int) device_id, List(Int) dk_priv) {
-    EventPayload p = next_payload(h, VetoBody(target), digests, time);
+    EventPayload p = next_payload(h, VetoBody(target), digests, time, 1);
     Option(List(Int)) oe = payload_cbor(p);
     return match oe {
         None => Err(ErrInternal("veto payload")),
@@ -92,7 +98,7 @@ pub Result(SignedEvent, SymbolonError) veto(LogHead h, UInt(64) target, List(Lis
 }
 
 pub SignedEvent add_signature(SignedEvent e, EventSig s) {
-    return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs.concat([s]), .cosigs = e.cosigs};
+    return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs.concat([s]), .cosigs = e.cosigs, .sigs2 = e.sigs2, .cosigs2 = e.cosigs2};
 }
 
 // ============================================================================

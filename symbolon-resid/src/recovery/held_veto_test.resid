@@ -17,20 +17,20 @@ List(Int) pubk(Int n) { return ec_public_key(P256, priv(n)); }
 List(Int) sign(Int n, List(Int) msg) { return ecdsa_raw_of(P256, ecdsa_sign_digest(P256, Sha256, priv(n), hash_bytes(Sha256, msg))); }
 List(Int) id32(Int n) { return sha256_bytes(pubk(n)); }
 
-Party dev(Int n) { return Party {.id = id32(n), .kind = party_kind_device(), .auth_key = pubk(n), .hpke_key = pubk(n), .label = "d", .attestation = NoAttestation}; }
+Party dev(Int n) { return Party {.id = id32(n), .kind = party_kind_device(), .auth_key = pubk(n), .hpke_key = pubk(n), .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
 
-List(WitnessRef) wits() { return [WitnessRef {.url = "w1", .key = pubk(7)}, WitnessRef {.url = "w2", .key = pubk(8)}, WitnessRef {.url = "w3", .key = pubk(11)}]; }
+List(WitnessRef) wits() { return [WitnessRef {.url = "w1", .key = pubk(7), .key2 = []}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3", .key = pubk(11), .key2 = []}]; }
 
 SignedEvent signed(EventPayload p, List(Int) who, List(Int) l, Int t) {
     List(Int) enc = payload_cbor(p) else { [] };
     List(Int) d = sha256_bytes(enc);
     List(Int) lid = if (p.sequence == 0) { d } else { l };
     return SignedEvent {.payload = p, .encoded = enc, .sigs = sigs_of(who, enc, 0, []),
-                        .cosigs = [cosig(7, lid, p.sequence, d, t), cosig(8, lid, p.sequence, d, t)]};
+                        .cosigs = [cosig(7, lid, p.sequence, d, t), cosig(8, lid, p.sequence, d, t)], .sigs2 = [], .cosigs2 = []};
 }
 
 WitnessCosignature cosig(Int k, List(Int) l, UInt(64) seq, List(Int) d, Int t) {
-    return WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(k), .signature = sign(k, witness_message(l, seq, d)), .witness_time = (UInt(64))t};
+    return WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(k), .signature = sign(k, witness_message(l, seq, d)), .witness_time = (UInt(64))t, .signature_t = []};
 }
 
 List(EventSig) sigs_of(List(Int) who, List(Int) enc, Int i, List(EventSig) acc) {
@@ -43,7 +43,7 @@ List(EventSig) sigs_of(List(Int) who, List(Int) enc, Int i, List(EventSig) acc) 
 EventPayload e0p_at(Bool seq) {
     Quorum q = Quorum {.parties = [dev(2), dev(3)], .t = 2, .root_pubkey = pubk(9), .epoch = 0, .transcript_digest = id32(99), .kv_commits = []};
     Policy pol = Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0, .witnesses = wits(),
-                         .duress_window_sec = 3600, .sequencer = if (seq) { [WitnessRef {.url = "relay:1", .key = pubk(30)}] } else { [] }, .cosigner_policy = NoCosignerPolicy};
+                         .duress_window_sec = 3600, .sequencer = if (seq) { [WitnessRef {.url = "relay:1", .key = pubk(30), .key2 = []}] } else { [] }, .cosigner_policy = NoCosignerPolicy};
     return EventPayload {.log_id = None, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(q, pol),
                          .next_recovery_key_digests = [sha256_bytes(pubk(20))], .advisory_time = 0};
 }
@@ -59,11 +59,11 @@ Str outcome(Result(List(Int), SymbolonError) r) {
     return match r { Ok(_) => "released", Err(e) => match e { ErrRecoveryFailed(s) => s, _ => "error" } };
 }
 
-SignedEvent bare(SignedEvent e) { return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = []}; }
+SignedEvent bare(SignedEvent e) { return SignedEvent {.payload = e.payload, .encoded = e.encoded, .sigs = e.sigs, .cosigs = [], .sigs2 = [], .cosigs2 = []}; }
 
 VerifiedHead head_at(List(Int) l, List(SignedEvent) es, Int now) {
     Result(VerifiedHead, SymbolonError) rv = il_verify(l, es, now, lambda(x) { false });
-    return match rv { Ok(x) => x, Err(_) => VerifiedHead {.head = LogHead {.log_id = [], .sequence = 0, .digest = [], .quorum = e0q(), .policy = e0pol()}, .witness_cosigs = [], .pending = []} };
+    return match rv { Ok(x) => x, Err(_) => VerifiedHead {.head = LogHead {.log_id = [], .sequence = 0, .digest = [], .quorum = e0q(), .policy = e0pol()}, .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = []} };
 }
 
 RecoverBodyInner kit_rb() {

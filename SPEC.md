@@ -1,6 +1,8 @@
 # Symbolon: A Credential Agent for Continuity of Control
 
-**Draft 2 -- 2026-10-12 (red-team revision, see Appendix A).**
+**Draft 2 -- 2026-10-12 (red-team revision, see Appendix A).** Suite 2
+and the application API added 2026-11-29 (Sections 6.3, 12.5, 22.4;
+Appendix B).
 
 ## Abstract
 
@@ -185,6 +187,15 @@ P-256 base point, `q` its order.
   act, for a bounded time.
 - **A10 Malicious relying party or verifier.** Tries to link the principal
   across services, learn more than requested, or keep what it receives.
+- **A11 Harvesting adversary.** Records ciphertext and signed objects now
+  (from the sync service, the network or a backup) and will later hold a
+  cryptographically relevant quantum computer that breaks P-256, X25519 and
+  RSA. Suite 2 (Section 6.3) is the defense; what it does not cover is
+  Section 6.3.7.
+- **A12 Local application.** Software on a device, running as the
+  principal's user, that speaks to the agent's application socket
+  (Section 22.4): an application the principal allowed, or one that
+  pretends to be it.
 
 ### 3.2 Trust assumptions
 
@@ -279,6 +290,14 @@ passphrase and a recovery kit together are a principal's identity.
   device, unlocked or not, opens protected items faster than the
   cosigner's limit, and an opening is recorded where the other devices see
   it. (A4, A6)
+- **G20 Post-quantum control plane.** Once a log has migrated to suite 2,
+  no event, witness time or party-to-party message can be forged, and no
+  party-to-party ciphertext opened, by an adversary who breaks only the
+  classical half of each primitive. (A1, A11)
+- **G21 Least disclosure to applications.** An application learns from
+  the agent only the public log head, the recovery state, whether the
+  current unlock is restricted, and grants it asked for, and only after
+  the principal allowed that executable. (A12)
 
 ---
 
@@ -321,7 +340,9 @@ On each device:
 ## 6. Cryptographic suite
 
 Format version 1 fixes one suite. There is no negotiation (G8); a new
-suite is a new format version adopted by a signed `migrate` event.
+suite is a new format version adopted by a signed `migrate` event. Suite 2
+(Section 6.3) is the only other suite: post-quantum hybrid log signatures
+and party-to-party encryption, adopted once per log and never left.
 
 ### 6.1 Primitives
 
@@ -355,6 +376,13 @@ The threshold protocol MUST:
   ECDSA public-key recovery from a complete signature would give the
   cosigner the credential's public key and let it link every use of that
   credential (Section 12.2);
+- never release, for one presignature, both a signature share and the
+  openings of an abort: a party that cannot check the abort condition
+  itself (a blind peer, Section 10.3, which cannot check the S points)
+  sends its signature share only after the designated party's verdict,
+  answers one verdict per presignature, and opens only on an "abort"
+  verdict. The signature share and the openings together reveal the
+  party's key share;
 - on an abort that identifies a party, the honest parties MUST NOT run
   another session with it until a refresh that excludes it; on repeated
   aborts that identify no one, they MUST stop and alert, since selective
@@ -509,6 +537,292 @@ did. Two steps follow the upgrade.
   result and it is no older than the 30 days of mail it read; otherwise
   the scan reads as not run. The advice rests on the verified log and the
   device's own files only; without a verified log it is the strictest.
+### 6.3 Suite 2: post-quantum hybrid
+
+Suite 1 is classical throughout. Two of its properties do not survive an
+adversary who later breaks P-256 (A11): what was encrypted to an HPKE key
+can be read, and what was signed by an ES256 key can be forged. The first
+is harvest now, decrypt later: every share, chain code and vault key that
+crossed the sync service inside a mode_auth envelope is exposed to
+whoever kept the ciphertext. The second matters because the identity log
+is the control plane: whoever can sign its events decides who the quorum
+is, and applications that take their membership from it (Section 22.4)
+hand their own keys to that quorum. Suite 2 makes both hybrid: each
+primitive is a classical one and a post-quantum one, and it holds while
+either half holds.
+
+#### 6.3.1 Primitives
+
+| Function | Suite 2 |
+|---|---|
+| Passkey signatures | Unchanged: ECDSA P-256 (ES256) by the threshold protocol (6.3.7) |
+| Log signatures | ES256 by the party's authentication key **and** the composite signature below by its log key; an event signature counts only if both verify |
+| Composite signature | ML-DSA-87 (FIPS 204) and Ed25519 over the same message `M* = prefix \|\| len(ctx) \|\| ctx \|\| msg`; valid only if both verify. Public key 2624 bytes (ML-DSA-87 2592 \|\| Ed25519 32), signature 4691 bytes (4627 \|\| 64) |
+| Hybrid KEM | ML-KEM-1024 (FIPS 203) and X25519 under the X-Wing/QSF combiner `ss = SHA3-256("QSF-SHA3-256 ML-KEM-1024 X25519" \|\| ss_mlkem \|\| ss_x25519 \|\| ct_x25519 \|\| pk_x25519)`. Encapsulation key 1600 bytes (1568 \|\| 32), ciphertext 1600 bytes, shared secret 32 |
+| Party-to-party encryption | The suite-2 envelope (6.3.4): hybrid KEM, then the sender's composite signature |
+| Hash, KDF | SHA-256 and HKDF-SHA256 for every suite-1 structure (log ids, digests, field 6); HKDF over HMAC-SHA3-256 inside the envelope |
+| AEAD | AES-256-GCM |
+| Witness co-signatures | ES256 and the composite signature by the witness's suite-2 key, both over a message that includes the witness time (6.3.5) |
+
+The composite signature and the hybrid KEM are those of Resid's
+`lib/pqhybrid.resid`, the same constructions Hythe uses, so one
+implementation serves both. NIST category 5 throughout: the hybrid is
+sized for keys that must outlive the classical half by decades, and the
+cost is bandwidth, which the sync service has.
+
+#### 6.3.2 Keys
+
+Each party of a suite-2 quorum holds, besides its suite-1 keys:
+
+- a **log key** (LK), a composite signature key pair, which signs log
+  events and suite-2 envelopes (with distinct context strings, 6.3.4,
+  6.3.5);
+- a **KEM key** (KK), a hybrid KEM key pair, to which suite-2 envelopes
+  and offline material are encapsulated.
+
+Each is a 32-byte seed expanded with SHAKE256 when used. No TPM,
+StrongBox or Secure Enclave runs ML-DSA or ML-KEM today, so the seeds are
+software keys. None is stored: each party derives its seeds from 32 bytes
+of key material it already keeps secret, as `HKDF(material, nil,
+"symbolon v2 WHO lk", 32)` and `"... kk"`, WHO naming the kind of party. A
+device derives them from its DEK under the label `"symbolon v2 device
+pq"`: only the real profile holds the DEK (Section 9.1), so the keys exist
+only while the device is unlocked under the real PIN (Section 9.3). The
+duress profile has no suite-2 keys, as it has its own transport key (D-4,
+Section 14.2): it speaks to the cosigner under that key in HPKE, which the
+cosigner accepts in a suite-2 log for that key only, and the cosigner
+answers it the same way. What a duress session carries is then exposed
+to A11; the relay can tell a duress session from a real one by its
+envelopes, as it can by the transport key. The DK stays in hardware and
+keeps signing beside the LK: an event signature needs both, so a thief of
+the profile still needs the unlocked hardware key, and a breaker of P-256
+still needs the LK. The duress profile holds no DK authorization (the
+DK's policy is the real PIN's) and so cannot sign a log event. A device's public LK and KK are in
+its configuration and in the keys `device new` prints, for the flows that
+run without the PIN (a recovery's new parties) and for an enrollment into
+a suite-2 log.
+
+The kit's keys derive from its seed, as its suite-1 keys do (Section
+13.2): the LK seed is `HKDF(seed, nil, "symbolon v2 kit lk", 32)`, the KK
+seed `HKDF(seed, nil, "symbolon v2 kit kk", 32)`. The cosigner derives its
+own from its root key, a witness its LK from its signing key; a witness
+gives its LK at `GET /pq` (Section 20.3), and the migrate binds it only
+with the witness's own co-signatures under it. A guardian is another
+principal: its keys are those of its own log.
+
+#### 6.3.3 Data model
+
+Suite 2 adds optional fields to Section 7's structures, marked there: a
+party's LK and KK (fields 7 and 8) and a witness's LK (witness-ref field
+3). A suite-1 structure encodes exactly as before. The migrate event
+binds the keys with:
+
+```cddl
+pq-binding      = [party-id, lk: bstr .size 2624, kk: bstr .size 1600]
+witness-binding = [pubkey, lk: bstr .size 2624]   ; the witness by its suite-1 key
+```
+
+Fields 7 and 8 are present together or not at all. In a suite-2 log
+every party except a guardian MUST carry them, and every witness of the
+policy MUST carry field 3.
+
+#### 6.3.4 The suite-2 envelope
+
+Suite 1 authenticates the sender of a party-to-party message inside the
+KEM: HPKE mode_auth's AuthEncap mixes the sender's static DH key into the
+shared secret. ML-KEM has no such mode, and the two ways to keep it fail
+here:
+
+- **An X-Wing-style KEM with DH authentication** (mode_auth on the X25519
+  half, base mode on the ML-KEM half) keeps confidentiality hybrid, but
+  the sender's authentication rests on X25519 alone. An adversary who
+  breaks X25519 could then hand a party forged re-share messages,
+  proofs or kit material, and CGGMP21's messages carry no signature of
+  their own to catch it.
+- **A KEM-based authenticated exchange** (each side encapsulates to the
+  other, as in KEMTLS or Noise KK with KEMs) authenticates with ML-KEM
+  too, but needs a round trip per message. Envelopes travel through the
+  sync service's mailboxes and are read when the recipient next looks;
+  there is no round trip to have.
+
+Suite 2 therefore uses **KEM, then sign**: confidentiality from the
+hybrid KEM to the recipient's KK, authentication from the sender's
+composite signature, with each party bound into both.
+
+```
+ctx         = ["symbolon v2 envelope", log-id, from, to, H(KK_to), H(LK_from)]
+(ct, ss)    = HybridKem.Encaps(KK_to)
+k || n      = HKDF-SHA3-256(ikm = ss, salt = ct, info = ctx, 44)
+c           = AES-256-GCM(k, n, plaintext, aad = ctx)
+sig         = Composite.Sign(LK_from, ctx || ct || c, "symbolon v2 envelope")
+
+envelope2   = { 1 => party-id, 2 => party-id, 3 => 2, 4 => bstr .size 1600, 5 => bstr, 6 => bstr .size 4691 }
+                ; from, to, suite, ct, c, sig
+```
+
+The recipient reaches `KK_to` and `LK_from` from its verified log head
+(G5), checks the signature first, then decapsulates and opens. Each
+envelope has a fresh shared secret, so the key and nonce are used once.
+
+- The **sender is bound into the key** through `ctx`. An adversary who
+  strips the signature and signs the same `(ct, c)` as another party
+  changes `ctx`, and the recipient derives another key: the AEAD fails.
+  Signing the ciphertext alone would otherwise let any party claim
+  another's message.
+- The **recipient is bound into the signature**, so an envelope cannot be
+  redirected to a third party as the sender's.
+- **Deniability is lost.** mode_auth is deniable; a signature is not. The
+  recipient can show a third party that the sender sent `(ct, c)`, and by
+  revealing `ss`, what it said. Between one principal's own parties this
+  costs nothing. Envelopes between principals (sharing, Section 19;
+  guardian approvals, Section 13.3) are signed already.
+- **Size.** 1600 + 4691 bytes per envelope instead of 65, next to CGGMP21
+  batches of megabytes; negligible.
+
+Suite 2 uses this envelope wherever suite 1 used HPKE across the sync
+service: party-to-party protocol messages (Section 20.2), offline
+material wrapped to the kit, guardians and the cosigner (Section 10.6;
+there the sender is the dealing party), the enrollment transfer of
+Section 11.1 step 4, folder keys wrapped to a recipient whose log is at
+suite 2 (Section 19), and household alerts (Section 14.4). HPKE that never
+leaves the device (the duress update slot, Section 9.2) stays classical:
+no ciphertext exists for A11 to collect.
+
+#### 6.3.5 Log signatures and witness co-signatures
+
+In a suite-2 log:
+
+- An event's COSE_Sign carries, for each signer, an ES256 signature by its
+  authentication key and a composite signature by its LK, both over the
+  event payload, the composite one with context `"symbolon v2 log event"`.
+  A signer counts towards any rule of Section 8.2 only if both verify.
+- A witness co-signs `["symbolon v2 witness", log-id, seq, digest, time]`
+  with ES256 and with its LK (context `"symbolon v2 witness"`). Only a
+  co-signature with both counts towards the majority of Section 8.3, and
+  the time it contributes is the one it signed.
+
+The second rule fixes a flaw of suite 1 (B-01): the original suite-1
+witness message `["symbolon v1 witness", log-id, seq, digest]` does not
+cover the witness time that travels beside it. Suite-1 logs get the timed
+form of Section 20.3 (Appendix B, B-01).
+
+#### 6.3.6 The migrate event
+
+```cddl
+event-body //= [10, new-suite: 2, bindings: [+ pq-binding], witnesses: [+ witness-binding]]
+```
+
+A `migrate` moves a log from suite 1 to suite 2 once, and never back.
+Its payload has suite 1 (it is the last suite-1 event), and it is valid
+only if:
+
+1. no party is proposed and no event is pending, so that no delayed
+   effect straddles the change;
+2. `bindings` names every party of the current quorum except guardians,
+   each once, with an LK and a KK of the sizes above;
+3. `witnesses` names every witness of the policy, each once, by its
+   suite-1 key, with an LK;
+4. every bound party signs it with ES256 under its authentication key
+   **and** with the composite signature under the LK the event binds for
+   it: the first says the party agrees, the second that it holds the key.
+   The kit signs too: the principal presents it (its words or QR code, as
+   for a recovery), the device derives the kit's keys, signs for it, and
+   forgets the seed. A migrate is therefore never delayed, since every
+   device signs it;
+5. its witness co-signatures follow the suite-2 rule (6.3.5) under the
+   witness LKs it binds, which proves that each witness holds its key.
+
+From the migrate on, the log is at suite 2:
+
+- every later event MUST have suite 2, and a suite-1 event is refused:
+  there is no downgrade, and a second `migrate` is refused (G8);
+- every signature counts only under the suite-2 rule (6.3.5);
+- every party that enters the quorum (`propose-party`, `reshare`, the new
+  parties of `recover`) MUST carry fields 7 and 8, and a `reshare` MUST
+  keep the LK and KK of each party that survives it (a party's suite-2
+  keys change only by removing it and adding it again);
+- a policy MUST give every witness field 3;
+- a kit `recover` MUST carry, beside the revealed key's ES256 signature,
+  a composite signature by the LK of the kit party whose authentication
+  key it is. Field 6 is unchanged by the migrate: the recovery key stays
+  the kit's ES256 key, and the composite signature binds it to the kit's
+  LK;
+- a guardian's approval (Section 13.3) from a guardian whose own log is at
+  suite 2 MUST carry its composite signature too.
+
+A new log MAY start at suite 2: an inception with suite 2 whose parties
+and witnesses carry their suite-2 keys and whose signatures follow 6.3.5.
+
+`symbolon device migrate DIR KIT_SEED` (with the PIN) runs it: the device
+asks every other online party for its keys (`WMigrateAsk`, answered
+`WMigrateKeys`; another device answers with `device migrate-join`),
+derives the kit's from the seed and forgets it, fetches each witness's LK,
+builds the event, and collects every party's two signatures (each party
+checks first that the event is the log's next and binds exactly its own
+keys) and the witnesses' suite-2 co-signatures. After it, every event the
+agent appends carries both signatures of each signer, the cosigner's
+grants carry its composite signature, party-to-party messages travel in
+suite-2 envelopes (a suite-1 envelope from a party with suite-2 keys is
+refused), and the kit's material at the relay is a suite-2 envelope from
+the dealing device to the kit's KK, with the epoch inside.
+
+**Everything sent before the migrate stays exposed to A11.** A migrate
+protects what follows it. Immediately after it, the devices MUST rotate
+the vault keys (Section 18.6) and the chain code for new credentials
+(as after removing a device, Section 11.2), and SHOULD run a proactive
+refresh, so that the keys in use no longer depend on material that crossed
+the sync service under suite 1.
+
+`symbolon device rotate-keys DIR` does the first and the last: a new vault
+key, every standard item sealed again under it (its id derived again from
+the new key), the vault published and the profile sealed with the key,
+then a refresh of the shares with the cosigner, which also wraps the kit's
+material again in suite 2. A new key waits sealed under the DEK until the
+profile holds it, so an interrupted rotation can run again. It runs from a
+quorum with one device (another device would have to receive the new key
+inside the refresh) and refuses protected items, whose keys sit under the
+OPRF (Section 18.10). The chain code is not rotated yet (Section 28, item
+20), nor the duress profile's vault key.
+
+#### 6.3.7 What stays classical, and why
+
+- **Passkeys.** Relying parties verify ES256 and nothing else; a
+  post-quantum passkey needs WebAuthn algorithms that relying parties do
+  not yet accept. Every passkey's public key `P` is known to its relying
+  party, so an adversary with a quantum computer recovers its private key
+  from `P` alone, threshold or not. Suite 2 cannot help: this is the
+  largest residual risk of the design, and it ends only when relying
+  parties accept a post-quantum algorithm.
+- **The threshold ECDSA.** CGGMP21 signs P-256 because passkeys are
+  P-256, and its Paillier encryption and zero-knowledge proofs rest on
+  factoring and discrete logarithms, both broken by Shor's algorithm. Its
+  messages travel inside suite-2 envelopes after a migrate, so a harvested
+  transcript stays sealed; transcripts harvested before the migrate do
+  not, and they include re-share dealings of `x`. That changes little,
+  since `x` follows from `X` anyway, but it is stated.
+- **The threshold OPRF of protected items** (Section 18.10) is over P-256.
+  An adversary who breaks P-256 recovers `k_v` from `K = C_0` and
+  evaluates the OPRF without the cosigner or its limit. `pitem_key` still
+  needs `vault_key` (AES-256-GCM, held only by devices), so the vault stays
+  closed to anyone without a device; what falls is the tier's bar against
+  one unlocked, compromised device (G19), which then opens protected items
+  as fast as standard ones.
+- **Hardware keys.** The DK, the TPM's unlock HMAC keys, PIN sealing and
+  attestation are classical, because the hardware is. They protect secrets
+  on the device and authenticate in real time; neither produces a
+  ciphertext to harvest. The DK keeps signing log events beside the LK.
+- **Cosign requests** (Section 12.3) stay ES256 under the DK or the
+  duress sub-key: they are checked once, in real time, and replay is
+  refused by session identifier. An adversary who can forge one in real
+  time can sign with `X` directly. Application grants (Section 12.5) are
+  signed by the cosigner under both its DK and its LK, because the
+  application checks them later.
+- **TLS to the sync service and witnesses** (Section 20.2) is TLS 1.3 with
+  classical groups until Resid's TLS has the hybrid `X25519MLKEM768`
+  group. TLS carries only metadata the protocol does not rely on, so this
+  exposes traffic metadata, not content.
+- **Continuity tokens** (RSA blind signatures, Section 15), **SSH keys**
+  and **SSH certificates** (Section 16.1) are what their verifiers accept.
 
 ---
 
@@ -517,7 +831,7 @@ did. Two steps follow the upgrade.
 ```cddl
 digest       = bstr .size 32
 pubkey       = COSE_Key                      ; EC2 P-256
-suite        = 1
+suite        = 1 / 2                         ; 2: Section 6.3
 log-id       = digest
 party-id     = digest                        ; H(party's authentication key)
 
@@ -528,6 +842,8 @@ party = {
   4 => pubkey,                               ; HPKE key for share transport
   5 => tstr,                                 ; label
   6 => attestation-ref / null,
+  ? 7 => bstr .size 2624,                    ; suite 2: log key LK (6.3.3)
+  ? 8 => bstr .size 1600,                    ; suite 2: KEM key KK (6.3.3)
 }
 
 quorum = {
@@ -555,9 +871,10 @@ cosigner-policy = {
   1 => uint,                                 ; max signatures per device per hour
   2 => bool,                                 ; reserved (draft 1; kit rule now unconditional, 10.6)
   ? 3 => uint,                               ; max protected-item evaluations per device per hour (18.10.4; default 60)
+  ? 4 => { * tstr => uint },                 ; max application grants per device per hour, by purpose (12.5; default 30)
 }
 
-witness-ref     = { 1 => tstr, 2 => pubkey }
+witness-ref     = { 1 => tstr, 2 => pubkey, ? 3 => bstr .size 2624 }   ; 3: suite 2 (6.3.3)
 attestation-ref = { 1 => tstr, 2 => digest }
 ```
 
@@ -589,7 +906,7 @@ event-body =
   / [6, recover-body]                        ; recover
   / [7, target-seq: uint]                    ; veto
   / [8] / [9]                               ; reserved (draft 1 duress events; never used, A-05)
-  / [10, new-suite: uint]                    ; migrate
+  / [10, 2, [+ pq-binding], [+ witness-binding]]   ; migrate to suite 2 (6.3.6)
   / [11, party-id, hpke-key: pubkey]         ; party-key: a device's new share-transport key
   / [12, target-seq: uint, target: digest]   ; confirm: devices make a pending authority event immediate
 
@@ -603,8 +920,8 @@ recover-body = [
 
 ### 8.2 Signing rules
 
-- `propose-party`, `remove-party`, `set-policy`, `rotate-recovery`,
-  `migrate`: signatures from `policy[1]` distinct devices of the current
+- `propose-party`, `remove-party`, `set-policy`, `rotate-recovery`:
+  signatures from `policy[1]` distinct devices of the current
   quorum. `policy[1]` MUST be at least 2 whenever the quorum holds two or
   more devices. An event signed by fewer devices than that (for example by
   the only device a principal still has) is **delayed**: it takes effect
@@ -683,8 +1000,12 @@ recover-body = [
   change of witnesses from an odd set is a weakening, and delayed.
 - A `set-policy` of a log whose policy names an odd number of witnesses
   MUST name an odd number too (R4-6; Section 20.3).
+- `migrate`: Section 6.3.6 (every party but guardians, under both
+  suites' keys; never delayed).
 - `reshare`: signatures from every party that took part in the re-share
   (Section 11.3), at least `t` of the old quorum.
+- In a log at suite 2, a signature counts towards any of these rules only
+  if its ES256 and composite halves both verify (Section 6.3.5).
 - `recover`: Section 13. `veto`: Section 13.4.
 - `party-key`: a signature by the authentication key (DK) of the party it
   names, which MUST be a device of the current quorum that is not
@@ -734,7 +1055,10 @@ recover-body = [
 Given `L` and events, a verifier MUST check `H(E0) = L`; sequence,
 predecessor digest, suite and signing rule of every event against the
 state in force before it; apply delayed events whose delay has passed
-without a valid `veto` (or at once, on a valid `confirm`, Section 8.2); and output `(L, n, H(En), quorum, policy)`. Any
+without a valid `veto` (or at once, on a valid `confirm`, Section 8.2); and
+output `(L, n, H(En), suite, quorum, policy)`. The suite in force is 1
+until a valid `migrate` and 2 from then on; an event whose suite is not
+the one in force is refused, in either direction (Section 6.3.6). Any
 failure is a refusal; the verifier never repairs a log.
 
 Delays are measured from an event's **witness time**: the median of the
@@ -743,18 +1067,23 @@ least a majority of them. Field 7 is advisory and never used for a delay
 (A-07). Witnesses are counted by distinct key: a policy witnessed before
 the release cutover may name one key twice (Section 20.3), and that key is
 one witness, both towards the majority and in the count it is a majority
-of (R5-3).
+of (R5-3). A delay runs only from a *signed* witness time: in suite 2 every
+co-signature signs its time (Section 6.3.5); in suite 1 a co-signature's
+time is signed when it carries the timed form of Section 20.3, and the
+rules for suite-1 logs that predate it are in Appendix B, B-01.
 
 Signatures and co-signatures are not covered by an event's digest, so
 anyone can add entries to a stored event. A verifier therefore refuses an
 event that carries more signature entries than parties that could sign it
 (the quorum's parties, plus those of the quorum a `reshare` or `recover`
 names, plus one for a kit's recovery key; for `E0`, its quorum's parties
-plus one), or more co-signatures than the policy names witnesses, and it
-tries only the first entry naming each party and the first co-signature
-under each witness key. A party marked removed (`remove-party`, until the
-next `reshare` or `recover`) no longer counts as a signer of an event's
-signing rule, and a party already removed cannot be removed again.
+plus one), in either the ES256 or the composite list, or more
+co-signatures (or composite co-signatures) than the policy names
+witnesses, and it tries only the first entry naming each party and the
+first co-signature under each witness key, in each list. A party marked
+removed (`remove-party`, until the next `reshare` or `recover`) no longer
+counts as a signer of an event's signing rule, and a party already
+removed cannot be removed again.
 
 ### 8.4 Monotonicity
 
@@ -1522,6 +1851,50 @@ second, independently operated party with `t` raised accordingly. A cosigner tha
 reaches `t = 2` in the default quorum; this is the residual risk the
 default accepts, mitigated by running the cosigner on the principal's own
 machine or in an attested enclave, or by raising `t`.
+
+### 12.5 Application grants
+
+An application that keeps its own keys and shares can still take its
+policy from the quorum (Section 22.4). Before one of its parties releases
+something to a device, the application asks Symbolon's cosigner for a
+**grant**: the cosigner applies the checks of Section 12.3 and counts the
+grant against a budget of its own, so that unlocking a journal and
+signing for a relying party never use up each other's limit.
+
+- **The request** is cosign request kind 9, signed by the requesting
+  device's DK, or under duress by its duress sub-key, over
+  `["symbolon v1 cosign app", session_id, purpose, digest, epoch,
+  requester]`. `purpose` is a text of 1 to 64 printable ASCII characters
+  naming the application and the use (`"hythe unlock"`, `"hythe sealed"`);
+  `digest` is 32 bytes the application chose, the hash of its own request,
+  opaque to Symbolon.
+- **The checks** are those of Section 12.3: a device of the current
+  quorum, the current epoch, a fresh session identifier, not the kit or a
+  device named only in a pending `recover`. The budget is cosigner-policy
+  field 4: grants per device per hour for that purpose, 30 when the field
+  or the purpose is absent, and none when it is 0, which turns a purpose
+  off. Signatures (field 1), evaluations (field 3) and each purpose are
+  counted apart.
+- **Duress.** A grant is not an authority request: during a duress window
+  it is answered as a signing request is (Section 14.3), and the grant says
+  whether the duress sub-key asked. An application MUST release under a
+  restricted grant only what its own duress subset holds. Refusals during
+  the window look like transient failures.
+- **The grant** is `["symbolon v1 cosign grant", log-id, epoch,
+  session_id, purpose, digest, requester, restricted, time]`, signed by the
+  cosigner's DK and, in a suite-2 log, also by its LK (context
+  `"symbolon v2 cosign grant"`), with `time` the cosigner's witness time.
+  The application's parties verify it against the cosigner party's keys in
+  a log head they verified, and check that `digest` is that of the request
+  before them and that `time` falls within that request's lifetime. A
+  grant is checked later, by another party, so in suite 2 it carries the
+  composite signature that a cosign request does not need (Section 6.3.7).
+- **Records.** The cosigner records each grant as a session (time,
+  requester, `H(digest)`, purpose) in the log the devices read (Section
+  12.3). Refused requests are not recorded.
+
+The cosigner never receives the application's keys, shares or plaintext,
+or learns what a grant unlocks: `digest` is all it signs.
 
 ---
 
@@ -3021,8 +3394,9 @@ challenges; it holds no password or password verifier.
 ### 20.2 Transport
 
 TLS 1.3. Protocol messages between parties are additionally HPKE
-mode_auth encrypted end to end between the parties' keys; the service
-relays ciphertext.
+mode_auth encrypted end to end between the parties' keys (in a suite-2
+log, the suite-2 envelope of Section 6.3.4); the service relays
+ciphertext.
 
 The agent's configuration names one trust anchor (a CA certificate) for
 the service and the policy's witnesses; with it, every call to them is
@@ -3144,7 +3518,19 @@ whose digest is the log id, signed by every party of its quorum. So only
 the holders of a log's keys can take its next sequence, and a device's
 veto of a pending recovery is co-signable until the delay has run by the
 witness's clock. The relay likewise stores an event only as the verified
-next event of the log it holds. Agents and the cosigner MUST require a
+next event of the log it holds.
+
+Each co-signature is made in three forms at one time, under the same
+once-per-`(log-id, seq)` rule: over `["symbolon v1 witness", log-id, seq,
+digest]` as before, over the timed form `["symbolon v1 witness timed",
+log-id, seq, digest, time]` (B-01), and over `["symbolon v2 witness",
+log-id, seq, digest, time]` (Section 6.3.5) with ES256 and with the
+witness's LK. `POST /cosign` answers `[time, signature]` as before; `POST
+/cosign-x`, the same request, answers `[time, signature, timed signature,
+suite-2 signature, composite signature]`; a client that gets 404 there
+asks `/cosign`. A suite-1 log's co-signature carries the first two; a
+suite-2 log's (and the migrate's) the suite-2 pair. The witness gives its
+LK at `GET /pq`, derived from its signing key. Agents and the cosigner MUST require a
 majority of the policy's witnesses on `recover`, delayed and `reshare`
 events and on heads they release material against, and SHOULD require
 them on all heads. A policy MUST name at least three witnesses run by
@@ -3731,7 +4117,201 @@ provider's credential, never a private key.
 ### 22.4 Applications
 
 Local socket readable only by the principal's user, peer authenticated by
-process credentials; the agent shows which executable asks.
+process credentials; the agent shows which executable asks. An
+application that keeps its own keys (Hythe, the principal's journal, is
+the first) uses the socket to take its control plane from the quorum:
+who the parties are, when they change, what recovery is under way,
+whether the current unlock is under duress, and a cosigner grant before it
+releases one of its own shares. It never receives a Symbolon secret, and
+Symbolon never carries the application's keys or shares (22.4.4).
+
+#### 22.4.1 The socket and who asks
+
+`symbolon app serve DIR [SOCKET]` serves the socket, by default
+`$XDG_RUNTIME_DIR/symbolon/app.sock`, in a directory only the user can
+reach (the agent refuses to listen otherwise). It reads a PIN line on
+standard input: a PIN unlocks the device for the session (Section 9.1),
+an empty line serves it locked, with the unlock-dependent methods
+answering `locked`. The session ends, and every secret is wiped, on the
+lock rules of Section 9.3, at the latest after the auto-lock interval
+without a request.
+
+For each connection the agent:
+
+1. reads the peer's pid and uid from the socket (`SO_PEERCRED`) and
+   refuses another user;
+2. identifies the executable by the SHA-256 of `/proc/PID/exe`, the file
+   the kernel runs, never by a name or path the process gives;
+3. looks it up in the principal's allow list. An entry, made with
+   `symbolon app allow DIR NAME EXECUTABLE GRANT... [--name-only]` (with
+   the real PIN; the duress PIN is refused as a wrong one is), holds a
+   name, the path, the file's SHA-256 and the grants: `log`, `duress`,
+   `grant:PURPOSE`. An executable not on the list, or asking beyond its
+   grants, is refused (status 1);
+4. shows who asked: each request is written, with the name, pid, path and
+   method, to the agent's audit file `DIR/app-audit` and its standard
+   error, which the Symbolon app shows.
+
+An update of the application changes its digest, and the principal allows
+it again. Identity by path would accept a replaced binary.
+
+**Application keys.** An application that keeps secrets can prove who it
+is instead: it holds an Ed25519 key, sealed with its own secrets, and the
+principal allows it with `symbolon app allow ... --key PUBKEY`. On each
+connection it asks for a challenge (`{1: "challenge"}`, answered with 32
+fresh bytes) and sends its request with field 4, `{1: public key, 2:
+signature}` over `["symbolon v1 app proof", challenge]` followed by the
+request without its proof. A request with a proof is matched only by that
+key, and one whose proof does not verify is refused; an entry with a key is
+never matched by process name. This is a real-time check on one machine,
+so a classical signature is enough: nothing an adversary records helps it
+later. The key is as strong as the application's keeping of it: Hythe
+keeps its app key in its sealed store, which a process of the same user
+cannot read while Hythe is not dumpable and its store is locked.
+
+**Hidden executables.** The kernel hides `/proc/PID/exe` from processes of
+the same user when the peer is not dumpable, and a program that keeps
+secrets makes itself so: every Resid program in secret mode does, Hythe
+included, so that no process of the user can trace it or read its memory.
+The agent then cannot read what the peer runs. It matches such a peer only
+against an entry the principal allowed with `--name-only`, by the process
+name (`/proc/PID/comm`, the executable's file name), and the audit line
+says "by process name only". A process name is whatever the process sets,
+so without a key, for these applications the allow list records consent
+and nothing more; the grants it gives are the ones the principal chose for
+that name. An application key (above) removes that limit, as would the
+platform: a Linux security module label (`SO_PEERSEC`) where one confines
+the application, or, on Android, the calling package and its signing
+certificate (Section 28, item 19).
+
+On Android the agent service checks the calling app's package and signing
+certificate, as for SSH (Section 16.1.1), in place of the digest.
+
+On Linux any program running as the same user can trace an allowed
+application or edit the allow list. The list records the principal's
+consent; it is not a boundary against malware running as the user (A4),
+which the threat model leaves to the quorum (Section 3.3).
+
+#### 22.4.2 Messages
+
+A frame is a 4-byte big-endian length and one deterministic CBOR map of
+at most 1 MiB. A connection carries one request and its response, except
+`subscribe`, whose connection stays open for its events.
+
+```cddl
+app-request  = { 1 => tstr, 2 => uint, ? 3 => { * uint => any } }   ; method, request id, arguments
+app-response = { 2 => uint, 4 => app-status, ? 5 => any }           ; request id, status, result
+app-event    = { 2 => 0, 6 => tstr, 5 => any }                      ; a subscription's event and its body
+app-status   = 0     ; ok
+             / 1     ; refused: executable or grant not allowed
+             / 2     ; locked: this method needs the unlock
+             / 3     ; unavailable: the log does not verify now, or the cosigner did not answer
+             / 4     ; unknown method or malformed arguments
+
+head-info = {
+  1 => log-id,
+  2 => uint,                                 ; sequence of the head
+  3 => digest,                               ; H(head event)
+  4 => suite,
+  5 => uint,                                 ; epoch
+  6 => uint,                                 ; t
+  7 => digest,                               ; the epoch's transcript digest (quorum field 5)
+  8 => [+ party-info],
+  9 => uint,                                 ; the witness time of the head event
+  10 => [* pending-info],
+  11 => uint,                                ; consecutive vetoes of recoveries (2 or more: contested, 13.4)
+}
+
+party-info = {
+  1 => party-id,
+  2 => uint,                                 ; kind, as Section 7
+  3 => tstr,                                 ; label
+  4 => bstr .size 65,                        ; authentication key, SEC1
+  ? 5 => bstr .size 2624,                    ; LK (suite 2)
+  ? 6 => bstr .size 1600,                    ; KK (suite 2)
+}
+
+pending-info = {
+  1 => uint,                                 ; sequence of the delayed event
+  2 => uint,                                 ; its body tag (Section 8.1): 6 recover, otherwise a delayed authority event
+  3 => uint,                                 ; witness time at which it takes effect without a veto
+}
+
+recovery-event = {
+  1 => uint,                                 ; sequence of the delayed event
+  2 => uint,                                 ; its body tag
+  3 => "pending" / "vetoed" / "effective",
+  4 => uint,                                 ; witness time at which it takes effect
+  5 => bool,                                 ; contested
+}
+```
+
+#### 22.4.3 Methods
+
+| Method | Arguments | Grant | Needs unlock | Result |
+|---|---|---|---|---|
+| `hello` | | none | no | `{1: 1 (API version), 2: name, 3: [* grant]}` |
+| `log_head` | | `log` | no | `head-info` |
+| `subscribe` | `{1: [+ "epoch" / "recovery"]}` | `log` | no | `head-info`, then events |
+| `recovery_status` | | `log` | no | `[* pending-info]` |
+| `duress_state` | | `duress` | yes | `{1: bool}`: restricted |
+| `cosign_grant` | `{1: purpose, 2: bstr .size 32}` | `grant:PURPOSE` | yes | the grant (Section 12.5): `{1: signed bytes, 2: ES256 signature, 3: composite signature or empty, 4: restricted, 5: time, 6: session id}` |
+
+- **`log_head`** is the agent's latest verified head (Section 8.3): the
+  agent verifies the log at least every 60 seconds and at least four
+  times per recovery delay (as Section 13.4 asks of devices), and answers
+  `unavailable` once its head is two intervals old. A head behind the one
+  it holds, or another at the same sequence, is not taken (Section 8.4). An application MUST
+  treat a lower sequence or a lower suite than one it saw as an attack and
+  stop, as the agent does (Section 8.4).
+- **`subscribe`** sends the current head, then an `epoch` event (a
+  `head-info`) whenever the epoch or its transcript digest changes (a
+  re-share, or a recovery taking effect), and a `recovery` event
+  (`recovery-event`) whenever a `recover` or delayed authority event
+  appears, is vetoed, or takes effect, each from a verified head only; one
+  filed and vetoed between two checks is reported pending, then vetoed.
+  On subscribing, each event pending at the head is reported pending. The
+  agent never forwards what the sync service claims.
+- **`duress_state`** says whether the current unlock is the duress profile
+  (`restricted`), and nothing else: not which of Symbolon's credentials or
+  items the subset holds, not when the window opened, not the contacts.
+  An application needs only that bit: under it, it opens its own duress
+  subset (for Hythe, the `AUK_d` keyring) and refuses lasting changes the
+  way Section 14.3 does, with refusals that look like transient failures.
+  It MUST NOT display the bit. The answer has the same size and timing in
+  both profiles.
+- **`cosign_grant`** asks the cosigner for a grant (Section 12.5) for the
+  application's own request digest, signed by this device's DK, or by the
+  duress sub-key under the duress profile. The agent checks the grant
+  under the cosigner's keys, and that its restricted bit is this unlock's,
+  before it hands it on. A refused or unanswered request is
+  `unavailable`, whatever the cause, as in Section 14.3.
+
+#### 22.4.4 What an application holds
+
+The application keeps its own keys and shares and moves them over its own
+post-quantum channel, encapsulated to keys reached from `head-info`: a
+party's KK (suite 2), or a key the application bound in its own log under
+the party's LK. Symbolon never carries them, and in particular never
+inside a suite-1 HPKE envelope, which A11 could open later.
+
+It never receives the PIN, a share of `x`, the chain code, the vault
+keys, a credential, a relying party, the duress subset or the cosigner's
+records.
+
+**Hythe (informative).** Hythe's ARCHITECTURE section 6.1 maps onto this
+API as follows. Its quorum parties are `head-info`'s parties, and its
+re-share binds `head-info` field 7 under its own hybrid device keys. An
+`epoch` event starts a Hythe re-share of its account key to the new
+parties at the new `t`, a `recovery` event drives its own recovery
+handling, and `duress_state` picks `AUK` or `AUK_d`. To unlock, a Hythe
+device builds its share request `R`, asks `cosign_grant("hythe unlock",
+H(R))`, and sends `R` with the grant to its parties; the party that stands
+for the cosigner (Hythe's own service beside Symbolon's cosigner, holding
+Hythe's share for that party) releases only against a valid grant, and
+only the `AUK_d` share against a restricted one. Hythe's share for the kit
+is encapsulated to the kit's KK, which the kit seed derives (Section
+6.3.2), so a kit recovery opens Symbolon and Hythe together.
 
 ### 22.5 Browser extension
 
@@ -4021,6 +4601,14 @@ check, and MUST be fuzzed on every message parser.
 | Capability sets in provenance records, per entry point, verifiable remotely | Section 17.4 |
 | A GUI library (PLAN-gui: not started; the app is Flutter over the agent) | Section 22.2 |
 | Targets beyond Linux and Android | platform coverage |
+| The hybrid `X25519MLKEM768` group in TLS 1.3 | Section 6.3.7 (TLS to the sync service) |
+| ML-DSA and ML-KEM in a TPM, StrongBox or Secure Enclave (no hardware has them) | Section 6.3.2 |
+
+Present for suite 2 (Section 6.3): ML-KEM-1024 (`lib/mlkem.resid`),
+ML-DSA-87 (`lib/mldsa.resid`), HMAC and HKDF over SHA3-256
+(`lib/sha3kdf.resid`) and the category-5 hybrids, the QSF/X-Wing KEM over
+ML-KEM-1024 and X25519 and the composite ML-DSA-87 + Ed25519 signature
+(`lib/pqhybrid.resid`), on Resid master since 2026-11.
 
 Present: threshold ECDSA (CGGMP21 key generation, refresh, re-share,
 presigning, signing with the blind tweak and identifiable abort, in
@@ -4069,6 +4657,8 @@ quotes, the attestation verifier, provenance records, and the `display`,
 | G5 | Log-reached keys; witnesses or fingerprints; `RecipientKey` | 8, 19, 23.2 |
 | G6-G8 | Vault head, per-field keys, fixed suite | 18, 6 |
 | G19 | Threshold OPRF per protected item; cosigner limit and log | 18.10 |
+| G20 | Suite 2: composite log and witness signatures, KEM-then-sign envelopes, migrate without downgrade | 6.3 |
+| G21 | Executable digest and allow list; one restricted bit; grants by purpose | 22.4, 12.5 |
 | G9 | No party holds `x`; guardian shares opt-in | 10, 13 |
 | G10 | Delay and veto | 13.4 |
 | G11 | Duress profile and containment | 14 |
@@ -4123,6 +4713,31 @@ it are verified; this table is not a claim of security.
   assumption in the random-oracle model (2HashTDH). Its joint Feldman key
   generation can bias the distribution of `K`; that this does not matter
   for an OPRF key is argued, not proven (C-05).
+- Passkeys are ES256 and their public keys are known to relying parties:
+  a quantum adversary recovers each passkey's private key from its
+  relying party's records, whatever the quorum. Suite 2 protects the
+  control plane and the transport, not the passkeys (6.3.7).
+- CGGMP21 (Paillier, P-256) and the threshold OPRF (P-256) stay
+  classical. After a migrate their messages are sealed by suite-2
+  envelopes, but a quantum adversary who breaks P-256 recovers `k_v` from
+  `C_0` and opens protected items with one compromised device (6.3.7).
+- Everything that crossed the sync service under suite 1 before a
+  migrate stays open to a harvesting adversary (A11): shares of past
+  epochs, the chain code, vault keys in enrollment transfers, kit
+  material. Rotation after the migrate (6.3.6) limits what that exposes
+  to past data.
+- Suite 2's LK and KK seeds are software keys on every device; the DK in
+  hardware still co-signs log events, but the KK that opens envelopes has
+  no hardware protection beyond the sealed profile.
+- A suite-1 log whose witnesses do not yet sign the timed form keeps
+  B-01 until its first timed event or the dated point of Appendix B,
+  whichever comes first: until then a sync service can move an untimed
+  recovery's start back to its predecessor's witness time.
+- An allowed application is trusted with the restricted bit and with
+  grants for its purposes; on Linux the allow list does not stop malware
+  running as the user, and an application that hardens itself (Hythe) is
+  known by its process name only unless it holds an application key
+  (22.4.1, B-11).
 - A filled password is a replayable secret. The page or app that receives
   it can keep it, and malware with accessibility access can read filled
   fields. 22.5 to 22.7 decide who receives a value and whether the
@@ -4539,6 +5154,21 @@ compromise rules under which the lemma must hold.
 14. Whether the cosigner's limit on protected openings (18.10.4) should
     rise with a second device's approval, so that a large legitimate export
     is not throttled.
+15. Post-quantum passkeys: WebAuthn algorithm identifiers for ML-DSA (or a
+    composite) that relying parties accept, and a threshold ML-DSA, which
+    does not yet exist in a form Section 6.2's requirements allow.
+16. A post-quantum threshold OPRF for protected items (18.10), or a
+    second, lattice-based factor beside it.
+17. Choosing the dated point of B-01 (Appendix B) with the operators of
+    independent witnesses, and publishing it before it passes.
+18. Suite-2 keys in hardware once secure elements run ML-DSA and ML-KEM.
+19. Platform identities for applications beside application keys
+    (22.4.1): an LSM label (`SO_PEERSEC`), or a launcher the agent trusts
+    that hands the application a connected socket.
+20. Rotating the chain code after a migrate (6.3.6, 11.2): credentials
+    made under the old chain code keep its tweaks, so a rotation needs a
+    chain-code generation per credential; until then the chain code is
+    not rotated, only the vault key and the shares.
 
 ---
 
@@ -5060,3 +5690,64 @@ unlocked device meets `t = 2`; threshold-ECDSA implementation risk;
 timing correlation by a colluding cosigner and relying party; recipes as
 a supply chain; inferable duress.
 
+
+## Appendix B. Red-team note on suite 2 and the application API
+
+Adversarial review of Sections 6.3, 12.5 and 22.4, 2026-11-29, written
+with the first implementation. Severities as in Appendix A.
+
+| ID | Sev. | Finding | Fix |
+|---|---|---|---|
+| B-01 | High | Found while specifying witness co-signatures: the suite-1 witness message `["symbolon v1 witness", log-id, seq, digest]` does not cover the witness time sent beside it, so whoever relays co-signatures (A1) can rewrite an event's witness time. Set a `recover`'s time back to its predecessor's and its delay has already run; the cosigner's release check (13.4) reads the same times. This undoes A-07 for suite-1 logs. | Suite 2 signs the time (6.3.5). Suite 1 gains a timed witness signature beside the old one (20.3) and a delay that runs from signed time only, adopted as below. |
+| B-02 | High | Encrypt-then-sign lets anyone strip the signature from `(ct, c)` and sign it as themselves, so a party could claim another's dealing. | The sender's party id and LK digest are in the KDF info and the AAD (6.3.4); a re-signed envelope does not open. |
+| B-03 | High | A migrate that left the kit classical would let a P-256 breaker reveal the kit's ES256 recovery key (its public key is in the quorum) and file a `recover` under suite 2. | The kit is bound at the migrate and signs it; a suite-2 kit `recover` needs the kit party's composite signature too (6.3.6). |
+| B-04 | High | Downgrade by truncation: a sync service serves the log as it stood before the migrate. | A lower sequence is a rollback to every agent that saw the head (8.4); an application MUST stop on a lower suite (22.4.3); a new device's first head is the enrolling device's (A-14). A party that has seen nothing since before the migrate sees a freeze, which 20.4 warns of; it cannot be shown a forged suite-1 continuation, which needs signatures of the current quorum. |
+| B-05 | Medium | Key substitution at the migrate: one device binds its own LK for the cosigner, then reads the cosigner's envelopes. | Each binding needs both the bound party's ES256 signature and its composite signature under the bound LK (6.3.6, item 4). |
+| B-06 | Medium | A migrate while a `recover` is pending would, when the recovery took effect, put parties without suite-2 keys into a suite-2 quorum; a reshare could also swap a surviving party's LK silently. | A migrate is refused while anything is pending or proposed; a reshare keeps survivors' LK and KK; every entering party carries both (6.3.6). |
+| B-07 | Medium | The duress profile could hold the LK and KK seeds, and with them sign log events or read what is sealed to the device's KK. | The seeds derive from the DEK, which only the real profile holds (6.3.2); the duress profile has no suite-2 keys and speaks HPKE under its own transport key (D-4), and log events need the DK's ES256 signature too, whose TPM policy is the real PIN's (9.1). Residual: a duress session is classical, and the relay can tell it from a real one. |
+| B-08 | Medium | The restricted bit, once given to an application, can leak: shown on screen, logged, or answered with a different size or timing. | One bit, the same frame in both profiles, only to allowed executables with the `duress` grant; an application MUST NOT display it and refuses as 14.3 does (22.4.3). Residual: an application that does not follow this exposes the principal, which is why it needs the principal's allow. |
+| B-09 | Medium | A grant could be replayed for another request, or used by a party long after. | It binds the application's own request digest, the requester, the epoch and the cosigner's witness time; the application's party checks the digest and the request's lifetime (12.5). Session identifiers are single-use at the cosigner. |
+| B-10 | Medium | One application asks for another's purpose and spends its budget, or a compromised application on an unlocked device asks for grants at the limit. | Purposes are granted per executable (`grant:PURPOSE`, 22.4.1) and counted per device and purpose (12.5). Residual: a compromised allowed application gets grants up to its budget, as a compromised device gets signatures up to field 1. |
+| B-11 | Medium | Found while testing: a process that is not dumpable hides `/proc/PID/exe` from its own user, and every Resid program in secret mode is one, Hythe included. The digest check cannot see such an application; identity by path would accept a replaced binary, and by name, any program that names itself so. | An application key proved for each connection's challenge (`--key`, 22.4.1); the digest of `/proc/PID/exe` where the kernel shows it; for a hidden application without a key, only an entry the principal allowed `--name-only`, said so in the audit. Residual: an application key is as safe as the application keeps it; a name-only entry stays a name. |
+| B-14 | Medium | A proof replayed from another connection, or a key-holding application answered by name when its key is missing. | Each challenge is fresh per connection and signed over with the request; a keyed entry is matched only by its key; a proof that does not verify is refused rather than ignored (22.4.1). |
+| B-15 | Medium | A party could bind another's suite-2 key in a migrate, or a relay could swap a witness's LK at `GET /pq`. | Each party checks that the migrate binds exactly its own keys before it signs (6.3.6); a witness LK counts only with that witness's ES256 and composite co-signatures under it. |
+| B-12 | Low | Suite-2 envelopes are not deniable. | Stated (6.3.4); between one principal's parties it costs nothing. |
+| B-13 | Low | `log_head` gives an allowed application the log id and every party's public keys. | Public by design (any holder of the log id can fetch the log); still behind the `log` grant. |
+
+**B-01 for suite-1 logs: compatibility.** Existing logs hold events
+whose co-signatures have only the old, untimed form, and they must go on
+verifying. The fix is adopted in three steps, none of which needs a
+migrate:
+
+1. *Both forms.* From release 0.14 witnesses sign both forms (20.3) and
+   relays store both. Verifiers count a co-signature towards the majority
+   by its old form, as before, so every existing log still verifies. An
+   event's time is *signed* when a majority of the policy's witnesses gave
+   a valid timed signature; the median is then taken over signed times
+   only, and a time not signed by its witness is never used.
+2. *Ratchet.* The first event of a log whose time is signed makes the log
+   *timed*: from then on every event's time must be signed, or the event is
+   refused. A relay that strips timed signatures cannot take a log back.
+3. *Dated point.* Until the dated point, witness time 1803859200
+   (2027-03-01T00:00Z), delayed events (`recover`, or an authority event
+   signed by too few devices) take effect as they always did, at the
+   witness time of the event that follows them or at the verifier's `now`,
+   so that a log's later events are checked against their effect; in a
+   timed log those times are signed (step 2). From the dated point on, a
+   delayed event takes effect only at a signed time and only if its own
+   time was signed: one filed before its witnesses signed timed
+   co-signatures never takes effect after that point and must be filed
+   again with witnesses that sign the timed form. A veto of it still
+   works.
+
+So the window of B-01 closes for a log as soon as its first event is
+co-signed in the timed form, and for every log at the dated point; an
+attacker who backdates an untimed `recover` gains nothing after it. The
+verifier's `now` is always a signed witness time (the nonce query of
+13.4), so step 3 cannot be argued with a forged clock. Suite-2 logs are
+timed from their migrate on.
+
+Not changed, accepted as residual (24.2, 6.3.7): passkeys, CGGMP21 and the
+threshold OPRF stay classical; material sent before a migrate stays
+exposed; LK and KK seeds live in software; B-01 for untimed suite-1 logs
+until their first timed event or the dated point.

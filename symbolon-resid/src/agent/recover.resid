@@ -16,6 +16,7 @@ import "../net/proto.resid";
 import "../net/services.resid";
 import "state.resid";
 import "common.resid";
+import "pqkeys.resid";
 import "session.resid";
 import "device.resid";
 import "fidokey.resid";
@@ -30,6 +31,7 @@ import "duresscli.resid";
 import "kvagent.resid";
 import "kitpass.resid";
 import "pendtext.resid";
+import "offline2.resid";
 import "../vault/kvshare.resid";
 import "word.resid";
 import "crypto.resid";
@@ -48,35 +50,48 @@ pub Int device_recover(Str dir, Str kit_text, Str log_hex) {
     if (l.len() != 32) { return dfail("a 32-byte log id"); }
     return match oc {
         None => dfail("run `symbolon device new` first"),
-        Some(c) => recover_kit(dir, c, read_kit(kit_text), l)
+        Some(c) => recover_kit(dir, c, read_kit_both(kit_text), l)
     };
 }
 
 @requires(filesystem, network, device, declassify, clock)
-Int recover_kit(Str dir, DeviceConfig c, Result(KitKeys, Str) rk, List(Int) l) {
+Int recover_kit(Str dir, DeviceConfig c, Result(KitBoth, Str) rk, List(Int) l) {
     return match rk {
         Err(m) => dfail(m),
-        Ok(kit) => recover_new_pass(dir, c, kit, l, read_new_kit_pass())
+        Ok(kb) => recover_new_pass(dir, c, kb, l, read_new_kit_pass())
+    };
+}
+
+// A kit's keys and its seed (the suite-2 keys derive from it, SPEC 6.3.2),
+// read as read_kit reads them.
+pub type KitBoth = { KitKeys keys; List(Int) seed; };
+
+@requires(declassify)
+pub Result(KitBoth, Str) read_kit_both(Str text) {
+    Result(List(Int), Str) r = read_kit_seed(text);
+    return match r {
+        Err(m) => Err(m),
+        Ok(seed) => match kit_keys(seed) { None => Err("that is not a recovery kit"), Some(k) => Ok(KitBoth {.keys = k, .seed = seed}) }
     };
 }
 
 @requires(filesystem, network, device, declassify, clock)
-Int recover_new_pass(Str dir, DeviceConfig c, KitKeys kit, List(Int) l, NewKitPass np) {
+Int recover_new_pass(Str dir, DeviceConfig c, KitBoth kb, List(Int) l, NewKitPass np) {
     if (!np.ok) { return dfail(kit_pass_mismatch()); }
-    return recover_with(dir, c, kit, l, np.pass);
+    return recover_with(dir, c, kb, l, np.pass);
 }
 
 @requires(filesystem, network, device, declassify, clock)
-Int recover_with(Str dir, DeviceConfig c0, KitKeys kit, List(Int) l, Str new_pass) {
+Int recover_with(Str dir, DeviceConfig c0, KitBoth kb, List(Int) l, Str new_pass) {
     Result(VerifiedHead, SymbolonError) rv = verified_log(relay_ep(c0), l);
     return match rv {
         Err(e) => dfail(err_text(e)),
-        Ok(vh) => recover_event(dir, with_log(c0, eps_of(vh.head.policy.witnesses, 0, []), l, c0.mbox_next, []), kit, vh, new_pass)
+        Ok(vh) => recover_event(dir, with_log(c0, eps_of(vh.head.policy.witnesses, 0, []), l, c0.mbox_next, []), kb.keys, vh, new_pass, kb.seed)
     };
 }
 
 @requires(filesystem, network, device, declassify, clock)
-Int recover_event(Str dir, DeviceConfig c, KitKeys kit, VerifiedHead vh, Str new_pass) {
+Int recover_event(Str dir, DeviceConfig c, KitKeys kit, VerifiedHead vh, Str new_pass, List(Int) seed) {
     Quorum q = vh.head.quorum;
     Party cos = cosigner_of(q.parties, 0) else { none_party() };
     List(Int) new_seed = random_bytes(32);
@@ -85,13 +100,21 @@ Int recover_event(Str dir, DeviceConfig c, KitKeys kit, VerifiedHead vh, Str new
     if (str_len(new_pass) > 0) { println("device: sealing the new kit under its passphrase (Argon2id; this takes a while)..."); }
     List(Int) sheet = new_kit_sheet(new_seed, new_pass);
     if (sheet.len() == 0) { return dfail("cannot seal the new kit"); }
-    Party me = Party {.id = c.party, .kind = party_kind_device(), .auth_key = c.dk_pub, .hpke_key = c.hpke_pub, .label = "recovered device", .attestation = NoAttestation};
-    Party nkp = Party {.id = recovery_key_digest(nk.sign_pub), .kind = party_kind_kit(), .auth_key = nk.sign_pub, .hpke_key = nk.hpke_pub, .label = "recovery kit", .attestation = NoAttestation};
+    // In a suite-2 log every new party carries its suite-2 keys, and the
+    // kit signs with its LK too (SPEC 6.3.6, B-03).
+    Bool two = vh.suite >= 2;
+    PqKeys nkq = if (two) { kit_pq(new_seed) } else { no_pq() };
+    Party me = Party {.id = c.party, .kind = party_kind_device(), .auth_key = c.dk_pub, .hpke_key = c.hpke_pub, .label = "recovered device", .attestation = NoAttestation,
+                      .sig2_key = if (two) { c.sig2_pub } else { [] }, .kem2_key = if (two) { c.kem2_pub } else { [] }};
+    Party nkp = Party {.id = recovery_key_digest(nk.sign_pub), .kind = party_kind_kit(), .auth_key = nk.sign_pub, .hpke_key = nk.hpke_pub, .label = "recovery kit", .attestation = NoAttestation,
+                       .sig2_key = nkq.lk, .kem2_key = nkq.kk};
     List(Party) np = if (cos.id.len() > 0) { [me, nkp, cos] } else { [me, nkp] };
-    Result(SignedEvent, SymbolonError) re = recover_by_kit(vh.head, kit, np, [recovery_key_digest(nk.sign_pub)], (UInt(64))clock_now_seconds());
+    if (two && me.sig2_key.len() == 0) { return dfail("this device has no suite-2 keys (made before suite 2: make it again with `device new`)"); }
+    Result(SignedEvent, SymbolonError) re = recover_by_kit_s(vh.head, kit, np, [recovery_key_digest(nk.sign_pub)], (UInt(64))clock_now_seconds(), suite_of(vh));
+    List(EventSig) ks2 = match re { Err(_) => [], Ok(se) => if (two) { [EventSig {.signer = recovery_key_digest(kit.sign_pub), .sig = sign_event2(kit_pq(seed), se.encoded)}] } else { [] } };
     return match re {
         Err(e) => dfail(err_text(e)),
-        Ok(se) => match publish_event(c, se.payload, se.encoded, se.sigs) {
+        Ok(se) => match publish_signed(c, vh.head.policy.witnesses, se.payload, se.encoded, se.sigs, ks2) {
             Err(m) => dfail("recover: " + m),
             Ok(vh2) => recover_posted(dir, c, vh2, sheet)
         }
@@ -147,20 +170,20 @@ Int veto_target(Str dir, DeviceConfig c, Unlocked u, LogView v, UInt(64) target,
     VerifiedHead vh = v.vh;
     List(SignedEvent) es = v.events;
     EventPayload p = EventPayload {.log_id = Some(vh.head.log_id), .sequence = vh.head.sequence + 1, .predecessor_digest = Some(vh.head.digest),
-                                   .suite = 1, .body = VetoBody(target), .next_recovery_key_digests = field6_in_force(es, vh.pending, es.len() - 1), .advisory_time = (UInt(64))0};
+                                   .suite = suite_of(vh), .body = VetoBody(target), .next_recovery_key_digests = field6_in_force(es, vh.pending, es.len() - 1), .advisory_time = (UInt(64))0};
     List(Int) enc = payload_cbor(p) else { [] };
     Result(List(Int), Str) s = dk_sign(c, u.real, u.st, enc);
     return match s {
         Err(m) => dfail(m),
-        Ok(sig) => veto_publish(dir, c, u, vh.head.quorum.parties, es, p, enc, [EventSig {.signer = c.party, .sig = sig}], target)
+        Ok(sig) => veto_publish(dir, c, u, vh.head.quorum.parties, es, p, enc, [EventSig {.signer = c.party, .sig = sig}], my_sig2(c, u, p, enc), target)
     };
 }
 
 @requires(filesystem, network, device, declassify, clock, environment)
-Int veto_publish(Str dir, DeviceConfig c, Unlocked u, List(Party) ps, List(SignedEvent) before, EventPayload p, List(Int) enc, List(EventSig) sigs, UInt(64) target) {
-    Bool told = veto_to_cosigner(dir, c, u, ps, cbor_of_event(StoredEvent {.encoded = enc, .sigs = sigs, .cosigs = []}));
+Int veto_publish(Str dir, DeviceConfig c, Unlocked u, List(Party) ps, List(SignedEvent) before, EventPayload p, List(Int) enc, List(EventSig) sigs, List(EventSig) sigs2, UInt(64) target) {
+    Bool told = veto_to_cosigner(dir, c, u, ps, cbor_of_event(StoredEvent {.encoded = enc, .sigs = sigs, .cosigs = [], .sigs2 = sigs2, .cosigs2 = []}));
     if (!told) { eprintln("veto: could not leave the veto in the cosigner's mailbox"); }
-    return match publish_own(c, before, p, enc, sigs) {
+    return match publish_own(c, before, p, enc, sigs, sigs2) {
         Err(m) => dfail("veto: " + m + veto_left(told)),
         Ok(vh2) => veto_done(target, vh2)
     };
@@ -180,8 +203,8 @@ Str veto_left(Bool told) {
 Bool veto_to_cosigner(Str dir, DeviceConfig c, Unlocked u, List(Party) ps, List(Int) veto) {
     Party cos = cosigner_of(ps, 0) else { none_party() };
     if (cos.id.len() == 0) { return false; }
-    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk};
-    Remote cr = Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key};
+    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
+    Remote cr = Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key};
     return send_to(mail_ep(dir, c, u), me, cr, WVeto(veto));
 }
 
@@ -199,7 +222,7 @@ pub Int device_kit_escape(Str dir, Str seed_hex) {
         None => dfail("not set up"),
         Some(c) => match ok {
             None => dfail("that is not a kit seed"),
-            Some(kit) => kit_escape_with(dir, c, kit)
+            Some(kit) => kit_escape_with(dir, c, kit, kit_pq(cose_hex_decode(seed_hex)))
         }
     };
 }
@@ -208,16 +231,16 @@ pub Int device_kit_escape(Str dir, Str seed_hex) {
 // a veto (R5-1): the escape is what a relay that is gone or works with
 // whoever holds the kit must not hold back.
 @requires(filesystem, network, device, declassify, clock)
-Int kit_escape_with(Str dir, DeviceConfig c, KitKeys kit) {
+Int kit_escape_with(Str dir, DeviceConfig c, KitKeys kit, PqKeys kpq) {
     Result(WitnessedView, SymbolonError) rv = log_seen_any(dir, relay_ep(c), c.log_id, "");
     return match rv {
         Err(e) => dfail(err_text(e)),
-        Ok(s) => kit_escape_at(c, kit, s.view)
+        Ok(s) => kit_escape_at(c, kit, kpq, s.view)
     };
 }
 
 @requires(filesystem, network, device, declassify, clock)
-Int kit_escape_at(DeviceConfig c, KitKeys kit, LogView v) {
+Int kit_escape_at(DeviceConfig c, KitKeys kit, PqKeys kpq, LogView v) {
     VerifiedHead vh = v.vh;
     Policy p0 = vh.head.policy;
     if (p0.sequencer.len() == 0) { println("the log's policy names no sequencing relay"); return 0; }
@@ -228,7 +251,9 @@ Int kit_escape_at(DeviceConfig c, KitKeys kit, LogView v) {
     EventPayload p = next_event(vh, SetPolicyBody(np), field6_in_force(es, vh.pending, es.len() - 1));
     List(Int) enc = payload_cbor(p) else { [] };
     if (enc.len() == 0) { return dfail("the policy does not encode"); }
-    return match publish_own(c, es, p, enc, [event_sig(recovery_key_digest(kit.sign_pub), kit.sign_priv, enc)]) {
+    // In a suite-2 log the kit signs with its LK too (SPEC 6.3.5).
+    List(EventSig) s2 = if (p.suite >= 2) { [EventSig {.signer = recovery_key_digest(kit.sign_pub), .sig = sign_event2(kpq, enc)}] } else { [] };
+    return match publish_own(c, es, p, enc, [event_sig(recovery_key_digest(kit.sign_pub), kit.sign_priv, enc)], s2) {
         Err(m) => dfail("kit-escape: " + m),
         Ok(vh2) => kit_escaped(vh2)
     };
@@ -344,7 +369,7 @@ Int confirm_target(DeviceConfig c, Unlocked u, VerifiedHead vh, List(SignedEvent
     Result(List(Int), Str) s = dk_sign(c, u.real, u.st, enc);
     return match s {
         Err(m) => dfail(m),
-        Ok(sig) => match publish_event(c, np, enc, [EventSig {.signer = c.party, .sig = sig}]) {
+        Ok(sig) => match publish_event2(c, np, enc, [EventSig {.signer = c.party, .sig = sig}], my_sig2(c, u, np, enc)) {
             Err(m) => dfail("confirm: " + m),
             Ok(vh2) => confirm_done(seq, vh2)
         }
@@ -387,8 +412,8 @@ Int release_with(Str dir, DeviceConfig c, Str pin) {
     List(SignedEvent) es = fetch_log(relay, c.log_id, 0, []);
     Party cos = cosigner_of(quorum_before(es), 0) else { none_party() };
     if (cos.id.len() == 0) { return dfail("no cosigner"); }
-    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk};
-    Remote cr = Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key};
+    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
+    Remote cr = Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key};
     Int start = mailbox_end(relay, c.party, c.mbox_next);
     if (!send_to(relay, me, cr, WKitRelease(c.log_id))) { return dfail("cannot reach the relay"); }
     Waited w = wait_release(relay, me, cr, Cursor {.party = c.party, .next = start}, clock_now_seconds());
@@ -455,10 +480,10 @@ pub Int device_recover_finish(Str dir, Str kit_text, Str primes_file) {
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
 Int finish_kit(Str dir, DeviceConfig c, Str pin, Str kit_text, Str primes_file) {
-    Result(KitKeys, Str) rk = read_kit(kit_text);
+    Result(KitBoth, Str) rk = read_kit_both(kit_text);
     return match rk {
         Err(m) => dfail(m),
-        Ok(kit) => finish_with(dir, c, kit, pin, primes_file)
+        Ok(kb) => finish_with(dir, c, kb.keys, kit_pq(kb.seed), pin, primes_file)
     };
 }
 
@@ -479,7 +504,7 @@ Int last_recover_for(List(SignedEvent) es, List(Int) me, Int i, Int acc) {
 }
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-Int finish_with(Str dir, DeviceConfig c, KitKeys kit, Str pin, Str primes_file) {
+Int finish_with(Str dir, DeviceConfig c, KitKeys kit, PqKeys kitpq, Str pin, Str primes_file) {
     // The recovery ends by writing the real profile's blob: refused first
     // when the files cannot take it (write_real_blob), under any PIN alike.
     if (str_len(real_blob_refusal(dir)) > 0) { return dfail(real_blob_refusal(dir)); }
@@ -494,18 +519,18 @@ Int finish_with(Str dir, DeviceConfig c, KitKeys kit, Str pin, Str primes_file) 
         Err(e) => dfail(err_text(e)),
         Ok(vh) => match opre {
             None => dfail("no recovery names this device"),
-            Some(pre) => if (pos1(vh.head.quorum.parties, c.party, 0) == 0) { dfail("the recovery has not taken effect (delay, or vetoed)") } else { release_then(dir, c, u, kit, vh, pre, pin, primes_file) }
+            Some(pre) => if (pos1(vh.head.quorum.parties, c.party, 0) == 0) { dfail("the recovery has not taken effect (delay, or vetoed)") } else { release_then(dir, c, u, kit, kitpq, vh, pre, pin, primes_file) }
         }
     };
 }
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-Int release_then(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, VerifiedHead vh, Quorum pre, Str pin, Str primes_file) {
+Int release_then(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, PqKeys kitpq, VerifiedHead vh, Quorum pre, Str pin, Str primes_file) {
     Endpoint relay = mail_ep(dir, c, u);
     Party cos = cosigner_of(vh.head.quorum.parties, 0) else { none_party() };
     Party oldkit = kit_of(pre.parties, 0) else { none_party() };
-    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk};
-    Remote cr = Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key};
+    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
+    Remote cr = Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key};
     Int start = mailbox_end(relay, c.party, c.mbox_next);
     if (!send_to(relay, me, cr, WKitRelease(c.log_id))) { return dfail("cannot reach the relay"); }
     Waited w = wait_release(relay, me, cr, Cursor {.party = c.party, .next = start}, clock_now_seconds());
@@ -518,7 +543,7 @@ Int release_then(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, VerifiedHead 
     // Every candidate blob, the epoch's and the one from before (R5-4): the
     // first pair that opens the kit's secrets is the kit's.
     Half hb = half_of(theirs) else { Half {.share = [], .key = []} };
-    Option(KitOpened) opened = kit_open_blobs(kit.hpke_priv, c.log_id, pre.epoch, oldkit.id, hb,
+    Option(KitOpened) opened = kit_open_blobs_pq(kit.hpke_priv, c.log_id, pre.epoch, oldkit, kitpq, pre.parties, hb,
         kit_blobs_get(relay, kit_a_blob(c.log_id, (Int)pre.epoch), kit_a_legacy(c.log_id)),
         kit_blobs_get(relay, kit_secrets_blob(c.log_id, (Int)pre.epoch), kit_secrets_legacy(c.log_id)), 0);
     if (match opened { Some(_) => false, None => true }) { return dfail("the kit's halves do not assemble"); }
@@ -529,7 +554,7 @@ Int release_then(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, VerifiedHead 
     // relay and the cosigner's b_v, released with its kit half.
     Bool has_kv = vh.head.quorum.kv_commits.len() > 0;
     Result(KvScalar, Str) kvs = if (!has_kv) { Err("") } else {
-        kv_kit_share(relay, c.log_id, kit.hpke_priv, pre.epoch, oldkit.id, reveal(device_transport(c, u.real.dek).sk), vh.head.quorum.epoch, c.party,
+        kv_kit_share(relay, c.log_id, kit.hpke_priv, pre.epoch, oldkit, kitpq, pre.parties, reveal(device_transport(c, u.real.dek).sk), vh.head.quorum.epoch, c.party,
                      kv_wait_half(relay, me, cr, Cursor {.party = c.party, .next = start}, clock_now_seconds() + 60), vh.head.quorum.kv_commits, pos1(pre.parties, oldkit.id, 0))
     };
     if (has_kv && match kvs { Err(_) => true, Ok(_) => false }) { return dfail(match kvs { Err(m) => m, Ok(_) => "" }); }
@@ -556,7 +581,7 @@ Int reshare_as_kit(Str dir, DeviceConfig c, Unlocked u0, KitSecrets s, List(UInt
         .offline = inv0.offline, .degree = inv0.degree, .epoch = inv0.epoch, .requester = c.party, .sig = rsig, .proto = session_proto()};
     Endpoint relay = mail_ep(dir, c, u);
     Int me_new = pos1(np, c.party, 0);
-    Local me = Local {.party = c.party, .cg = me_new, .hpke_sk = device_transport(c, u.real.dek).sk};
+    Local me = Local {.party = c.party, .cg = me_new, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
     List(Remote) rem = session_remotes(np, inv.receivers, c.party, 0, []);
     if (rsig.len() != 64 || !send_all_invites(relay, me, rem, WReshare(inv), 0)) { return dfail("cannot send the re-share request"); }
     println("device: re-sharing to the recovered quorum...");
@@ -582,7 +607,7 @@ Int sealed_after(Str dir, DeviceConfig c, Unlocked u, Str pin, Quorum pre, Int r
     if (!write_real_blob(dir, u, seal_blob(k, random_bytes(12), rp))) { return dfail("cannot reseal the profile"); }
     println("recovered: this device holds a share of the recovered quorum");
     Result(VerifiedHead, SymbolonError) rv0 = verified_log(relay_ep(c), c.log_id);
-    _ = match rv0 { Ok(v) => send_duress_key(dir, mail_ep(dir, c, u), Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk}, cos_remote(v)), Err(_) => false };
+    _ = match rv0 { Ok(v) => send_duress_key(dir, mail_ep(dir, c, u), Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id}, cos_remote(v)), Err(_) => false };
     // The vault, re-anchored to the recovered quorum (SPEC 18.4).
     Result(VerifiedHead, SymbolonError) rv = verified_log(relay_ep(c), c.log_id);
     List(SignedEvent) es = fetch_log(relay_ep(c), c.log_id, 0, []);

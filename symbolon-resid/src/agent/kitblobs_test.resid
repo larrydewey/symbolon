@@ -10,6 +10,7 @@ import "../threshold/threshold.resid";
 import "../recovery/recovery.resid";
 import "../vault/kvshare.resid";
 import "kvagent.resid";
+import "pqkeys.resid";
 import "common.resid";
 import "hpke.resid";
 import "crypto.resid";
@@ -34,6 +35,13 @@ Str cc_of(Option(KitOpened) o) {
 List(Int) a_blob(KitKeys kit, List(Int) pt, Int seed) {
     Wrapped w = offline_wrap(kit.hpke_pub, rep(9, 32), 4, rep(8, 32), pt, rep(seed, 32)) else { Wrapped {.enc = [], .ct = []} };
     return cbor_of_blob(WrappedBlob {.enc = w.enc, .ct = w.ct});
+}
+
+
+// The kit as a party: its id; HPKE wraps name only that (offline2.resid
+// opens the suite-2 ones).
+Party kit_party(List(Int) id) {
+    return Party {.id = id, .kind = party_kind_kit(), .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 @requires(declassify)
@@ -76,10 +84,10 @@ test "the kit's a_v is the first candidate that fits the quorum's commitments (R
     List(Int) b = part_bytes(d2, 2);
     List(Int) forged = a_blob(kit, rep(7, 32), 23);
     Str ok = "fits";
-    Str r1 = match kv_kit_share_from(kit_candidates(Some(real_a), None), kit.hpke_priv, log_id, 4, rep(8, 32), b, commits, 2, 0, "none") { Ok(_) => ok, Err(m) => m };
-    Str r2 = match kv_kit_share_from(kit_candidates(Some(forged), Some(real_a)), kit.hpke_priv, log_id, 4, rep(8, 32), b, commits, 2, 0, "none") { Ok(_) => ok, Err(m) => m };
-    Str r3 = match kv_kit_share_from(kit_candidates(Some([1, 2]), Some(real_a)), kit.hpke_priv, log_id, 4, rep(8, 32), b, commits, 2, 0, "none") { Ok(_) => ok, Err(m) => m };
-    Str r4 = match kv_kit_share_from(kit_candidates(Some(forged), None), kit.hpke_priv, log_id, 4, rep(8, 32), b, commits, 2, 0, "none") { Ok(_) => ok, Err(m) => m };
+    Str r1 = match kv_kit_share_from(kit_candidates(Some(real_a), None), kit.hpke_priv, log_id, 4, kit_party(rep(8, 32)), no_pq(), [], b, commits, 2, 0, "none") { Ok(_) => ok, Err(m) => m };
+    Str r2 = match kv_kit_share_from(kit_candidates(Some(forged), Some(real_a)), kit.hpke_priv, log_id, 4, kit_party(rep(8, 32)), no_pq(), [], b, commits, 2, 0, "none") { Ok(_) => ok, Err(m) => m };
+    Str r3 = match kv_kit_share_from(kit_candidates(Some([1, 2]), Some(real_a)), kit.hpke_priv, log_id, 4, kit_party(rep(8, 32)), no_pq(), [], b, commits, 2, 0, "none") { Ok(_) => ok, Err(m) => m };
+    Str r4 = match kv_kit_share_from(kit_candidates(Some(forged), None), kit.hpke_priv, log_id, 4, kit_party(rep(8, 32)), no_pq(), [], b, commits, 2, 0, "none") { Ok(_) => ok, Err(m) => m };
     expect(r1).toEqual(ok);
     expect(r2).toEqual(ok);
     expect(r3).toEqual(ok);

@@ -15,18 +15,25 @@ import "hash.resid";
 import "ecdsa.resid";
 import "crypto.resid";
 import "cose.resid";
+import "pqhybrid.resid";
 
 //@ serial
 pub type EventSig = { List(Int) signer; List(Int) sig; };
 
+// sigs2 and cosigs2 are a suite-2 event's composite signatures (SPEC
+// 6.3.5): one per signer, beside its ES256 signature in sigs, and one per
+// witness, beside its ES256 co-signature in cosigs. Both are [] in suite 1.
 pub type SignedEvent = {
     EventPayload payload;
     List(Int) encoded;
     List(EventSig) sigs;
     List(WitnessCosignature) cosigs;
+    List(EventSig) sigs2;
+    List(WitnessCosignature) cosigs2;
 };
 
 // A delayed event, applied once its delay has run without a veto.
+// signed: the event's own witness time was signed (SPEC 8.3, B-01).
 pub type Pending = {
     UInt(64) seq;
     Int ready_at;
@@ -46,6 +53,7 @@ pub type Pending = {
     // The witness time it was filed at (R5-2: a recover filed from the
     // release cutover on ends every other pending event, settle).
     Int time;
+    Bool signed;
 };
 
 // A party and a witness time: when a device last named a new transport
@@ -81,6 +89,10 @@ pub type LogState = {
     // Vetoed delayed events whose delay has not run, held against their
     // signers' cap (delayed_cap).
     List(Slot) slots;
+    UInt(8) suite;                       // 1, or 2 from a migrate on (SPEC 6.3.6)
+    List(PendingInfo) vetoed;            // the delayed events vetoes cancelled
+    Bool timed;                          // an event's time was signed: every later one's must be (B-01)
+    Bool time_signed;                    // last_time was signed
 };
 
 // ============================================================================
@@ -162,6 +174,7 @@ Bool party_id_ok(Party p) { return key_ok(p.auth_key) && bytes_eq(p.id, sha256_b
 Bool parties_ok(List(Party) ps, Int i) {
     if (i >= ps.len()) { return true; }
     if (!party_id_ok(ps[i])) { return false; }
+    if (!pq_shape_ok(ps[i])) { return false; }
     return parties_ok(ps, i + 1);
 }
 
@@ -503,29 +516,80 @@ Bool sig_ok(List(Int) key, List(Int) msg, List(Int) sig) {
     return ecdsa_verify_raw(P256, Sha256, key, msg, sig);
 }
 
+// ----------------------------------------------------------------------------
+// Suite 2 (SPEC 6.3): composite ML-DSA-87 + Ed25519 signatures beside ES256
+// ----------------------------------------------------------------------------
+
+// The composite signatures' context strings (SPEC 6.3.5).
+pub List(Int) log_ctx2() { return bytes_of("symbolon v2 log event"); }
+pub List(Int) witness_ctx2() { return bytes_of("symbolon v2 witness"); }
+
+pub Int lk_len() { return 2624; }
+pub Int kk_len() { return 1600; }
+
+Bool pq_sizes(List(Int) lk, List(Int) kk) { return lk.len() == lk_len() && kk.len() == kk_len(); }
+
+// Fields 7 and 8 of a party: together or not at all (SPEC 6.3.3).
+Bool pq_shape_ok(Party p) { return (p.sig2_key.len() == 0 && p.kem2_key.len() == 0) || pq_sizes(p.sig2_key, p.kem2_key); }
+
+Bool has_pq(Party p) { return p.sig2_key.len() > 0; }
+
+// The parties a quorum of `suite` may hold: in suite 1 none carries
+// suite-2 keys (they are bound only by a migrate, or in a suite-2 log); in
+// suite 2 every one but a guardian carries an LK and a KK.
+Bool parties_suite_ok(List(Party) ps, UInt(8) suite, Int i) {
+    if (i >= ps.len()) { return true; }
+    Party p = ps[i];
+    Bool ok = if (suite >= 2) { if (p.kind == party_kind_guardian()) { !has_pq(p) } else { pq_sizes(p.sig2_key, p.kem2_key) } } else { !has_pq(p) };
+    return ok && parties_suite_ok(ps, suite, i + 1);
+}
+
+// Every witness carries an LK in suite 2 and none in suite 1.
+Bool witnesses_suite_ok(List(WitnessRef) ws, UInt(8) suite, Int i) {
+    if (i >= ws.len()) { return true; }
+    Bool ok = if (suite >= 2) { ws[i].key2.len() == lk_len() } else { ws[i].key2.len() == 0 };
+    return ok && witnesses_suite_ok(ws, suite, i + 1);
+}
+
+// Whether `signer` gave a composite signature over `msg` under `lk`.
+Bool sig2_by(List(EventSig) sigs2, List(Int) signer, List(Int) lk, List(Int) msg, Int i) {
+    if (i >= sigs2.len()) { return false; }
+    // The first composite entry naming the signer is the only one tried (R2W-1).
+    if (bytes_eq(sigs2[i].signer, signer)) { return hybrid_verify(lk, msg, log_ctx2(), sigs2[i].sig); }
+    return sig2_by(sigs2, signer, lk, msg, i + 1);
+}
+
+// A signer's signature counts in `suite` (SPEC 6.3.5): in suite 2 its
+// composite signature under its LK must verify too.
+Bool second_ok(UInt(8) suite, List(EventSig) sigs2, Party p, List(Int) msg) {
+    return suite < 2 || (p.sig2_key.len() == lk_len() && sig2_by(sigs2, p.id, p.sig2_key, msg, 0));
+}
+
 // Distinct ids of parties in `ps` (filtered to devices when `devices_only`)
-// with a valid signature over the event's encoding. Each party's first
+// with a valid signature over the event's encoding; in suite 2, both its
+// ES256 signature and its composite one. Each party's first
 // signature entry is the only one tried (`tried`): signatures are not
 // covered by the event's digest, so anyone may pad an event, a victim's
 // co-signed one included, with entries naming a real party, and every one
-// of them would otherwise cost a verification (R2W-1).
-List(List(Int)) valid_signers(List(EventSig) sigs, List(Party) ps, Bool devices_only, List(Int) msg, Int i, List(List(Int)) acc) {
-    List(List(Int)) got = signers_from(sigs, ps, devices_only, msg, i, [], acc);
+// of them would otherwise cost a verification (R2W-1). The same holds for
+// its first composite entry (sig2_by).
+List(List(Int)) valid_signers(List(EventSig) sigs, List(Party) ps, Bool devices_only, List(Int) msg, Int i, List(List(Int)) acc, UInt(8) suite, List(EventSig) sigs2) {
+    List(List(Int)) got = signers_from(sigs, ps, devices_only, msg, i, [], acc, suite, sigs2);
     return got;
 }
 
-List(List(Int)) signers_from(List(EventSig) sigs, List(Party) ps, Bool devices_only, List(Int) msg, Int i, List(List(Int)) tried, List(List(Int)) acc) {
+List(List(Int)) signers_from(List(EventSig) sigs, List(Party) ps, Bool devices_only, List(Int) msg, Int i, List(List(Int)) tried, List(List(Int)) acc, UInt(8) suite, List(EventSig) sigs2) {
     if (i >= sigs.len()) { return acc; }
     EventSig s = sigs[i];
     Option(Party) found = party_by_id(ps, s.signer, 0);
     Bool fresh = !has_bytes(tried, s.signer, 0);
     Bool counts = fresh && match found {
-        Some(p) => (!devices_only || p.kind == party_kind_device()) && sig_ok(p.auth_key, msg, s.sig),
+        Some(p) => (!devices_only || p.kind == party_kind_device()) && sig_ok(p.auth_key, msg, s.sig) && second_ok(suite, sigs2, p, msg),
         None => false
     };
     List(List(Int)) tried2 = if (fresh && known_party(found)) { tried.concat([s.signer]) } else { tried };
     List(List(Int)) next = if (counts) { acc.concat([s.signer]) } else { acc };
-    return signers_from(sigs, ps, devices_only, msg, i + 1, tried2, next);
+    return signers_from(sigs, ps, devices_only, msg, i + 1, tried2, next, suite, sigs2);
 }
 
 // The parties of `ps` not in `removed`: a removed party's signature no
@@ -550,10 +614,10 @@ Bool signed_by_key(List(EventSig) sigs, List(Int) key, List(Int) msg, Int i) {
     return signed_by_key(sigs, key, msg, i + 1);
 }
 
-Bool signed_by_any(List(EventSig) sigs, List(Party) ps, List(Int) msg, Int i) {
+Bool signed_by_any(List(EventSig) sigs, List(Party) ps, List(Int) msg, Int i, UInt(8) suite, List(EventSig) sigs2) {
     if (i >= ps.len()) { return false; }
-    if (signed_by_key(sigs, ps[i].auth_key, msg, 0)) { return true; }
-    return signed_by_any(sigs, ps, msg, i + 1);
+    if (signed_by_key(sigs, ps[i].auth_key, msg, 0) && second_ok(suite, sigs2, ps[i], msg)) { return true; }
+    return signed_by_any(sigs, ps, msg, i + 1, suite, sigs2);
 }
 
 // ============================================================================
@@ -622,10 +686,53 @@ Option(WitnessRef) witness_by_key(List(WitnessRef) ws, List(Int) k, Int i) {
     return witness_by_key(ws, k, i + 1);
 }
 
+// The suite-2 witness message (SPEC 6.3.5): the time is signed too (B-01).
+pub List(Int) witness_message2(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time) {
+    List(Int) a = cbe_text("symbolon v2 witness", cbe_array(5, []));
+    return cbe_uint((Int)time, cbe_bytes(d, cbe_uint((Int)seq, cbe_bytes(l, a))));
+}
+
+// A witness's composite co-signature of the same (log, seq, digest, time)
+// under its LK: the first entry of that witness key is the only one tried
+// (R2W-1).
+Bool cosig2_ok(List(WitnessCosignature) cs2, WitnessCosignature c, List(Int) lk, List(Int) msg, Int i) {
+    if (i >= cs2.len()) { return false; }
+    WitnessCosignature x = cs2[i];
+    if (bytes_eq(x.witness_key, c.witness_key)) {
+        return x.sequence == c.sequence && x.witness_time == c.witness_time && bytes_eq(x.log_id, c.log_id) && bytes_eq(x.digest, c.digest)
+            && hybrid_verify(lk, msg, witness_ctx2(), x.signature);
+    }
+    return cosig2_ok(cs2, c, lk, msg, i + 1);
+}
+
+// Whether co-signature `c` of a witness in `ws` counts in `suite`.
+Bool cosig_counts(WitnessCosignature c, List(WitnessCosignature) cs2, List(WitnessRef) ws, List(Int) l, UInt(64) seq, List(Int) d, UInt(8) suite) {
+    Option(WitnessRef) ow = witness_by_key(ws, c.witness_key, 0);
+    return match ow {
+        None => false,
+        Some(w) => if (suite >= 2) {
+            List(Int) m2 = witness_message2(l, seq, d, c.witness_time);
+            w.key2.len() == lk_len() && sig_ok(c.witness_key, m2, c.signature) && cosig2_ok(cs2, c, w.key2, m2, 0)
+        } else { sig_ok(c.witness_key, witness_message(l, seq, d), c.signature) }
+    };
+}
+
+// The timed suite-1 witness message (SPEC 20.3, B-01).
+pub List(Int) witness_message_t(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time) {
+    List(Int) a = cbe_text("symbolon v1 witness timed", cbe_array(5, []));
+    return cbe_uint((Int)time, cbe_bytes(d, cbe_uint((Int)seq, cbe_bytes(l, a))));
+}
+
+// Whether a valid co-signature's time is signed: always in suite 2 (the
+// suite-2 message covers it); in suite 1 when its timed form verifies.
+Bool time_is_signed(WitnessCosignature c, UInt(8) suite) {
+    return suite >= 2 || (c.signature_t.len() == 64 && sig_ok(c.witness_key, witness_message_t(c.log_id, c.sequence, c.digest, c.witness_time), c.signature_t));
+}
+
 // Witness times of the distinct, valid co-signatures of one event. Each
 // witness key's first co-signature on (l, seq, d) is the only one tried
 // (`seen`), as for valid_signers (R2W-1).
-List(Int) cosig_times(List(WitnessCosignature) cs, List(WitnessRef) ws, List(Int) l, UInt(64) seq, List(Int) d, Int i, List(List(Int)) seen, List(Int) times) {
+List(Int) cosig_times(List(WitnessCosignature) cs, List(WitnessCosignature) cs2, List(WitnessRef) ws, List(Int) l, UInt(64) seq, List(Int) d, UInt(8) suite, Int i, List(List(Int)) seen, List(Int) times) {
     if (i >= cs.len()) { return times; }
     WitnessCosignature c = cs[i];
     Bool tryit = c.sequence == seq
@@ -633,28 +740,110 @@ List(Int) cosig_times(List(WitnessCosignature) cs, List(WitnessRef) ws, List(Int
         && bytes_eq(c.digest, d)
         && !has_bytes(seen, c.witness_key, 0)
         && known_witness(witness_by_key(ws, c.witness_key, 0));
-    Bool good = tryit && sig_ok(c.witness_key, witness_message(l, seq, d), c.signature);
+    Bool good = tryit && cosig_counts(c, cs2, ws, l, seq, d, suite);
     List(List(Int)) seen2 = if (tryit) { seen.concat([c.witness_key]) } else { seen };
     List(Int) times2 = if (good) { times.concat([(Int)c.witness_time]) } else { times };
-    return cosig_times(cs, ws, l, seq, d, i + 1, seen2, times2);
+    return cosig_times(cs, cs2, ws, l, seq, d, suite, i + 1, seen2, times2);
+}
+
+// The signed times among them (each witness key's first co-signature
+// tried, as cosig_times tries it).
+List(Int) signed_times(List(WitnessCosignature) cs, List(WitnessCosignature) cs2, List(WitnessRef) ws, List(Int) l, UInt(64) seq, List(Int) d, UInt(8) suite, Int i, List(List(Int)) seen, List(Int) times) {
+    if (i >= cs.len()) { return times; }
+    WitnessCosignature c = cs[i];
+    Bool tryit = c.sequence == seq && bytes_eq(c.log_id, l) && bytes_eq(c.digest, d) && !has_bytes(seen, c.witness_key, 0)
+        && known_witness(witness_by_key(ws, c.witness_key, 0));
+    Bool good = tryit && cosig_counts(c, cs2, ws, l, seq, d, suite) && time_is_signed(c, suite);
+    return signed_times(cs, cs2, ws, l, seq, d, suite, i + 1, if (tryit) { seen.concat([c.witness_key]) } else { seen },
+                        if (good) { times.concat([(Int)c.witness_time]) } else { times });
+}
+
+// An event's witness time and whether it is signed (SPEC 8.3, B-01): the
+// median of the signed times when a majority of the witnesses signed
+// theirs, else (suite 1 only) the median of all, unsigned. More
+// co-signatures than the policy has witnesses is refused before any is
+// verified (R2W-1).
+pub type TimeInfo = { Int t; Bool signed; };
+
+pub Result(TimeInfo, SymbolonError) witness_time_info(List(WitnessCosignature) cs, List(WitnessCosignature) cs2, List(WitnessRef) ws, List(Int) l, UInt(64) seq, List(Int) d, UInt(8) suite) {
+    if (cs.len() > ws.len() || cs2.len() > ws.len()) { return Err(ErrInvalidLog("more co-signatures than the policy has witnesses")); }
+    // A majority of the distinct witness keys (R5-3).
+    Int need = witnesses_need(ws);
+    List(Int) all = cosig_times(cs, cs2, ws, l, seq, d, suite, 0, [], []);
+    if (all.len() < need) { return Err(ErrInvalidLog("fewer than a majority of witnesses co-signed")); }
+    List(Int) st = signed_times(cs, cs2, ws, l, seq, d, suite, 0, [], []);
+    Bool signed = st.len() >= need;
+    List(Int) sorted = sort(if (signed) { st } else { all });
+    return Ok(TimeInfo {.t = sorted[sorted.len() / 2], .signed = signed});
 }
 
 // Median witness time, provided a majority of the policy's witnesses
-// signed. More co-signatures than the policy has witnesses is refused
-// before any is verified (R2W-1).
+// signed (suite 1: the time is not covered by the signature, B-01).
 pub Result(Int, SymbolonError) witness_time(List(WitnessCosignature) cs, Policy pol, List(Int) l, UInt(64) seq, List(Int) d) {
-    if (cs.len() > pol.witnesses.len()) {
-        return Err(ErrInvalidLog("more co-signatures than the policy has witnesses"));
-    }
-    List(Int) ts = cosig_times(cs, pol.witnesses, l, seq, d, 0, [], []);
+    return witness_time_s(cs, [], pol.witnesses, l, seq, d, 1);
+}
+
+// As witness_time, under the rule of `suite`: in suite 2 a co-signature
+// counts only with its composite half, and the time it gives is signed.
+// More co-signatures than the policy has witnesses is refused before any
+// is verified (R2W-1).
+pub Result(Int, SymbolonError) witness_time_s(List(WitnessCosignature) cs, List(WitnessCosignature) cs2, List(WitnessRef) ws, List(Int) l, UInt(64) seq, List(Int) d, UInt(8) suite) {
+    if (cs.len() > ws.len() || cs2.len() > ws.len()) { return Err(ErrInvalidLog("more co-signatures than the policy has witnesses")); }
+    List(Int) ts = cosig_times(cs, cs2, ws, l, seq, d, suite, 0, [], []);
     // A majority of the distinct witness keys (R5-3): cosig_times counts
     // each key once.
-    Int need = witnesses_need(pol.witnesses);
+    Int need = witnesses_need(ws);
     if (ts.len() < need) {
         return Err(ErrInvalidLog("fewer than a majority of witnesses co-signed"));
     }
     List(Int) sorted = sort(ts);
     return Ok(sorted[sorted.len() / 2]);
+}
+
+// The witness time of event `e` of a log whose policy names `ws` and is at
+// `suite` before it: a migrate's co-signatures already follow suite 2,
+// under the witness keys it binds (SPEC 6.3.6).
+pub Result(TimeInfo, SymbolonError) event_witness_time(SignedEvent e, List(WitnessRef) ws, UInt(8) suite, List(Int) l) {
+    List(Int) d = sha256_bytes(e.encoded);
+    EventBody b = e.payload.body;
+    return match b {
+        MigrateBody(_, _, wb) => if (suite < 2) { witness_time_info(e.cosigs, e.cosigs2, witnesses_bound(ws, wb, 0, ListBuf()), l, e.payload.sequence, d, 2) }
+                                 else { witness_time_info(e.cosigs, e.cosigs2, ws, l, e.payload.sequence, d, suite) },
+        _ => witness_time_info(e.cosigs, e.cosigs2, ws, l, e.payload.sequence, d, suite)
+    };
+}
+
+Option(PqBinding) binding_of(List(PqBinding) bs, List(Int) id, Int i) {
+    if (i >= bs.len()) { return None; }
+    if (bytes_eq(bs[i].id, id)) { return Some(bs[i]); }
+    return binding_of(bs, id, i + 1);
+}
+
+Int bindings_named(List(PqBinding) bs, List(Int) id, Int i, Int acc) {
+    if (i >= bs.len()) { return acc; }
+    return bindings_named(bs, id, i + 1, acc + if (bytes_eq(bs[i].id, id)) { 1 } else { 0 });
+}
+
+// The form of the co-signatures event `p` takes (SPEC 6.3.5, B-01): 2 for a
+// suite-2 event or the migrate to suite 2, else 1.
+pub Int cosig_form(EventPayload p) {
+    EventBody b = p.body;
+    return match b { MigrateBody(_, _, _) => 2, _ => if (p.suite >= 2) { 2 } else { 1 } };
+}
+
+// The witnesses whose co-signatures event `p` takes, of the policy's `ws`:
+// with the LKs a migrate binds for them, for the migrate itself.
+pub List(WitnessRef) witnesses_of_event(List(WitnessRef) ws, EventPayload p) {
+    EventBody b = p.body;
+    return match b { MigrateBody(_, _, wb) => witnesses_bound(ws, wb, 0, ListBuf()), _ => ws };
+}
+
+// The policy's witnesses with the LKs a migrate binds for them.
+List(WitnessRef) witnesses_bound(List(WitnessRef) ws, List(PqBinding) wb, Int i, ListBuf(WitnessRef) acc) {
+    if (i >= ws.len()) { return acc.finish(); }
+    Option(PqBinding) ob = binding_of(wb, ws[i].key, 0);
+    List(Int) k2 = match ob { None => [], Some(b) => b.lk };
+    return witnesses_bound(ws, wb, i + 1, acc.push(WitnessRef {.url = ws[i].url, .key = ws[i].key, .key2 = k2}));
 }
 
 // ============================================================================
@@ -762,31 +951,31 @@ LogState apply_effect(LogState s, EventBody body, List(Int) event_digest, List(L
             .proposed = s.proposed.concat([party]), .removed = s.removed, .pending = s.pending,
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
         RemovePartyBody(id) => LogState {
             .quorum = s.quorum, .policy = s.policy, .recovery_digests = s.recovery_digests,
             .proposed = s.proposed, .removed = s.removed.concat([id]), .pending = s.pending,
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
         ReshareBody(nq) => LogState {
             .quorum = nq, .policy = s.policy, .recovery_digests = s.recovery_digests,
             .proposed = [], .removed = [], .pending = s.pending,
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
         SetPolicyBody(np) => LogState {
             .quorum = s.quorum, .policy = np, .recovery_digests = s.recovery_digests,
             .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
         RotateRecoveryBody => LogState {
             .quorum = s.quorum, .policy = s.policy, .recovery_digests = next_digests,
             .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = next_digests,
-            .key_times = s.key_times, .slots = s.slots },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
         RecoverBody(r) => LogState {
             .quorum = Quorum {
                 .parties = r.new_parties, .t = s.quorum.t, .root_pubkey = s.quorum.root_pubkey,
@@ -795,7 +984,7 @@ LogState apply_effect(LogState s, EventBody body, List(Int) event_digest, List(L
             .proposed = [], .removed = [], .pending = s.pending,
             .vetoes = 0, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = [],
-            .key_times = s.key_times, .slots = s.slots },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
         PartyKeyBody(id, k) => LogState {
             .quorum = Quorum {
                 .parties = with_hpke(s.quorum.parties, id, k, 0, ListBuf()), .t = s.quorum.t, .root_pubkey = s.quorum.root_pubkey,
@@ -804,7 +993,7 @@ LogState apply_effect(LogState s, EventBody body, List(Int) event_digest, List(L
             .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
         _ => s
     };
 }
@@ -815,7 +1004,7 @@ LogState with_pending(LogState s, List(Pending) pending) {
         .proposed = s.proposed, .removed = s.removed, .pending = pending,
         .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
         .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots };
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed };
 }
 
 LogState with_vetoes(LogState s, Int vetoes) {
@@ -824,16 +1013,39 @@ LogState with_vetoes(LogState s, Int vetoes) {
         .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
         .vetoes = vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
         .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots };
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed };
 }
 
-LogState with_time(LogState s, Int time) {
+LogState with_vetoed(LogState s, Pending p) {
+    return LogState {
+        .quorum = s.quorum, .policy = s.policy, .recovery_digests = s.recovery_digests,
+        .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
+        .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
+        .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
+        .key_times = s.key_times, .slots = s.slots,
+        .suite = s.suite, .vetoed = s.vetoed.concat([PendingInfo {.seq = p.seq, .tag = body_tag(p.body), .ready_at = p.ready_at}]), .timed = s.timed, .time_signed = s.time_signed };
+}
+
+// The state at suite 2 after a migrate: the bound keys in the quorum and
+// the policy (SPEC 6.3.6).
+LogState migrated(LogState s, Quorum q, Policy p) {
+    return LogState {
+        .quorum = q, .policy = p, .recovery_digests = s.recovery_digests,
+        .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
+        .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
+        .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
+        .key_times = s.key_times, .slots = s.slots,
+        .suite = 2, .vetoed = s.vetoed, .timed = true, .time_signed = s.time_signed };
+}
+
+LogState with_time(LogState s, Int time, Bool signed) {
     return LogState {
         .quorum = s.quorum, .policy = s.policy, .recovery_digests = s.recovery_digests,
         .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
         .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
         .last_time = time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots };
+        .key_times = s.key_times, .slots = s.slots,
+        .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed || signed, .time_signed = signed };
 }
 
 LogState advance(LogState s, List(Int) digest, Int time, List(WitnessCosignature) cosigs) {
@@ -842,7 +1054,7 @@ LogState advance(LogState s, List(Int) digest, Int time, List(WitnessCosignature
         .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
         .vetoes = s.vetoes, .prev_digest = digest, .next_seq = s.next_seq + 1,
         .last_time = time, .last_cosigs = cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots };
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed };
 }
 
 LogState with_key_time(LogState s, List(Int) id, Int time) {
@@ -852,7 +1064,7 @@ LogState with_key_time(LogState s, List(Int) id, Int time) {
         .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
         .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
         .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-        .key_times = kept.concat([PartyTime {.id = id, .time = time}]), .slots = s.slots };
+        .key_times = kept.concat([PartyTime {.id = id, .time = time}]), .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed };
 }
 
 LogState with_slots(LogState s, List(Slot) slots) {
@@ -861,7 +1073,7 @@ LogState with_slots(LogState s, List(Slot) slots) {
         .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
         .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
         .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-        .key_times = s.key_times, .slots = slots };
+        .key_times = s.key_times, .slots = slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed };
 }
 
 // The entries of `ts` for parties of `ps` other than `id`: what a party
@@ -878,9 +1090,23 @@ List(PartyTime) key_times_of(List(PartyTime) ts, List(Party) ps, List(Int) id, I
 // out, and the recover, once it takes effect, ends every other event
 // still pending (settle_by_time, R5-2). Logs without one settle as they
 // always did.
-LogState settle(LogState s, Int now) {
-    if (recover_ends_pending(s.pending, 0)) { return settle_by_time(s, now); }
-    return settle_from(s, now, 0, ListBuf());
+LogState settle(LogState s, Int now, Bool now_signed) {
+    if (recover_ends_pending(s.pending, 0)) { return settle_by_time(s, now, now_signed); }
+    return settle_from(s, now, now_signed, 0, ListBuf());
+}
+
+// The dated point of B-01 (SPEC Appendix B): 2027-03-01T00:00Z, by
+// witness time. A delayed event whose own time is not signed takes effect
+// only at a signed time before it, and after it never.
+pub Int b01_cutoff() { return 1803859200; }
+
+// Whether pending `p` may take effect at `now` (SPEC 8.3, B-01): its delay
+// has run, and either the dated point has not passed (the old rule: an
+// untimed log settles at its events' own times, so that the events after
+// a delayed one are checked against its effect, as they always were), or
+// `now` is a signed witness time and `p`'s own time was signed.
+Bool ripe(Pending p, Int now, Bool now_signed) {
+    return p.ready_at <= now && (now < b01_cutoff() || (now_signed && p.signed));
 }
 
 // SPEC 13.4 (R5-2): the other pending events were authorized by the quorum
@@ -897,15 +1123,15 @@ Bool recover_ends_pending(List(Pending) ps, Int i) {
     return here || recover_ends_pending(ps, i + 1);
 }
 
-LogState settle_by_time(LogState s, Int now) {
-    Option(Pending) first = first_ready(s.pending, now, 0, None);
+LogState settle_by_time(LogState s, Int now, Bool now_signed) {
+    Option(Pending) first = first_ready(s.pending, now, now_signed, 0, None);
     return match first {
         None => s,
-        Some(p) => settle_one(s, now, p)
+        Some(p) => settle_one(s, now, now_signed, p)
     };
 }
 
-LogState settle_one(LogState s, Int now, Pending p) {
+LogState settle_one(LogState s, Int now, Bool now_signed, Pending p) {
     if (is_recover_body(p.body)) {
         // What the replaced quorum left open ends with it: its pending
         // events, and the vetoed ones still held against their signers'
@@ -916,27 +1142,27 @@ LogState settle_one(LogState s, Int now, Pending p) {
     }
     LogState rest = with_pending(s, pending_without(s.pending, p.seq, 0, ListBuf()));
     LogState applied = apply_effect(rest, p.body, p.event_digest, p.next_digests);
-    return settle_by_time(applied, now);
+    return settle_by_time(applied, now, now_signed);
 }
 
-// The pending event whose delay ran out first by `now` (the lowest
-// sequence among equals), or None.
-Option(Pending) first_ready(List(Pending) ps, Int now, Int i, Option(Pending) best) {
+// The pending event whose delay ran out first by `now` and that may take
+// effect then (ripe; the lowest sequence among equals), or None.
+Option(Pending) first_ready(List(Pending) ps, Int now, Bool now_signed, Int i, Option(Pending) best) {
     if (i >= ps.len()) { return best; }
     Pending p = ps[i];
     Int bt = match best { None => now + 1, Some(b) => b.ready_at };
-    Bool better = p.ready_at <= now && p.ready_at < bt;
-    return first_ready(ps, now, i + 1, if (better) { Some(p) } else { best });
+    Bool better = ripe(p, now, now_signed) && p.ready_at < bt;
+    return first_ready(ps, now, now_signed, i + 1, if (better) { Some(p) } else { best });
 }
 
-LogState settle_from(LogState s, Int now, Int i, ListBuf(Pending) kept) {
+LogState settle_from(LogState s, Int now, Bool now_signed, Int i, ListBuf(Pending) kept) {
     if (i >= s.pending.len()) { return with_pending(s, kept.finish()); }
     Pending p = s.pending[i];
-    if (p.ready_at <= now) {
+    if (ripe(p, now, now_signed)) {
         LogState applied = apply_effect(s, p.body, p.event_digest, p.next_digests);
-        return settle_from(applied, now, i + 1, kept);
+        return settle_from(applied, now, now_signed, i + 1, kept);
     }
-    return settle_from(s, now, i + 1, kept.push(p));
+    return settle_from(s, now, now_signed, i + 1, kept.push(p));
 }
 
 Option(Pending) pending_by_seq(List(Pending) ps, UInt(64) seq, Int i) {
@@ -1037,14 +1263,14 @@ Result(LogState, SymbolonError) authority(LogState s, SignedEvent e, List(Int) d
     if (immediate) {
         return Ok(apply_effect(s, ep.body, dig, ep.next_recovery_key_digests));
     }
-    List(List(Int)) signers = valid_signers(e.sigs, live, true, e.encoded, 0, []);
+    List(List(Int)) signers = valid_signers(e.sigs, live, true, e.encoded, 0, [], s.suite, e.sigs2);
     if (over_delayed_cap(s, ep.body, signers, 0)) {
         return refuse(f"a device of this event has {delayed_cap()} delayed events open (pending, or vetoed before their delay ran): one must take effect, be confirmed or run out its delay first (SPEC 8.2)");
     }
     Pending p = Pending {
         .seq = ep.sequence, .ready_at = s.last_time + (Int)s.policy.recovery_delay_sec,
         .body = ep.body, .event_digest = dig, .next_digests = ep.next_recovery_key_digests, .kit = false,
-        .signers = signers, .forced = force_delay, .time = s.last_time };
+        .signers = signers, .forced = force_delay, .time = s.last_time, .signed = s.time_signed };
     return Ok(with_pending(s, s.pending.concat([p])));
 }
 
@@ -1091,6 +1317,7 @@ Result(LogState, SymbolonError) do_propose(LogState s, SignedEvent e, List(Int) 
     }
     if (!key_ok(party.auth_key)) { return refuse("bad party key"); }
     if (!party_id_ok(party)) { return refuse("party id is not SHA-256 of its key"); }
+    if (!pq_shape_ok(party) || !parties_suite_ok([party], s.suite, 0)) { return refuse("the party's suite-2 keys do not fit the log's suite (SPEC 6.3.6)"); }
     return authority(s, e, dig, false, dev_sigs);
 }
 
@@ -1104,6 +1331,7 @@ Result(LogState, SymbolonError) do_set_policy(LogState s, SignedEvent e, List(In
     // s.last_time is this event's witness time here (step_at: with_time).
     if (!policy_ok(np, s.quorum, s.last_time, s.policy.witnesses)) { return refuse("policy below the SPEC 8.2 floor, or its witnesses named twice or misspelt (SPEC 20.3)"); }
     if (witnesses_odd(s.policy.witnesses) && !witnesses_odd(np.witnesses)) { return refuse("set-policy to an even number of witnesses (SPEC 20.3)"); }
+    if (!witnesses_suite_ok(np.witnesses, s.suite, 0)) { return refuse("the witnesses' suite-2 keys do not fit the log's suite (SPEC 6.3.6)"); }
     if (dev_sigs == 0 && kit_signed(s, e)) { return kit_escape(s, e, dig, np); }
     return authority(s, e, dig, weakens_at(s.policy, np, s.last_time), dev_sigs);
 }
@@ -1126,7 +1354,7 @@ Result(LogState, SymbolonError) kit_escape(LogState s, SignedEvent e, List(Int) 
     Pending p = Pending {
         .seq = e.payload.sequence, .ready_at = s.last_time + (Int)s.policy.recovery_delay_sec * mult,
         .body = e.payload.body, .event_digest = dig, .next_digests = e.payload.next_recovery_key_digests, .kit = true,
-        .signers = [], .forced = true, .time = s.last_time };
+        .signers = [], .forced = true, .time = s.last_time, .signed = s.time_signed };
     return Ok(with_pending(s, s.pending.concat([p])));
 }
 
@@ -1134,7 +1362,7 @@ Result(LogState, SymbolonError) kit_escape(LogState s, SignedEvent e, List(Int) 
 // field 6 (the kit that could file a recover now).
 Bool kit_signed(LogState s, SignedEvent e) {
     List(Party) kits = kits_in(not_removed(s.quorum.parties, s.removed, 0, ListBuf()), s.recovery_digests, 0, []);
-    return valid_signers(e.sigs, kits, false, e.encoded, 0, []).len() > 0;
+    return valid_signers(e.sigs, kits, false, e.encoded, 0, [], s.suite, e.sigs2).len() > 0;
 }
 
 List(Party) kits_in(List(Party) ps, List(List(Int)) digests, Int i, List(Party) acc) {
@@ -1170,7 +1398,7 @@ Int cosigner_policy_code(CosignerPolicy p) {
 }
 
 Bool no_device_signed(LogState s, SignedEvent e) {
-    return valid_signers(e.sigs, not_removed(s.quorum.parties, s.removed, 0, ListBuf()), true, e.encoded, 0, []).len() == 0;
+    return valid_signers(e.sigs, not_removed(s.quorum.parties, s.removed, 0, ListBuf()), true, e.encoded, 0, [], s.suite, e.sigs2).len() == 0;
 }
 
 // Signed by every device of the quorum that is not removed (and at least
@@ -1178,7 +1406,7 @@ Bool no_device_signed(LogState s, SignedEvent e) {
 Bool all_devices_signed(LogState s, SignedEvent e) {
     List(Party) live = not_removed(s.quorum.parties, s.removed, 0, ListBuf());
     Int n = device_count(live, 0, 0);
-    return n >= 1 && valid_signers(e.sigs, live, true, e.encoded, 0, []).len() >= n;
+    return n >= 1 && valid_signers(e.sigs, live, true, e.encoded, 0, [], s.suite, e.sigs2).len() >= n;
 }
 
 Result(LogState, SymbolonError) do_rotate(LogState s, SignedEvent e, List(Int) dig, Int dev_sigs) {
@@ -1194,12 +1422,12 @@ Result(LogState, SymbolonError) do_rotate(LogState s, SignedEvent e, List(Int) d
 // the old key opened.
 Result(LogState, SymbolonError) do_party_key(LogState s, SignedEvent e, List(Int) id, List(Int) k) {
     Option(Party) op = party_by_id(s.quorum.parties, id, 0);
-    Party p = op else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation} };
+    Party p = op else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []} };
     if (p.id.len() == 0 || p.kind != party_kind_device()) { return refuse("party-key for a party that is not a device of the quorum"); }
     if (has_bytes(s.removed, id, 0)) { return refuse("party-key for a removed party"); }
     if (!key_ok(k)) { return refuse("party-key with a bad key"); }
     if (bytes_eq(k, p.hpke_key)) { return refuse("party-key that changes nothing"); }
-    if (!signed_by_key(e.sigs, p.auth_key, e.encoded, 0)) { return refuse("party-key not signed by that device"); }
+    if (!signed_by_key(e.sigs, p.auth_key, e.encoded, 0) || !second_ok(s.suite, e.sigs2, p, e.encoded)) { return refuse("party-key not signed by that device"); }
     // At most one per party_key_secs() of witness time (R3P-2): it takes
     // effect at once, so without a limit one stolen device could append
     // party-keys as fast as each is witnessed.
@@ -1221,7 +1449,7 @@ Int key_time_of(List(PartyTime) ts, List(Int) id, Int i) {
 List(Party) with_hpke(List(Party) ps, List(Int) id, List(Int) k, Int i, ListBuf(Party) acc) {
     if (i >= ps.len()) { return acc.finish(); }
     Party p = ps[i];
-    Party q = if (bytes_eq(p.id, id)) { Party {.id = p.id, .kind = p.kind, .auth_key = p.auth_key, .hpke_key = k, .label = p.label, .attestation = p.attestation} } else { p };
+    Party q = if (bytes_eq(p.id, id)) { Party {.id = p.id, .kind = p.kind, .auth_key = p.auth_key, .hpke_key = k, .label = p.label, .attestation = p.attestation, .sig2_key = [], .kem2_key = []} } else { p };
     return with_hpke(ps, id, k, i + 1, acc.push(q));
 }
 
@@ -1233,8 +1461,10 @@ Result(LogState, SymbolonError) do_reshare(LogState s, SignedEvent e, List(Int) 
     if (!reshare_parties_ok(s, nq.parties, 0)) { return refuse("reshare party set"); }
     // The rotated kit replaces the old one: no other kit stays beside it.
     if (brings_rotated_kit(s, nq.parties, 0) && kit_count(nq.parties, 0, 0) != 1) { return refuse("reshare keeps another kit beside the rotated one"); }
+    if (!parties_suite_ok(nq.parties, s.suite, 0)) { return refuse("reshare parties without the log suite's keys (SPEC 6.3.6)"); }
+    if (!keys_kept(s, nq.parties, 0)) { return refuse("reshare changed a party's suite-2 keys (SPEC 6.3.6)"); }
     List(Party) everyone = s.quorum.parties.concat(nq.parties);
-    List(List(Int)) all_signers = valid_signers(e.sigs, everyone, false, e.encoded, 0, []);
+    List(List(Int)) all_signers = valid_signers(e.sigs, everyone, false, e.encoded, 0, [], s.suite, e.sigs2);
     // At least t of the old quorum, and every party that took part (SPEC
     // 8.2): every new party but the offline ones, the kit and guardians,
     // whose material the online parties compute and wrap (SPEC 10.6).
@@ -1246,6 +1476,35 @@ Result(LogState, SymbolonError) do_reshare(LogState s, SignedEvent e, List(Int) 
         return refuse("reshare not signed by every online new party");
     }
     return Ok(apply_effect(s, e.payload.body, dig, e.payload.next_recovery_key_digests));
+}
+
+// Each party of `ps` that was in the quorum or proposed keeps the LK and
+// KK it had there (SPEC 6.3.6): suite-2 keys change only by removing a
+// party and adding it again.
+Bool keys_kept(LogState s, List(Party) ps, Int i) {
+    if (i >= ps.len()) { return true; }
+    Party p = ps[i];
+    Option(Party) old = party_by_id(s.quorum.parties, p.id, 0);
+    Option(Party) prop = party_by_id(s.proposed, p.id, 0);
+    Party was = old else { prop else { p } };
+    if (!bytes_eq(was.sig2_key, p.sig2_key) || !bytes_eq(was.kem2_key, p.kem2_key)) { return false; }
+    return keys_kept(s, ps, i + 1);
+}
+
+Option(Party) party_by_auth_key(List(Party) ps, List(Int) k, Int i) {
+    if (i >= ps.len()) { return None; }
+    if (bytes_eq(ps[i].auth_key, k)) { return Some(ps[i]); }
+    return party_by_auth_key(ps, k, i + 1);
+}
+
+// In suite 2 the revealed key's ES256 signature is not enough: the kit
+// party whose authentication key it is signs with its LK too (SPEC 6.3.6, B-03).
+Bool kit_second_ok(LogState s, SignedEvent e, List(Int) k) {
+    if (s.suite < 2) { return true; }
+    return match party_by_auth_key(s.quorum.parties, k, 0) {
+        None => false,
+        Some(kp) => kp.kind == party_kind_kit() && second_ok(s.suite, e.sigs2, kp, e.encoded)
+    };
 }
 
 // The kit's recovery key: one field 6 names, or (R4-5) the quorum's own
@@ -1260,7 +1519,8 @@ Bool kit_authorized(LogState s, SignedEvent e, List(List(Int)) next_digests, Opt
         Some(k) => key_ok(k)
                    && (has_bytes(s.recovery_digests, sha256_bytes(k), 0) || old_kit_in_window(s, sha256_bytes(k)))
                    && !has_bytes(next_digests, sha256_bytes(k), 0)
-                   && signed_by_key(e.sigs, k, e.encoded, 0),
+                   && signed_by_key(e.sigs, k, e.encoded, 0)
+                   && kit_second_ok(s, e, k),
         None => false
     };
 }
@@ -1275,9 +1535,9 @@ Bool old_kit_in_window(LogState s, List(Int) d) {
     return match op { None => false, Some(p) => p.kind == party_kind_kit() };
 }
 
-Bool guardians_authorized(SignedEvent e, RecoverBodyInner r, Bool closure(EventPayload) approvals_ok) {
+Bool guardians_authorized(LogState s, SignedEvent e, RecoverBodyInner r, Bool closure(EventPayload) approvals_ok) {
     return !opt_present(r.revealed_recovery_key)
-        && signed_by_any(e.sigs, r.new_parties, e.encoded, 0)
+        && signed_by_any(e.sigs, r.new_parties, e.encoded, 0, s.suite, e.sigs2)
         && approvals_ok(e.payload);
 }
 
@@ -1286,6 +1546,7 @@ Result(LogState, SymbolonError) do_recover(LogState s, SignedEvent e, List(Int) 
     if (r.new_parties.len() < 1 || r.new_parties.len() > 8) { return refuse("recover party count"); }
     if (!ids_distinct(r.new_parties, 0) || !parties_ok(r.new_parties, 0)) { return refuse("recover parties"); }
     if (device_count(r.new_parties, 0, 0) < 1) { return refuse("recover without a device"); }
+    if (!parties_suite_ok(r.new_parties, s.suite, 0)) { return refuse("recover parties without the log suite's keys (SPEC 6.3.6)"); }
     if (ep.next_recovery_key_digests.len() < 1) { return refuse("recover without new digests"); }
     // One recover at a time (SPEC 13.4): otherwise whoever holds the kit
     // could file a recover at every next sequence, as fast as each one is
@@ -1294,7 +1555,7 @@ Result(LogState, SymbolonError) do_recover(LogState s, SignedEvent e, List(Int) 
     Bool authorized = if (r.path == recover_path_kit()) {
         kit_authorized(s, e, ep.next_recovery_key_digests, r.revealed_recovery_key)
     } else {
-        r.path == recover_path_guardians() && guardians_authorized(e, r, approvals_ok)
+        r.path == recover_path_guardians() && guardians_authorized(s, e, r, approvals_ok)
     };
     if (!authorized) { return refuse("recover not authorized"); }
     Int mult = if (s.vetoes >= 2) { 4 } else { 1 };
@@ -1302,7 +1563,7 @@ Result(LogState, SymbolonError) do_recover(LogState s, SignedEvent e, List(Int) 
         .seq = ep.sequence,
         .ready_at = s.last_time + (Int)s.policy.recovery_delay_sec * mult,
         .body = ep.body, .event_digest = dig, .next_digests = ep.next_recovery_key_digests, .kit = true,
-        .signers = [], .forced = true, .time = s.last_time };
+        .signers = [], .forced = true, .time = s.last_time, .signed = s.time_signed };
     return Ok(with_pending(s, s.pending.concat([p])));
 }
 
@@ -1311,7 +1572,7 @@ Result(LogState, SymbolonError) do_veto_found(LogState s, Int dev_sigs, UInt(64)
     Bool kitev = is_recover_body(p.body) || p.kit;
     Int need = if (kitev && s.vetoes >= 2) { 2 } else { 1 };
     if (dev_sigs < need) { return refuse("veto without enough device signatures"); }
-    LogState removed_p = with_pending(s, pending_without(s.pending, target, 0, ListBuf()));
+    LogState removed_p = with_vetoed(with_pending(s, pending_without(s.pending, target, 0, ListBuf())), p);
     // A vetoed authority event keeps its signers' place against the cap
     // until its delay would have run (over_delayed_cap).
     Bool held = !kitev && !is_remove_body(p.body) && p.signers.len() > 0;
@@ -1371,7 +1632,7 @@ Result(LogState, SymbolonError) do_confirm_found(LogState s, SignedEvent e, UInt
     if (p.forced) { return refuse("a set-policy that weakens the policy cannot be confirmed: it is always delayed"); }
     List(Party) live = not_removed(s.quorum.parties, s.removed, 0, ListBuf());
     List(Party) able = not_removed(live, pending_removals(s.pending, 0, []), 0, ListBuf());
-    List(List(Int)) by = valid_signers(e.sigs, able, true, e.encoded, 0, []);
+    List(List(Int)) by = valid_signers(e.sigs, able, true, e.encoded, 0, [], s.suite, e.sigs2);
     List(List(Int)) orig = ids_among(p.signers, able, 0, []);
     Int fresh = keys_not_in(by, orig, 0, []);
     if (fresh < 1) { return refuse("confirm without a device that did not sign the pending event"); }
@@ -1394,24 +1655,90 @@ List(List(Int)) ids_among(List(List(Int)) ids, List(Party) ps, Int i, List(List(
     return ids_among(ids, ps, i + 1, if (known_party(party_by_id(ps, ids[i], 0))) { acc.concat([ids[i]]) } else { acc });
 }
 
+// Device signatures of the quorum's parties that are not removed, under
+// the suite: a removed device no longer authorizes, vetoes or delays (R2W-6).
+Int dev_sigs_of(LogState s, SignedEvent e) {
+    return valid_signers(e.sigs, not_removed(s.quorum.parties, s.removed, 0, ListBuf()), true, e.encoded, 0, [], s.suite, e.sigs2).len();
+}
+
 Result(LogState, SymbolonError) apply_body(LogState s, SignedEvent e, List(Int) dig, Bool closure(EventPayload) approvals_ok) {
     EventBody body = e.payload.body;
-    // Device signatures of the quorum's parties that are not removed: a
-    // removed device no longer authorizes, vetoes or delays (R2W-6).
-    Int dev_sigs = valid_signers(e.sigs, not_removed(s.quorum.parties, s.removed, 0, ListBuf()), true, e.encoded, 0, []).len();
     return match body {
         InceptionBody(_, _) => refuse("inception only as event 0"),
-        ProposePartyBody(party, _) => do_propose(s, e, dig, dev_sigs, party),
-        RemovePartyBody(id) => do_remove(s, e, dig, dev_sigs, id),
-        SetPolicyBody(np) => do_set_policy(s, e, dig, dev_sigs, np),
-        RotateRecoveryBody => do_rotate(s, e, dig, dev_sigs),
-        MigrateBody(_) => refuse("unsupported suite"),
+        ProposePartyBody(party, _) => do_propose(s, e, dig, dev_sigs_of(s, e), party),
+        RemovePartyBody(id) => do_remove(s, e, dig, dev_sigs_of(s, e), id),
+        SetPolicyBody(np) => do_set_policy(s, e, dig, dev_sigs_of(s, e), np),
+        RotateRecoveryBody => do_rotate(s, e, dig, dev_sigs_of(s, e)),
+        MigrateBody(to, pb, wb) => do_migrate(s, e, to, pb, wb),
         ReshareBody(nq) => do_reshare(s, e, dig, nq),
         RecoverBody(r) => do_recover(s, e, dig, r, approvals_ok),
-        VetoBody(target) => do_veto(s, dev_sigs, target),
+        VetoBody(target) => do_veto(s, dev_sigs_of(s, e), target),
         PartyKeyBody(id, k) => do_party_key(s, e, id, k),
         ConfirmBody(target, tdig) => do_confirm(s, e, target, tdig)
     };
+}
+
+// ----------------------------------------------------------------------------
+// Migrate (SPEC 6.3.6)
+// ----------------------------------------------------------------------------
+
+// Each party but guardians is bound once, with keys of the right sizes,
+// and signs with ES256 under its authentication key and with the
+// composite signature under the LK bound for it.
+Bool bound_and_signed(List(Party) ps, List(PqBinding) pb, SignedEvent e, Int i) {
+    if (i >= ps.len()) { return true; }
+    Party p = ps[i];
+    if (p.kind == party_kind_guardian()) { return bindings_named(pb, p.id, 0, 0) == 0 && bound_and_signed(ps, pb, e, i + 1); }
+    Option(PqBinding) ob = binding_of(pb, p.id, 0);
+    Bool ok = match ob {
+        None => false,
+        Some(b) => bindings_named(pb, p.id, 0, 0) == 1 && pq_sizes(b.lk, b.kk)
+                   && signed_by_key(e.sigs, p.auth_key, e.encoded, 0)
+                   && sig2_by(e.sigs2, p.id, b.lk, e.encoded, 0)
+    };
+    return ok && bound_and_signed(ps, pb, e, i + 1);
+}
+
+Int bindable(List(Party) ps, Int i, Int acc) {
+    if (i >= ps.len()) { return acc; }
+    return bindable(ps, i + 1, acc + if (ps[i].kind == party_kind_guardian()) { 0 } else { 1 });
+}
+
+// Each witness of the policy once, by its suite-1 key, with an LK.
+Bool witnesses_bound_ok(List(WitnessRef) ws, List(PqBinding) wb, Int i) {
+    if (i >= ws.len()) { return true; }
+    Option(PqBinding) ob = binding_of(wb, ws[i].key, 0);
+    Bool ok = match ob { None => false, Some(b) => bindings_named(wb, ws[i].key, 0, 0) == 1 && b.lk.len() == lk_len() && b.kk.len() == 0 };
+    return ok && witnesses_bound_ok(ws, wb, i + 1);
+}
+
+List(Party) parties_bound(List(Party) ps, List(PqBinding) pb, Int i, ListBuf(Party) acc) {
+    if (i >= ps.len()) { return acc.finish(); }
+    Party p = ps[i];
+    Option(PqBinding) ob = binding_of(pb, p.id, 0);
+    Party q = match ob {
+        None => p,
+        Some(b) => Party {.id = p.id, .kind = p.kind, .auth_key = p.auth_key, .hpke_key = p.hpke_key, .label = p.label, .attestation = p.attestation, .sig2_key = b.lk, .kem2_key = b.kk}
+    };
+    return parties_bound(ps, pb, i + 1, acc.push(q));
+}
+
+// The witness co-signatures were checked by step under the keys bound here.
+Result(LogState, SymbolonError) do_migrate(LogState s, SignedEvent e, UInt(8) to, List(PqBinding) pb, List(PqBinding) wb) {
+    if (s.suite >= 2) { return refuse("the log is at suite 2 already: a second migrate is refused (no downgrade)"); }
+    if (to != 2) { return refuse("unsupported suite"); }
+    if (s.pending.len() > 0 || s.proposed.len() > 0) { return refuse("migrate while an event is pending or a party proposed"); }
+    if (pb.len() != bindable(s.quorum.parties, 0, 0)) { return refuse("migrate must bind every party but guardians, each once"); }
+    if (!bound_and_signed(s.quorum.parties, pb, e, 0)) { return refuse("migrate not bound or signed by every party under both keys"); }
+    if (wb.len() != s.policy.witnesses.len() || !witnesses_bound_ok(s.policy.witnesses, wb, 0)) { return refuse("migrate must bind every witness, each once"); }
+    Quorum q = s.quorum;
+    Quorum nq = Quorum {.parties = parties_bound(q.parties, pb, 0, ListBuf()), .t = q.t, .root_pubkey = q.root_pubkey, .epoch = q.epoch,
+                        .transcript_digest = q.transcript_digest, .kv_commits = q.kv_commits};
+    Policy p = s.policy;
+    Policy np = Policy {.device_sigs_for_authority = p.device_sigs_for_authority, .recovery_delay_sec = p.recovery_delay_sec, .guardians = p.guardians,
+                        .guardian_threshold = p.guardian_threshold, .witnesses = witnesses_bound(p.witnesses, wb, 0, ListBuf()),
+                        .duress_window_sec = p.duress_window_sec, .sequencer = p.sequencer, .cosigner_policy = p.cosigner_policy};
+    return Ok(migrated(s, nq, np));
 }
 
 // Digests in field 6 must not change except through rotate-recovery or recover.
@@ -1432,25 +1759,31 @@ Bool digests_eq(List(List(Int)) a, List(List(Int)) b, Int i) {
 }
 
 Result(LogState, SymbolonError) step(LogState s, SignedEvent e, List(Int) l, Bool closure(EventPayload) approvals_ok) {
-    Int t = witness_time(e.cosigs, s.policy, l, e.payload.sequence, sha256_bytes(e.encoded))?;
-    return step_at(s, e, l, t, approvals_ok);
+    TimeInfo ti = event_witness_time(e, s.policy.witnesses, s.suite, l)?;
+    return step_at(s, e, l, ti.t, ti.signed, approvals_ok);
 }
 
-// One event at witness time `t`: every check of `step` but the event's own
-// co-signatures.
-Result(LogState, SymbolonError) step_at(LogState s, SignedEvent e, List(Int) l, Int t, Bool closure(EventPayload) approvals_ok) {
+// One event at witness time `t` (`t_signed`: whether the witnesses signed
+// it, B-01): every check of `step` but the event's own co-signatures. A
+// witness checking an event before it co-signs passes its own time, which
+// it is about to sign.
+Result(LogState, SymbolonError) step_at(LogState s, SignedEvent e, List(Int) l, Int t, Bool t_signed, Bool closure(EventPayload) approvals_ok) {
     EventPayload ep = e.payload;
     List(Int) dig = sha256_bytes(e.encoded);
     if (t < s.last_time) { return refuse("witness time went backwards"); }
-    LogState settled = settle(s, t);
+    // Once a log's time has been signed, every later event's must be (B-01).
+    if (s.timed && !t_signed) { return refuse("the witness time is not signed, in a log whose times are (B-01)"); }
+    LogState settled = settle(s, t, t_signed);
     if (ep.sequence != settled.next_seq) { return refuse("sequence"); }
-    if (ep.suite != 1) { return refuse("suite"); }
+    // The suite in force, in either direction: a suite-1 event after a
+    // migrate is a downgrade, a suite-2 one before it a forgery (SPEC 6.3.6).
+    if (ep.suite != settled.suite) { return refuse("suite"); }
     if (!opt_bytes_is(ep.log_id, l)) { return refuse("log id"); }
     if (!opt_bytes_is(ep.predecessor_digest, settled.prev_digest)) { return refuse("predecessor digest"); }
     if (!field6_stable(settled, ep)) { return refuse("recovery-key digests changed without rotate or recover"); }
-    if (e.sigs.len() > sigs_max(settled, ep.body)) { return refuse("more signatures than parties that could sign"); }
+    if (e.sigs.len() > sigs_max(settled, ep.body) || e.sigs2.len() > sigs_max(settled, ep.body)) { return refuse("more signatures than parties that could sign"); }
     // Delays run from this event's own witness time (A-07).
-    LogState applied = apply_body(with_time(settled, t), e, dig, approvals_ok)?;
+    LogState applied = apply_body(with_time(settled, t, t_signed), e, dig, approvals_ok)?;
     return Ok(advance(applied, dig, t, e.cosigs));
 }
 
@@ -1466,7 +1799,7 @@ Result(LogState, SymbolonError) start_at(SignedEvent e0, List(Int) l, Bool pre, 
     EventPayload ep = e0.payload;
     List(Int) dig = sha256_bytes(e0.encoded);
     if (!bytes_eq(dig, l)) { return refuse("H(E0) is not the log id"); }
-    if (ep.sequence != 0 || ep.suite != 1) { return refuse("E0 sequence or suite"); }
+    if (ep.sequence != 0 || ep.suite < 1 || ep.suite > 2) { return refuse("E0 sequence or suite"); }
     if (opt_present(ep.log_id) || opt_present(ep.predecessor_digest)) { return refuse("E0 carries a log id or predecessor"); }
     if (ep.next_recovery_key_digests.len() < 1) { return refuse("E0 without recovery digests"); }
     EventBody e0_body = ep.body;
@@ -1479,18 +1812,23 @@ Result(LogState, SymbolonError) start_at(SignedEvent e0, List(Int) l, Bool pre, 
 Result(LogState, SymbolonError) start_inception(SignedEvent e0, List(Int) l, List(Int) dig, Quorum q, Policy pol, Bool pre, Int now) {
     EventPayload ep = e0.payload;
     if (!quorum_ok(q) || !policy_ok(pol, q, 0, [])) { return refuse("E0 quorum or policy"); }
-    Result(Int, SymbolonError) wt = if (pre) { Ok(now) } else { witness_time(e0.cosigs, pol, l, 0, dig) };
-    Int t = wt?;
+    // A log may start at suite 2 (SPEC 6.3.6): its parties and witnesses
+    // carry their suite-2 keys and its signatures follow 6.3.5.
+    if (!parties_suite_ok(q.parties, ep.suite, 0) || !witnesses_suite_ok(pol.witnesses, ep.suite, 0)) { return refuse("E0 keys do not fit its suite"); }
+    // Before its co-signatures, at the time the witness will sign.
+    Result(TimeInfo, SymbolonError) wt = if (pre) { Ok(TimeInfo {.t = now, .signed = true}) } else { witness_time_info(e0.cosigs, e0.cosigs2, pol.witnesses, l, 0, dig, ep.suite) };
+    TimeInfo ti = wt?;
+    Int t = ti.t;
     if (!policy_ok(pol, q, t, [])) { return refuse("E0 policy: from the release cutover on, each witness key once, each URL canonical (SPEC 20.3)"); }
     // E0 is signed by every party of its own quorum.
-    if (e0.sigs.len() > q.parties.len() + 1) { return refuse("more signatures than parties that could sign"); }
-    List(List(Int)) signers = valid_signers(e0.sigs, q.parties, false, e0.encoded, 0, []);
+    if (e0.sigs.len() > q.parties.len() + 1 || e0.sigs2.len() > q.parties.len() + 1) { return refuse("more signatures than parties that could sign"); }
+    List(List(Int)) signers = valid_signers(e0.sigs, q.parties, false, e0.encoded, 0, [], ep.suite, e0.sigs2);
     if (signers.len() < q.parties.len()) { return refuse("E0 not signed by every party"); }
     return Ok(LogState {
         .quorum = q, .policy = pol, .recovery_digests = ep.next_recovery_key_digests,
         .proposed = [], .removed = [], .pending = [], .vetoes = 0,
         .prev_digest = dig, .next_seq = 1, .last_time = t, .last_cosigs = e0.cosigs, .rotated_to = [],
-        .key_times = [], .slots = [] });
+        .key_times = [], .slots = [], .suite = ep.suite, .vetoed = [], .timed = ti.signed, .time_signed = ti.signed });
 }
 
 Result(LogState, SymbolonError) run(LogState s, List(SignedEvent) events, List(Int) l, Bool closure(EventPayload) approvals_ok, Int i) {
@@ -1507,14 +1845,56 @@ pub Result(VerifiedHead, SymbolonError) il_verify(List(Int) l, List(SignedEvent)
     if (events.len() < 1) { return Err(ErrInvalidLog("empty log")); }
     LogState s0 = start(events[0], l)?;
     LogState s1 = run(s0, events, l, approvals_ok, 1)?;
-    if (now < s1.last_time) { return Err(ErrInvalidLog("now precedes the last event")); }
-    LogState fin = settle(s1, now);
+    // A negative `now`: at the last event's own witness time.
+    Int at = if (now < 0) { s1.last_time } else { now };
+    if (at < s1.last_time) { return Err(ErrInvalidLog("now precedes the last event")); }
+    // `now` is a signed witness time (the nonce query of SPEC 13.4); a
+    // negative one stands for the last event's own time.
+    LogState fin = settle(s1, at, now >= 0 || s1.time_signed);
     return Ok(VerifiedHead {
         .head = LogHead {
             .log_id = l, .sequence = fin.next_seq - 1, .digest = fin.prev_digest,
             .quorum = fin.quorum, .policy = fin.policy },
         .witness_cosigs = fin.last_cosigs,
-        .pending = pending_seqs(fin.pending, 0, ListBuf()) });
+        .pending = pending_seqs(fin.pending, 0, ListBuf()),
+        .suite = fin.suite, .time = fin.last_time, .pending_info = pending_infos(fin.pending, 0, ListBuf()),
+        .vetoes = fin.vetoes, .vetoed = fin.vetoed });
+}
+
+Int body_tag(EventBody b) {
+    return match b {
+        InceptionBody(_, _) => 0, ProposePartyBody(_, _) => 1, RemovePartyBody(_) => 2, ReshareBody(_) => 3,
+        SetPolicyBody(_) => 4, RotateRecoveryBody => 5, RecoverBody(_) => 6, VetoBody(_) => 7, MigrateBody(_, _, _) => 10,
+        PartyKeyBody(_, _) => 11, ConfirmBody(_, _) => 12
+    };
+}
+
+List(PendingInfo) pending_infos(List(Pending) ps, Int i, ListBuf(PendingInfo) acc) {
+    if (i >= ps.len()) { return acc.finish(); }
+    return pending_infos(ps, i + 1, acc.push(PendingInfo {.seq = ps[i].seq, .tag = body_tag(ps[i].body), .ready_at = ps[i].ready_at}));
+}
+
+// What a party checks before it signs a migrate (SPEC 6.3.6): the payload
+// is the migrate of `vh`'s log at its next sequence, from suite 1, and binds
+// exactly `lk` and `kk` for `party`.
+pub Bool migrate_binds(EventPayload p, VerifiedHead vh, List(Int) party, List(Int) lk, List(Int) kk) {
+    EventBody b = p.body;
+    Bool at_head = p.sequence == vh.head.sequence + 1 && opt_bytes_is(p.predecessor_digest, vh.head.digest) && opt_bytes_is(p.log_id, vh.head.log_id)
+                   && p.suite == 1 && vh.suite < 2;
+    return at_head && match b {
+        MigrateBody(s, pb, _) => s == 2 && match binding_of(pb, party, 0) { None => false, Some(x) => bytes_eq(x.lk, lk) && bytes_eq(x.kk, kk) },
+        _ => false
+    };
+}
+
+// The witness time of a log's last event, by the verifier's rules; 0 when
+// the log does not verify.
+pub Int il_last_time(List(Int) l, List(SignedEvent) events) {
+    if (events.len() < 1) { return 0; }
+    return match start(events[0], l) {
+        Err(_) => 0,
+        Ok(a) => match run(a, events, l, lambda(p) { false }, 1) { Err(_) => 0, Ok(s1) => s1.last_time }
+    };
 }
 
 // SPEC 20.3: what a witness checks before it co-signs `e` as the next event
@@ -1561,8 +1941,8 @@ pub Result(NextOk, SymbolonError) il_next(List(Int) l, List(SignedEvent) before,
 // il_extend): what a witness that keeps its verified state checks.
 pub Result(NextOk, SymbolonError) il_next_from(List(Int) l, LogState s1, SignedEvent e, Int now, Bool closure(EventPayload) approvals_ok) {
     Int t = if (now > s1.last_time) { now } else { s1.last_time };
-    LogState s2 = step_at(s1, e, l, t, approvals_ok)?;
-    LogState st = settle(s1, t);
+    LogState s2 = step_at(s1, e, l, t, true, approvals_ok)?;
+    LogState st = settle(s1, t, true);
     return Ok(NextOk {.time = t, .sequencer = s1.policy.sequencer, .witnesses = witnesses_distinct(s1.policy.witnesses), .claimless = il_claimless(st, e)});
 }
 
@@ -1648,7 +2028,7 @@ pub Bool il_lapsed(List(Int) l, List(SignedEvent) before, SignedEvent e, Int now
 
 Bool invalid_at(LogState s1, SignedEvent e, List(Int) l, Int now) {
     Int t = if (now > s1.last_time) { now } else { s1.last_time };
-    return match step_at(s1, e, l, t, lambda(x) { false }) { Ok(_) => false, Err(_) => true };
+    return match step_at(s1, e, l, t, true, lambda(x) { false }) { Ok(_) => false, Err(_) => true };
 }
 
 Bool invalid_after(LogState s1, SignedEvent e, List(Int) l, Int now, List(Pending) ps, Int i) {
@@ -1707,7 +2087,7 @@ pub List(Party) il_proposed(List(Int) l, List(SignedEvent) events, Int now, Bool
         Err(_) => [],
         Ok(a) => match run(a, events, l, approvals_ok, 1) {
             Err(_) => [],
-            Ok(s1) => if (now < s1.last_time) { [] } else { settle(s1, now).proposed }
+            Ok(s1) => if (now >= 0 && now < s1.last_time) { [] } else { settle(s1, if (now < 0) { s1.last_time } else { now }, now >= 0 || s1.time_signed).proposed }
         }
     };
 }
@@ -1726,7 +2106,7 @@ pub Option(Membership) il_membership(List(Int) l, List(SignedEvent) events, Int 
         Err(_) => None,
         Ok(a) => match run(a, events, l, approvals_ok, 1) {
             Err(_) => None,
-            Ok(s1) => if (now < s1.last_time) { None } else { membership_of(settle(s1, now)) }
+            Ok(s1) => if (now < s1.last_time) { None } else { membership_of(settle(s1, now, true)) }
         }
     };
 }
@@ -1747,7 +2127,7 @@ pub List(PendingEvent) il_pending_events(List(Int) l, List(SignedEvent) events, 
         Err(_) => [],
         Ok(a) => match run(a, events, l, approvals_ok, 1) {
             Err(_) => [],
-            Ok(s1) => pending_events(settle(s1, if (now < s1.last_time) { s1.last_time } else { now }).pending, 0, ListBuf())
+            Ok(s1) => pending_events(settle(s1, if (now < s1.last_time) { s1.last_time } else { now }, now >= s1.last_time || s1.time_signed).pending, 0, ListBuf())
         }
     };
 }

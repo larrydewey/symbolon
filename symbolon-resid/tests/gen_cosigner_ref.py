@@ -101,7 +101,7 @@ import "crypto.resid";
 Str hx(List(Int) b) {{ return hex_encode(b); }}
 
 Party pt(List(Int) id, UInt(8) kind, List(Int) key) {{
-    return Party {{ .id = id, .kind = kind, .auth_key = key, .hpke_key = [], .label = "p", .attestation = NoAttestation }};
+    return Party {{ .id = id, .kind = kind, .auth_key = key, .hpke_key = [], .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = [] }};
 }}
 
 LogHead head_at(UInt(64) seq, List(Int) dig) {{
@@ -116,7 +116,7 @@ LogHead head_at(UInt(64) seq, List(Int) dig) {{
     return LogHead {{ .log_id = {L(log_id)}, .sequence = seq, .digest = dig, .quorum = q, .policy = p }};
 }}
 
-VerifiedHead vh(UInt(64) seq, List(Int) dig) {{ return VerifiedHead {{ .head = head_at(seq, dig), .witness_cosigs = [], .pending = [] }}; }}
+VerifiedHead vh(UInt(64) seq, List(Int) dig) {{ return VerifiedHead {{ .head = head_at(seq, dig), .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = [] }}; }}
 
 CosignerState fresh() {{
     return cosigner_new(vh(9, {L(digest)}), [DuressKey {{ .party = {L(a_id)}, .subkey = {L(a_dur_pub)} }}]);
@@ -281,4 +281,124 @@ test "the held head moves forward only" {{
     expect(moved(fresh(), vh(8, {L(rb(32))}))).toEqual("log: rollback");
 }}
 '''
+
+# Application grants (SPEC 12.5): request kind 9, budgets per purpose.
+APP = 9
+
+
+def app_tbs(sid, purpose, dg, epoch, who):
+    return arr([tstr('symbolon v1 cosign app'), bstr(sid), tstr(purpose), bstr(dg), uint(epoch), bstr(who)])
+
+
+def app_req(key, who, purpose='hythe unlock', epoch=EPOCH, sid=None, dg=None, flip=False):
+    sid = sid or rb(32)
+    dg = dg or rb(32)
+    sg = bytearray(sign(key, app_tbs(sid, purpose, dg, epoch, who)))
+    if flip: sg[9] ^= 1
+    return (f'AppRequest {{ .session_id = {L(sid)}, .purpose = "{purpose}", .digest = {L(dg)}, .epoch = {epoch}, '
+            f'.requester = {L(who)}, .sig = {L(sg)} }}')
+
+
+def grant_tbs(log, epoch, sid, purpose, dg, who, restricted, time):
+    return arr([tstr('symbolon v1 cosign grant'), bstr(log), uint(epoch), bstr(sid), tstr(purpose), bstr(dg), bstr(who),
+                b'\xf5' if restricted else b'\xf4', uint(time)])
+
+
+g_sid, g_dg = rb(32), rb(32)
+g_tbs = grant_tbs(log_id, EPOCH, g_sid, 'hythe unlock', g_dg, a_id, False, 7000)
+g_sig = sign(x_dk, g_tbs)
+G = (f'AppGrant {{ .log_id = {L(log_id)}, .epoch = {EPOCH}, .session_id = {L(g_sid)}, .purpose = "hythe unlock", '
+     f'.digest = {L(g_dg)}, .requester = {L(a_id)}, .restricted = false, .time = 7000 }}')
+a = lambda *x, **k: app_req(*x, **k)
+
+out += f"""
+// ─── Application grants (SPEC 12.5) ─────────────────────────────────
+
+// The head of fresh(), with grants for "hythe unlock" limited to 2 an hour
+// and "hythe sealed" turned off.
+CosignerState fresh_grants() {{
+    LogHead h = head_at(9, {L(digest)});
+    Policy p = Policy {{
+        .device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0, .witnesses = [], .duress_window_sec = 600,
+        .cosigner_policy = CosignerLimits(Limits {{ .sign = 3, .eval = 60, .purposes = [PurposeLimit {{ .purpose = "hythe sealed", .per_hour = 0 }}, PurposeLimit {{ .purpose = "hythe unlock", .per_hour = 2 }}] }}) }};
+    LogHead h2 = LogHead {{ .log_id = h.log_id, .sequence = h.sequence, .digest = h.digest, .quorum = h.quorum, .policy = p }};
+    return cosigner_new(VerifiedHead {{ .head = h2, .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = [] }},
+                        [DuressKey {{ .party = {L(a_id)}, .subkey = {L(a_dur_pub)} }}]);
+}}
+
+Str gsaid(AppOutcome o) {{ return match o {{ Granted(_, r) => if (r) {{ "restricted" }} else {{ "granted" }}, AppRefused(_, e) => err_str(e) }}; }}
+CosignerState gst(AppOutcome o) {{ return match o {{ Granted(s, _) => s, AppRefused(s, _) => s }}; }}
+
+test "grant request and grant bytes equal the reference" {{
+    expect(hx(app_request_tbs({L(g_sid)}, "hythe unlock", {L(g_dg)}, {EPOCH}, {L(a_id)}))).toEqual({H(app_tbs(g_sid, 'hythe unlock', g_dg, EPOCH, a_id))});
+    expect(hx(grant_tbs({G}))).toEqual({H(g_tbs)});
+}}
+
+test "a grant is recorded with its purpose and spends no signing budget" {{
+    CosignerState s1 = gst(cosign_decide_app(fresh(), {a(a_dk, a_id)}, 10));
+    CosignerState s2 = gst(cosign_decide_app(s1, {a(a_dk, a_id)}, 20));
+    CosignerState s3 = gst(cosign_decide_app(s2, {a(a_dk, a_id)}, 30));
+    CosignerState s4 = gst(cosign_decide_app(s3, {a(a_dk, a_id)}, 40));
+    expect(s4.records.len()).toEqual(4);
+    expect(s4.records[3].purpose).toEqual("hythe unlock");
+    expect(s4.records[3].kind).toEqual({APP});
+    expect(grants_used(s4.records, {L(a_id)}, "hythe unlock", 0)).toEqual(4);
+    // CosignerLimit(3): three signatures still go through after four grants.
+    CosignerState t1 = st(cosign_decide(s4, {r(a_dk, a_id)}, 50));
+    CosignerState t2 = st(cosign_decide(t1, {r(a_dk, a_id)}, 60));
+    expect(said(cosign_decide(t2, {r(a_dk, a_id)}, 70))).toEqual("proceed");
+}}
+
+test "each purpose has its own budget: 30 by default, the policy's, or off" {{
+    CosignerPolicy p = fresh_grants().verified.head.policy.cosigner_policy;
+    expect(grant_limit(p, "hythe unlock")).toEqual(2);
+    expect(grant_limit(p, "hythe sealed")).toEqual(0);
+    expect(grant_limit(p, "other app")).toEqual(30);
+    expect(grant_limit(CosignerLimit(3), "hythe unlock")).toEqual(30);
+    CosignerState s1 = gst(cosign_decide_app(fresh_grants(), {a(a_dk, a_id)}, 10));
+    CosignerState s2 = gst(cosign_decide_app(s1, {a(a_dk, a_id)}, 20));
+    expect(gsaid(cosign_decide_app(s2, {a(a_dk, a_id)}, 30))).toEqual("policy: rate limit");
+    // Another device, another purpose, or an hour later: granted.
+    expect(gsaid(cosign_decide_app(s2, {a(b_dk, b_id)}, 30))).toEqual("granted");
+    expect(gsaid(cosign_decide_app(s2, {a(a_dk, a_id, purpose='other app')}, 30))).toEqual("granted");
+    expect(gsaid(cosign_decide_app(s2, {a(a_dk, a_id)}, 3611))).toEqual("granted");
+    expect(gsaid(cosign_decide_app(fresh_grants(), {a(a_dk, a_id, purpose='hythe sealed')}, 10))).toEqual("policy: rate limit");
+}}
+
+test "the duress sub-key's grant is restricted and opens the window" {{
+    AppOutcome o = cosign_decide_app(fresh(), {a(a_dur, a_id)}, {DSTART});
+    expect(gsaid(o)).toEqual("restricted");
+    CosignerState s = gst(o);
+    expect(cosigner_in_duress(s, {DSTART + 1})).toBeTrue();
+    // Grants go on in the window (they are not authority requests); a DK's is not restricted.
+    expect(gsaid(cosign_decide_app(s, {a(b_dk, b_id)}, {DSTART + 2}))).toEqual("granted");
+    expect(gsaid(cosign_decide_app(s, {a(a_dur, a_id)}, {DSTART + 2}))).toEqual("restricted");
+    // Refusals in the window look like an outage.
+    expect(gsaid(cosign_decide_app(s, {a(a_dk, a_id, flip=True)}, {DSTART + 2}))).toEqual("net: cosigner unreachable");
+}}
+
+test "malformed purposes, bad signatures, stale epochs, replays and non-devices are refused" {{
+    expect(gsaid(cosign_decide_app(fresh(), {a(a_dk, a_id, purpose='')}, 1))).toEqual("policy: malformed grant request");
+    expect(gsaid(cosign_decide_app(fresh(), {a(a_dk, a_id, purpose='x' * 65)}, 1))).toEqual("policy: malformed grant request");
+    expect(gsaid(cosign_decide_app(fresh(), {a(a_dk, a_id, flip=True)}, 1))).toEqual("sig: grant request");
+    expect(gsaid(cosign_decide_app(fresh(), {a(b_dk, a_id)}, 1))).toEqual("sig: grant request");
+    expect(gsaid(cosign_decide_app(fresh(), {a(a_dk, a_id, epoch=EPOCH - 1)}, 1))).toEqual("epoch {EPOCH - 1}/{EPOCH}");
+    expect(gsaid(cosign_decide_app(fresh(), {a(a_dk, kit_id)}, 1))).toEqual("policy: requester is not a device of the current quorum");
+    expect(gsaid(cosign_decide_app(fresh(), {a(x_dk, cos_id)}, 1))).toEqual("policy: requester is not a device of the current quorum");
+    CosignerState s = gst(cosign_decide_app(fresh(), {a(a_dk, a_id, sid=REPLAY)}, 1));
+    expect(gsaid(cosign_decide_app(s, {a(a_dk, a_id, sid=REPLAY)}, 2))).toEqual("policy: session identifier seen before");
+}}
+
+test "an application's party checks the grant's signature, digest, log and age" {{
+    VerifiedHead v = vh(9, {L(digest)});
+    expect(grant_valid(v, {G}, {L(g_sig)}, [], {L(g_dg)}, 7100, 300)).toBeTrue();
+    expect(grant_valid(v, {G}, {L(g_sig)}, [], {L(rb(32))}, 7100, 300)).toBeFalse();
+    expect(grant_valid(v, {G}, {L(g_sig)}, [], {L(g_dg)}, 7301, 300)).toBeFalse();
+    expect(grant_valid(v, {G}, {L(bytes([g_sig[0] ^ 1]) + g_sig[1:])}, [], {L(g_dg)}, 7100, 300)).toBeFalse();
+    // Signed as restricted it is another grant: the unrestricted signature does not cover it.
+    AppGrant g2 = AppGrant {{ .log_id = {L(log_id)}, .epoch = {EPOCH}, .session_id = {L(g_sid)}, .purpose = "hythe unlock", .digest = {L(g_dg)}, .requester = {L(a_id)}, .restricted = true, .time = 7000 }};
+    expect(grant_valid(v, g2, {L(g_sig)}, [], {L(g_dg)}, 7100, 300)).toBeFalse();
+}}
+"""
+
 open(os.path.join(HERE, '..', 'src', 'cosigner', 'cosigner_ref_test.resid'), 'w').write(out)

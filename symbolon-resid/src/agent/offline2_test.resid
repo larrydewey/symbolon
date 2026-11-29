@@ -1,0 +1,35 @@
+// The kit's offline material in a suite-2 envelope (SPEC 6.3.4, 10.6).
+
+import "../types.resid";
+import "../core/log.resid";
+import "offline2.resid";
+import "pqkeys.resid";
+import "crypto.resid";
+import "hash.resid";
+
+Party party_with(Int n, UInt(8) kind, PqKeys k) {
+    return Party {.id = sha256_bytes([n]), .kind = kind, .auth_key = [4, n], .hpke_key = [], .label = f"p{n}", .attestation = NoAttestation,
+                  .sig2_key = k.lk, .kem2_key = k.kk};
+}
+
+@requires(declassify)
+test "the kit opens what a quorum party wrapped for its epoch, and nothing else" {
+    PqKeys dk = pq_from(secret_bytes(sha256_bytes([1])), "device");
+    PqKeys kk = kit_pq(sha256_bytes([2]));
+    PqKeys other = pq_from(secret_bytes(sha256_bytes([3])), "device");
+    Party dev = party_with(1, party_kind_device(), dk);
+    Party kit = party_with(2, party_kind_kit(), kk);
+    Party stranger = party_with(3, party_kind_device(), other);
+    List(Int) log = sha256_bytes([9]);
+    Wrapped w = offline_wrap2(log, dev.id, dk, kit, (UInt(32))4, [7, 7, 7]) else { Wrapped {.enc = [], .ct = []} };
+    expect(is_wrap2(w)).toBeTrue();
+    expect(match offline_unwrap2(w, log, kit, kk, (UInt(32))4, [dev, kit]) { None => "", Some(pt) => hex_encode(pt) }).toEqual("070707");
+    // Another epoch, another log, a sender outside the quorum, another kit.
+    expect(match offline_unwrap2(w, log, kit, kk, (UInt(32))5, [dev, kit]) { None => true, Some(_) => false }).toBeTrue();
+    expect(match offline_unwrap2(w, sha256_bytes([8]), kit, kk, (UInt(32))4, [dev, kit]) { None => true, Some(_) => false }).toBeTrue();
+    expect(match offline_unwrap2(w, log, kit, kk, (UInt(32))4, [stranger, kit]) { None => true, Some(_) => false }).toBeTrue();
+    expect(match offline_unwrap2(w, log, kit, other, (UInt(32))4, [dev, kit]) { None => true, Some(_) => false }).toBeTrue();
+    // A wrap from the stranger, with its own keys, does not count for this quorum.
+    Wrapped ws = offline_wrap2(log, dev.id, other, kit, (UInt(32))4, [7, 7, 7]) else { Wrapped {.enc = [], .ct = []} };
+    expect(match offline_unwrap2(ws, log, kit, kk, (UInt(32))4, [dev, kit]) { None => true, Some(_) => false }).toBeTrue();
+}

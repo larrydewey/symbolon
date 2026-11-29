@@ -80,7 +80,7 @@ class Party:
     def resid(self):
         att = 'NoAttestation' if self.att is None else f'Attested(AttestationDigest {{ .format = "{self.att[0]}", .digest = {L(self.att[1])} }})'
         return (f'Party {{ .id = {L(self.id)}, .kind = {self.kind}, .auth_key = {L(self.auth)}, .hpke_key = {L(self.hpke)}, '
-                f'.label = "{self.label}", .attestation = {att} }}')
+                f'.label = "{self.label}", .attestation = {att}, .sig2_key = [], .kem2_key = [] }}')
 
 
 def quorum_cbor(ps, t, root, epoch, td, kv=()):
@@ -103,11 +103,11 @@ def policy_cbor(p):
 
 def policy_resid(p):
     cp = ('NoCosignerPolicy' if p['limit'] is None else f'CosignerLimit({p["limit"]})' if p.get('eval') is None
-          else f'CosignerLimits(Limits {{ .sign = {p["limit"]}, .eval = {p["eval"]} }})')
-    ws = ', '.join(f'WitnessRef {{ .url = "{u}", .key = {L(k)} }}' for u, k in p['witnesses'])
+          else f'CosignerLimits(Limits {{ .sign = {p["limit"]}, .eval = {p["eval"]}, .purposes = [] }})')
+    ws = ', '.join(f'WitnessRef {{ .url = "{u}", .key = {L(k)}, .key2 = [] }}' for u, k in p['witnesses'])
     gs = ', '.join(L(g) for g in p['guardians'])
     return (f'Policy {{ .device_sigs_for_authority = {p["dev"]}, .recovery_delay_sec = {p["delay"]}, .guardians = [{gs}], '
-            f'.guardian_threshold = {p["gt"]}, .witnesses = [{ws}], .duress_window_sec = {p["duress"]}, .cosigner_policy = {cp} }}')
+            f'.guardian_threshold = {p["gt"]}, .witnesses = [{ws}], .duress_window_sec = {p["duress"]}, .sequencer = [], .cosigner_policy = {cp} }}')
 
 
 def payload_cbor(log_id, seq, pred, body_c, digests, t):
@@ -176,9 +176,13 @@ log_id = sha(e0)
 def wmsg(seq, d): return arr([tstr('symbolon v1 witness'), bstr(log_id), uint(seq), bstr(d)])
 
 
+# The timed form (SPEC 20.3, B-01): the witness signs its time too.
+def wmsg_t(seq, d, t): return arr([tstr('symbolon v1 witness timed'), bstr(log_id), uint(seq), bstr(d), uint(t)])
+
+
 def cosigs(seq, d, t):
     return '[' + ', '.join(f'WitnessCosignature {{ .log_id = {L(log_id)}, .sequence = {seq}, .digest = {L(d)}, .witness_key = {L(wit[i][1])}, '
-                           f'.signature = {L(sign(wit[i][0], wmsg(seq, d)))}, .witness_time = {t + i} }}' for i in range(3)) + ']'
+                           f'.signature = {L(sign(wit[i][0], wmsg(seq, d)))}, .witness_time = {t + i}, .signature_t = {L(sign(wit[i][0], wmsg_t(seq, d, t + i)))} }}' for i in range(3)) + ']'
 
 
 def sigs(who, msg): return '[' + ', '.join(f'EventSig {{ .signer = {L(p.id)}, .sig = {L(sign(p.dk, msg))} }}' for p in who) + ']'
@@ -195,13 +199,38 @@ e2 = payload_cbor(log_id, 2, sha(e1), veto_body_c, [sha(kit_pub)], 3000)
 # ─── Other bodies, for the encoder alone ────────────────────────
 
 pol2 = dict(pol, limit=None, guardians=[rb(32), rb(32)], gt=1)
+
+# Suite 2 (SPEC 6.3.3, 6.3.6, 12.5). The encoder does not check key sizes
+# (the verifier does), so short stand-ins keep the vectors readable.
+lk_a, kk_a, lk_w = rb(5), rb(4), rb(6)
+migrate_c = arr([uint(10), uint(2), arr([arr([bstr(A.id), bstr(lk_a), bstr(kk_a)])]),
+                 arr([arr([cose_key(pol['witnesses'][0][1]), bstr(lk_w)])])])
+migrate_r = (f'MigrateBody(2, [PqBinding {{ .id = {L(A.id)}, .lk = {L(lk_a)}, .kk = {L(kk_a)} }}], '
+             f'[PqBinding {{ .id = {L(pol["witnesses"][0][1])}, .lk = {L(lk_w)}, .kk = [] }}])')
+pq_party_c = cmap([(ikey(1), bstr(N.id)), (ikey(2), uint(0)), (ikey(3), cose_key(N.auth)), (ikey(4), cose_key(N.hpke)),
+                   (ikey(5), tstr(N.label)), (ikey(6), NULL), (ikey(7), bstr(lk_a)), (ikey(8), bstr(kk_a))])
+pq_party_r = (f'Party {{ .id = {L(N.id)}, .kind = 0, .auth_key = {L(N.auth)}, .hpke_key = {L(N.hpke)}, '
+              f'.label = "{N.label}", .attestation = NoAttestation, .sig2_key = {L(lk_a)}, .kem2_key = {L(kk_a)} }}')
+# Witness field 3 and cosigner-policy field 4: text keys shorter first.
+ws_pq_c = arr([cmap([(ikey(1), tstr(u)), (ikey(2), cose_key(k)), (ikey(3), bstr(lk_w))]) for u, k in pol['witnesses']])
+cp_pq_c = cmap([(ikey(1), uint(9)), (ikey(2), FALSE), (ikey(3), uint(8)),
+                (ikey(4), cmap([(tstr('hythe sealed'), uint(0)), (tstr('hythe unlock'), uint(12))]))])
+pol_pq_c = cmap([(ikey(1), uint(pol['dev'])), (ikey(2), uint(pol['delay'])), (ikey(3), arr([])), (ikey(4), uint(0)), (ikey(5), ws_pq_c),
+                 (ikey(6), uint(pol['duress'])), (ikey(7), cp_pq_c)])
+ws_pq_r = ', '.join(f'WitnessRef {{ .url = "{u}", .key = {L(k)}, .key2 = {L(lk_w)} }}' for u, k in pol['witnesses'])
+pol_pq_r = (f'Policy {{ .device_sigs_for_authority = {pol["dev"]}, .recovery_delay_sec = {pol["delay"]}, .guardians = [], '
+            f'.guardian_threshold = 0, .witnesses = [{ws_pq_r}], .duress_window_sec = {pol["duress"]}, .sequencer = [], '
+            f'.cosigner_policy = CosignerLimits(Limits {{ .sign = 9, .eval = 8, .purposes = [PurposeLimit {{ .purpose = "hythe unlock", .per_hour = 12 }}, '
+            f'PurposeLimit {{ .purpose = "hythe sealed", .per_hour = 0 }}] }}) }}')
 others = [
     ('set-policy', arr([uint(4), policy_cbor(pol2)]), f'SetPolicyBody({policy_resid(pol2)})'),
     ('propose-party', arr([uint(1), N.cbor(), bstr(td)]), f'ProposePartyBody({N.resid()}, {L(td)})'),
     ('remove-party', arr([uint(2), bstr(B.id)]), f'RemovePartyBody({L(B.id)})'),
     ('reshare', arr([uint(3), quorum_cbor([A, N, KIT, C], 2, root, 2, td)]), f'ReshareBody({quorum_resid([A, N, KIT, C], 2, root, 2, td)})'),
     ('rotate-recovery', arr([uint(5)]), 'RotateRecoveryBody'),
-    ('migrate', arr([uint(10), uint(2)]), 'MigrateBody(2)'),
+    ('migrate', migrate_c, migrate_r),
+    ('propose-party at suite 2', arr([uint(1), pq_party_c, bstr(td)]), f'ProposePartyBody({pq_party_r}, {L(td)})'),
+    ('set-policy with suite-2 witnesses and purposes', arr([uint(4), pol_pq_c]), f'SetPolicyBody({pol_pq_r})'),
     ('veto', veto_body_c, 'VetoBody(1)'),
 ]
 
@@ -278,7 +307,7 @@ test "{name} payload bytes equal the reference" {{
 '''
 out += f'''
 test "a key that is not a SEC1 P-256 point makes the payload unencodable" {{
-    Party bad = Party {{ .id = {L(N.id)}, .kind = 0, .auth_key = [4, 1], .hpke_key = {L(N.hpke)}, .label = "x", .attestation = NoAttestation }};
+    Party bad = Party {{ .id = {L(N.id)}, .kind = 0, .auth_key = [4, 1], .hpke_key = {L(N.hpke)}, .label = "x", .attestation = NoAttestation, .sig2_key = [], .kem2_key = [] }};
     expect(enc_hex({resid_payload(log_id, 3, sha(e0), 'ProposePartyBody(bad, [])', [sha(kit_pub)], 1)})).toEqual("unencodable");
 }}
 
@@ -295,14 +324,14 @@ test "a kit recover made here is the reference's bytes, signed by the kit key" {
     KitKeys k = kit_keys({L(seed)}) else {{ KitKeys {{ .sign_priv = [], .sign_pub = [], .hpke_priv = [], .hpke_pub = [] }} }};
     LogHead h = LogHead {{ .log_id = {L(log_id)}, .sequence = 0, .digest = {L(sha(e0))}, .quorum = {quorum_resid(q0, 2, root, 1, td)}, .policy = {policy_resid(pol)} }};
     Result(SignedEvent, SymbolonError) r = recover_by_kit(h, k, [{", ".join(p.resid() for p in rec_parties)}], [{L(next_kit_digest)}], 2000);
-    SignedEvent e = match r {{ Ok(x) => x, Err(_) => SignedEvent {{ .payload = e0(), .encoded = [], .sigs = [], .cosigs = [] }} }};
+    SignedEvent e = match r {{ Ok(x) => x, Err(_) => SignedEvent {{ .payload = e0(), .encoded = [], .sigs = [], .cosigs = [], .sigs2 = [], .cosigs2 = [] }} }};
     expect(hx(e.encoded)).toEqual({H(e1)});
     expect(ecdsa_verify_raw(P256, Sha256, {L(kit_pub)}, e.encoded, e.sigs[0].sig)).toBeTrue();
 }}
 
-SignedEvent ev0() {{ return SignedEvent {{ .payload = e0(), .encoded = {L(e0)}, .sigs = {sigs(q0, e0)}, .cosigs = {cosigs(0, sha(e0), 1000)} }}; }}
-SignedEvent ev1() {{ return SignedEvent {{ .payload = e1(), .encoded = {L(e1)}, .sigs = [EventSig {{ .signer = {L(KIT.id)}, .sig = {L(sign(kit_k, e1))} }}], .cosigs = {cosigs(1, sha(e1), 2000)} }}; }}
-SignedEvent ev2() {{ return SignedEvent {{ .payload = e2(), .encoded = {L(e2)}, .sigs = {sigs([A], e2)}, .cosigs = {cosigs(2, sha(e2), 3000)} }}; }}
+SignedEvent ev0() {{ return SignedEvent {{ .payload = e0(), .encoded = {L(e0)}, .sigs = {sigs(q0, e0)}, .cosigs = {cosigs(0, sha(e0), 1000)}, .sigs2 = [], .cosigs2 = [] }}; }}
+SignedEvent ev1() {{ return SignedEvent {{ .payload = e1(), .encoded = {L(e1)}, .sigs = [EventSig {{ .signer = {L(KIT.id)}, .sig = {L(sign(kit_k, e1))} }}], .cosigs = {cosigs(1, sha(e1), 2000)}, .sigs2 = [], .cosigs2 = [] }}; }}
+SignedEvent ev2() {{ return SignedEvent {{ .payload = e2(), .encoded = {L(e2)}, .sigs = {sigs([A], e2)}, .cosigs = {cosigs(2, sha(e2), 3000)}, .sigs2 = [], .cosigs2 = [] }}; }}
 
 Str quorum_names(Result(VerifiedHead, SymbolonError) r) {{
     return match r {{ Ok(v) => names(v.head.quorum.parties, 0, ""), Err(e) => "error" }};

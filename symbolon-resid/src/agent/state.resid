@@ -22,11 +22,22 @@ pub type DeviceConfig = {
     List(Int) log_id;
     Int mbox_next;
     List(PartyKeys) peers;               // every party of the quorum, this device included
+    // The device's suite-2 LK and KK (public; SPEC 6.3.2), for flows that
+    // run without the PIN (a recovery's new parties).
+    List(Int) sig2_pub; //@ default, skip_encoding_if = "no_bytes"
+    List(Int) kem2_pub; //@ default, skip_encoding_if = "no_bytes"
 };
 
 // One log event as the relay and the devices store it.
+pub Bool no_sigs(List(EventSig) xs) { return xs.len() == 0; }
+pub Bool no_cosigs(List(WitnessCosignature) xs) { return xs.len() == 0; }
+
 //@ serial
-pub type StoredEvent = { List(Int) encoded; List(EventSig) sigs; List(WitnessCosignature) cosigs; };
+// sigs2, cosigs2: the composite signatures of a suite-2 event (SPEC 6.3.5).
+pub type StoredEvent = { List(Int) encoded; List(EventSig) sigs; List(WitnessCosignature) cosigs;
+    List(EventSig) sigs2; //@ default, skip_encoding_if = "no_sigs"
+    List(WitnessCosignature) cosigs2; //@ default, skip_encoding_if = "no_cosigs"
+};
 
 // A cosigner's public configuration (cosigner.cbor).
 //@ serial

@@ -40,6 +40,8 @@ import "../net/services.resid";
 import "state.resid";
 import "common.resid";
 import "boxseal.resid";
+import "pqkeys.resid";
+import "pqhybrid.resid";
 import "session.resid";
 import "cggmp_store.resid";
 import "kvagent.resid";
@@ -67,11 +69,15 @@ Endpoint mail_of(Cosigner c) { return Endpoint {.host = c.cfg.relay_host, .port 
 @requires(declassify)
 List(Secret(UInt(8))) cos_dk(List(Secret(UInt(8))) root) { return software_key(root, "symbolon v1 cosigner dk"); }
 
+// The cosigner's suite-2 keys (SPEC 6.3.2), from its root key.
+@requires(declassify)
+pub PqKeys cos_pq(List(Secret(UInt(8))) root) { return pq_from(hk(root, "symbolon v1 cosigner hpke", 32), "cosigner"); }
+
 @requires(declassify)
 HpkeKeyPairG(Secret(UInt(8))) cos_hpke(List(Secret(UInt(8))) root) { return hpkeg_derive_keypair(16, hk(root, "symbolon v1 cosigner hpke", 32)); }
 
 @requires(declassify)
-Local me_of(Cosigner c) { return Local {.party = c.cfg.party, .cg = 0, .hpke_sk = cos_hpke(c.root).sk}; }
+Local me_of(Cosigner c) { return Local {.party = c.cfg.party, .cg = 0, .hpke_sk = cos_hpke(c.root).sk, .pq = cos_pq(c.root), .log_id = c.cfg.log_id}; }
 
 // ─── Mail at the relay (SPEC 20.2) ─────────────────────────────
 // The relay takes a message only from a party of the recipient's log, by
@@ -137,7 +143,8 @@ pub Str cosigner_make(Str dir, Str host, Int port, Str ca) {
     CosignerConfig c = CosignerConfig {.relay_host = host, .relay_port = port, .ca = ca, .party = party_of_key(dk), .dk_pub = dk, .hpke_pub = hp,
                                        .log_id = [], .mbox_next = 0, .peers = [], .accept_inception = false};
     if (!save_cfg(dir, c)) { return ""; }
-    return hex_encode(cbor_of_keys(PartyKeys {.party = c.party, .auth_key = dk, .hpke_key = hp}));
+    PqKeys pq = cos_pq(root);
+    return hex_encode(cbor_of_keys(PartyKeys {.party = c.party, .auth_key = dk, .hpke_key = hp, .sig2_key = pq.lk, .kem2_key = pq.kk}));
 }
 
 @requires(filesystem, provision)
@@ -172,7 +179,8 @@ CosignerConfig take_pairing(Str dir, CosignerConfig c) {
     if (c.log_id.len() > 0) { eprintln("cosigner: a pairing after the inception is ignored"); return c; }
     return match keys_of_cbor(cose_hex_decode(k)) {
         None => c,
-        Some(p) => if (save_cfg(dir, with_peers(c, [p], true))) { with_peers(c, [p], true) } else { c }
+        // Before the inception the log is at suite 1: no suite-2 keys yet.
+        Some(p) => if (save_cfg(dir, with_peers(c, strip_pq([p], 0, []), true))) { with_peers(c, strip_pq([p], 0, []), true) } else { c }
     };
 }
 
@@ -190,7 +198,7 @@ CosignerConfig with_log(CosignerConfig c, List(Int) l, Int next) {
 
 List(Remote) remotes_of(List(PartyKeys) ps, Int i, List(Remote) acc) {
     if (i >= ps.len()) { return acc; }
-    return remotes_of(ps, i + 1, acc.concat([Remote {.party = ps[i].party, .cg = i + 1, .hpke_pub = ps[i].hpke_key}]));
+    return remotes_of(ps, i + 1, acc.concat([Remote {.party = ps[i].party, .cg = i + 1, .hpke_pub = ps[i].hpke_key, .lk = ps[i].sig2_key, .kk = ps[i].kem2_key}]));
 }
 
 Int index_of(List(PartyKeys) ps, List(Int) p, Int i) {
@@ -362,6 +370,8 @@ Cosigner handle_all(Cosigner c, List(Got) gs, Int i, List(List(UInt(64))) primes
         WEndDuress(e) => on_end_duress(c, gs[i].from, e),
         WAlertKey(k) => on_alert_key(c, gs[i].from, k),
         WVeto(v) => on_veto(c, gs[i].from, v),
+        WAppGrant(r) => on_app_grant(c, gs[i].from, gs[i].key, r),
+        WMigrateAsk(l) => on_migrate_ask(c, gs[i].from, l),
         _ => c
     };
     return handle_all(h, gs, i + 1, primes, primes2);
@@ -389,7 +399,7 @@ Cosigner cos_fail(Cosigner c, Str m) { eprintln("cosigner: " + m); return c; }
 @requires(network, filesystem, declassify, clock)
 Cosigner run_keygen(Cosigner c, KeygenInvite inv, Int mine, KgStep s, List(Got) early) {
     List(Remote) rs = without_party(remotes_of(inv.parties, 0, []), c.cfg.party, 0, []);
-    Local me = Local {.party = c.cfg.party, .cg = mine + 1, .hpke_sk = cos_hpke(c.root).sk};
+    Local me = Local {.party = c.cfg.party, .cg = mine + 1, .hpke_sk = cos_hpke(c.root).sk, .pq = cos_pq(c.root), .log_id = c.cfg.log_id};
     Seat(KgState) seat = Seat {.me = me, .st = s.state, .round = 1, .out = s.out, .done = false};
     // From the start of the mailbox: batches that arrived with the invite
     // from parties the cosigner did not know yet (the kit) were skipped by
@@ -408,7 +418,7 @@ Cosigner run_keygen(Cosigner c, KeygenInvite inv, Int mine, KgStep s, List(Got) 
 Cosigner keygen_done(Cosigner c, KeygenInvite inv, CgConfig x) {
     if (!put_secret_file(c.dir + "/cg-1.cfg", cg_cfg_encode(x)) || !filesystem.write_bytes(c.dir + "/keygen.sid", inv.session_id)) { return cos_fail(c, "cannot store the configuration"); }
     println("cosigner: key generation done");
-    return Cosigner {.dir = c.dir, .cfg = with_peers(c.cfg, inv.parties, true), .root = c.root, .mail = c.mail};
+    return Cosigner {.dir = c.dir, .cfg = with_peers(c.cfg, strip_pq(inv.parties, 0, []), true), .root = c.root, .mail = c.mail};
 }
 
 pub Result(Stepped(KgState), CgFail) kg_adapt(KgState st, List(ThMsg) msgs) {
@@ -496,7 +506,7 @@ Cosigner on_sign_event(Cosigner c, List(Int) from, List(Int) encoded) {
     // later epoch is in force it is deleted (SPEC 11.3).
     return match op {
         None => cos_fail(c, "event does not decode"),
-        Some(p) => if (p.sequence != 0) { sign_reshare_event(c, from, p, encoded) } else {
+        Some(p) => if (p.sequence != 0) { if (is_migrate(p.body)) { sign_migrate(c, from, p, encoded) } else { sign_reshare_event(c, from, p, encoded) } } else {
             match my_cg(c) {
                 None => cos_fail(c, "no key yet"),
                 Some(x) => sign_inception(c, from, p, encoded, x)
@@ -524,6 +534,43 @@ Cosigner sign_inception(Cosigner c, List(Int) from, EventPayload p, List(Int) en
     println("cosigner: signed the inception event " + hex_encode(sha256_bytes(encoded)));
     _ = kv_promote_inception(c, kvc);
     return Cosigner {.dir = c.dir, .cfg = with_log(c.cfg, sha256_bytes(encoded), c.cfg.mbox_next), .root = c.root, .mail = c.mail};
+}
+
+Bool is_migrate(EventBody b) { return match b { MigrateBody(_, _, _) => true, _ => false }; }
+
+// A migrate to suite 2 (SPEC 6.3.6): a device of the verified quorum asks
+// for this cosigner's suite-2 keys, derived from its root key.
+@requires(network, filesystem, declassify, clock)
+Cosigner on_migrate_ask(Cosigner c, List(Int) from, List(Int) l) {
+    if (c.cfg.log_id.len() == 0 || !bytes_eq(l, c.cfg.log_id)) { return c; }
+    Option(Remote) r = remote_of_party(c, from);
+    PqKeys pq = cos_pq(c.root);
+    PartyKeys k = PartyKeys {.party = c.cfg.party, .auth_key = c.cfg.dk_pub, .hpke_key = c.cfg.hpke_pub, .sig2_key = pq.lk, .kem2_key = pq.kk};
+    _ = match r { None => false, Some(rr) => send_to(mail_of(c), me_of(c), rr, WMigrateKeys(k)) };
+    println("cosigner: gave its suite-2 keys for a migrate");
+    return c;
+}
+
+// The migrate event itself: signed, with ES256 and the composite signature,
+// only when it is the next event of the verified log and binds exactly
+// this cosigner's suite-2 keys.
+@requires(network, filesystem, declassify, clock)
+Cosigner sign_migrate(Cosigner c, List(Int) from, EventPayload p, List(Int) encoded) {
+    Result(VerifiedHead, SymbolonError) rv = cos_log(c);
+    PqKeys pq = cos_pq(c.root);
+    Bool ok = match rv { Err(_) => false, Ok(vh) => migrate_binds(p, vh, c.cfg.party, pq.lk, pq.kk) && device_in(vh.head.quorum.parties, from, 0) };
+    if (!ok) { return cos_fail(c, "not a migrate of this log binding this cosigner's keys"); }
+    List(Int) sig = sw_sign(cos_dk(c.root), encoded).concat(sign_event2(pq, encoded));
+    Option(Remote) r = remote_of_party(c, from);
+    _ = match r { None => false, Some(rr) => send_to(mail_of(c), me_of(c), rr, WEventSig(sig)) };
+    println("cosigner: signed the migrate to suite 2");
+    return c;
+}
+
+Bool device_in(List(Party) ps, List(Int) id, Int i) {
+    if (i >= ps.len()) { return false; }
+    if (bytes_eq(ps[i].id, id)) { return ps[i].kind == party_kind_device(); }
+    return device_in(ps, id, i + 1);
 }
 
 Bool has_me(List(Party) ps, CosignerConfig c, Int i) {
@@ -669,7 +716,7 @@ pub List(Remote) known_of(Cosigner c) { return remotes_of(c.cfg.peers, 0, []).co
 
 List(Remote) transport_remotes(List(DuressKey) ts, Int i, List(Remote) acc) {
     if (i >= ts.len()) { return acc; }
-    return transport_remotes(ts, i + 1, acc.concat([Remote {.party = ts[i].party, .cg = 0, .hpke_pub = ts[i].subkey}]));
+    return transport_remotes(ts, i + 1, acc.concat([Remote {.party = ts[i].party, .cg = 0, .hpke_pub = ts[i].subkey, .lk = [], .kk = []}]));
 }
 
 // Whether `key` is the transport key the peer `from` has in the log (not
@@ -681,14 +728,18 @@ pub Bool peer_key(Cosigner c, List(Int) from, List(Int) key) {
 
 // What a duress profile sends (SPEC 14.2, 14.3, 14.4).
 pub Bool duress_packet(Packet w) {
-    return match w { WSign(_) => true, WSession(_) => true, WBeacon(_) => true, WAlertConfig(_) => true, WEndDuress(_) => true, _ => false };
+    // An application grant too (SPEC 12.5): answered, restricted, under duress.
+    return match w { WSign(_) => true, WSession(_) => true, WBeacon(_) => true, WAlertConfig(_) => true, WEndDuress(_) => true, WAppGrant(_) => true, _ => false };
 }
 
-// `rs` with `party`'s key replaced by `key`.
+// `rs` with `party`'s key replaced by `key`. Another key than the one the
+// head gives (a duress transport key) has no suite-2 keys beside it: the
+// duress profile speaks HPKE (SPEC 14.2).
 List(Remote) keyed(List(Remote) rs, List(Int) party, List(Int) key, Int i, List(Remote) acc) {
     if (i >= rs.len()) { return acc; }
     Remote r = rs[i];
-    return keyed(rs, party, key, i + 1, acc.concat([if (bytes_eq(r.party, party)) { Remote {.party = r.party, .cg = r.cg, .hpke_pub = key} } else { r }]));
+    Bool other = bytes_eq(r.party, party) && !bytes_eq(r.hpke_pub, key);
+    return keyed(rs, party, key, i + 1, acc.concat([if (other) { Remote {.party = r.party, .cg = r.cg, .hpke_pub = key, .lk = [], .kk = []} } else { r }]));
 }
 
 // Now, for the policy (rate limits, duress windows): the witnesses' time.
@@ -707,10 +758,21 @@ Cosigner on_sign(Cosigner c, List(Int) from, List(Int) via, SignInvite inv, List
     Result(VerifiedHead, SymbolonError) rv = cos_log(c);
     // Every answer goes to the key the request came under: the device's
     // transport key, or its duress profile's (SPEC 14.2).
-    Remote back = Remote {.party = from, .cg = 0, .hpke_pub = via};
+    Remote back = back_of(c, from, via);
     return match rv {
         Err(_) => refuse_to(c, back, inv.session_id),
         Ok(vh) => decide(c, back, inv, vh, early)
+    };
+}
+
+// Whom to answer: `from` under the key `via` its request came under. Its
+// suite-2 keys go with its own transport key only; under its duress
+// profile's key it is answered in HPKE (SPEC 14.2).
+pub Remote back_of(Cosigner c, List(Int) from, List(Int) via) {
+    Option(Remote) r = remote_by_party(remotes_of(c.cfg.peers, 0, []), from, 0);
+    return match r {
+        Some(x) => if (bytes_eq(x.hpke_pub, via)) { Remote {.party = from, .cg = 0, .hpke_pub = via, .lk = x.lk, .kk = x.kk} } else { Remote {.party = from, .cg = 0, .hpke_pub = via, .lk = [], .kk = []} },
+        None => Remote {.party = from, .cg = 0, .hpke_pub = via, .lk = [], .kk = []}
     };
 }
 
@@ -770,7 +832,7 @@ List(Remote) quorum_remotes(Quorum q, List(List(Int)) signers, List(Int) me, Int
     if (i >= q.parties.len()) { return acc; }
     Party p = q.parties[i];
     Bool take = !bytes_eq(p.id, me) && in_list(signers, p.id, 0);
-    return quorum_remotes(q, signers, me, i + 1, if (take) { acc.concat([Remote {.party = p.id, .cg = i + 1, .hpke_pub = p.hpke_key}]) } else { acc });
+    return quorum_remotes(q, signers, me, i + 1, if (take) { acc.concat([Remote {.party = p.id, .cg = i + 1, .hpke_pub = p.hpke_key, .lk = p.sig2_key, .kk = p.kem2_key}]) } else { acc });
 }
 
 Bool in_list(List(List(Int)) xs, List(Int) x, Int i) {
@@ -800,7 +862,7 @@ Cosigner run_cosign(Cosigner c, SignInvite inv, Quorum q, CgCtx ctx, List(Got) e
     // The requester by the key its request came under (its duress
     // profile's transport key under duress, SPEC 14.2).
     List(Remote) rs = keyed(quorum_remotes(q, inv.signers, c.cfg.party, 0, []), inv.requester, via, 0, []);
-    Local me = Local {.party = c.cfg.party, .cg = ctx.self, .hpke_sk = cos_hpke(c.root).sk};
+    Local me = Local {.party = c.cfg.party, .cg = ctx.self, .hpke_sk = cos_hpke(c.root).sk, .pq = cos_pq(c.root), .log_id = c.cfg.log_id};
     Seat(ThState) seat = Seat {.me = me, .st = st.state, .round = 1, .out = st.out, .done = false};
     Run(ThState) r = run_session(mail_of(c), inv.session_id, [seat], rs, [Cursor {.party = c.cfg.party, .next = c.cfg.mbox_next}], early,
         lambda(t, msgs) { sign_adapt(t, msgs) }, 120);
@@ -849,7 +911,7 @@ pub List(Remote) session_remotes(List(Party) np, List(Int) receivers, List(Int) 
     if (i >= np.len()) { return acc; }
     Party p = np[i];
     Bool take = has_int(receivers, i + 1, 0) && !bytes_eq(p.id, me);
-    return session_remotes(np, receivers, me, i + 1, if (take) { acc.concat([Remote {.party = p.id, .cg = i + 1, .hpke_pub = p.hpke_key}]) } else { acc });
+    return session_remotes(np, receivers, me, i + 1, if (take) { acc.concat([Remote {.party = p.id, .cg = i + 1, .hpke_pub = p.hpke_key, .lk = p.sig2_key, .kk = p.kem2_key}]) } else { acc });
 }
 
 @requires(network, filesystem, declassify, clock)
@@ -934,7 +996,7 @@ Cosigner run_reshare(Cosigner c, ReshareInvite inv, Quorum q, CgConfig old, Cosi
     return match rs_start(rc) {
         Err(e) => cos_fail(c, "re-share start: " + e.why),
         Ok(st0) => after_reshare(c, inv, run_session(mail_of(c), inv.session_id,
-            [Seat {.me = Local {.party = c.cfg.party, .cg = new_id, .hpke_sk = cos_hpke(c.root).sk}, .st = st0.state, .round = 1, .out = st0.out, .done = false}],
+            [Seat {.me = Local {.party = c.cfg.party, .cg = new_id, .hpke_sk = cos_hpke(c.root).sk, .pq = cos_pq(c.root), .log_id = c.cfg.log_id}, .st = st0.state, .round = 1, .out = st0.out, .done = false}],
             session_remotes(inv.new_parties, inv.receivers, c.cfg.party, 0, []), [Cursor {.party = c.cfg.party, .next = 0}], early,
             lambda(t, msgs) { rs_adapt(t, msgs) }, 1800))
     };
@@ -1005,7 +1067,8 @@ Cosigner sign_reshare_event(Cosigner c, List(Int) from, EventPayload p, List(Int
     EventBody bq = p.body;
     List(List(Int)) kvc = match bq { ReshareBody(nq) => nq.kv_commits, _ => [] };
     if (!kv_pending_matches(pending_file(c.dir, tag, "kv"), kvc)) { return cos_fail(c, "the reshare event's vault OPRF key is not the one dealt"); }
-    List(Int) sig = sw_sign(cos_dk(c.root), encoded);
+    // In a suite-2 log with the composite half too (SPEC 6.3.5).
+    List(Int) sig = sw_sign(cos_dk(c.root), encoded).concat(if (p.suite >= 2) { sign_event2(cos_pq(c.root), encoded) } else { [] });
     Option(Remote) r = remote_of_party(c, from);
     _ = match r { None => false, Some(rr) => send_to(mail_of(c), me_of(c), rr, WEventSig(sig)) };
     println(f"cosigner: signed the reshare event to epoch {tag_epoch(tag)}");
@@ -1032,7 +1095,7 @@ Bool same_keys(List(Party) a, List(Party) b, Int i) {
 
 List(PartyKeys) keys_of_parties(List(Party) ps, Int i, List(PartyKeys) acc) {
     if (i >= ps.len()) { return acc; }
-    return keys_of_parties(ps, i + 1, acc.concat([PartyKeys {.party = ps[i].id, .auth_key = ps[i].auth_key, .hpke_key = ps[i].hpke_key}]));
+    return keys_of_parties(ps, i + 1, acc.concat([PartyKeys {.party = ps[i].id, .auth_key = ps[i].auth_key, .hpke_key = ps[i].hpke_key, .sig2_key = ps[i].sig2_key, .kem2_key = ps[i].kem2_key}]));
 }
 
 Bool opt_is(Option(List(Int)) o, List(Int) v) { return match o { Some(x) => bytes_eq(x, v), None => false }; }
@@ -1046,7 +1109,7 @@ Option(Remote) remote_of_party(Cosigner c, List(Int) p) {
         Some(x) => Some(x),
         None => match cos_log(c) {
             Err(_) => None,
-            Ok(vh) => match party_at(vh.head.quorum.parties, p, 0) { None => None, Some(pt) => Some(Remote {.party = pt.id, .cg = 0, .hpke_pub = pt.hpke_key}) }
+            Ok(vh) => match party_at(vh.head.quorum.parties, p, 0) { None => None, Some(pt) => Some(Remote {.party = pt.id, .cg = 0, .hpke_pub = pt.hpke_key, .lk = pt.sig2_key, .kk = pt.kem2_key}) }
         }
     };
 }
@@ -1120,7 +1183,13 @@ Cosigner refresh_peers(Cosigner c) {
 Bool same_peer_keys(List(PartyKeys) a, List(PartyKeys) b, Int i) {
     if (a.len() != b.len()) { return false; }
     if (i >= a.len()) { return true; }
-    return bytes_eq(a[i].party, b[i].party) && bytes_eq(a[i].auth_key, b[i].auth_key) && bytes_eq(a[i].hpke_key, b[i].hpke_key) && same_peer_keys(a, b, i + 1);
+    return bytes_eq(a[i].party, b[i].party) && bytes_eq(a[i].auth_key, b[i].auth_key) && bytes_eq(a[i].hpke_key, b[i].hpke_key)
+        && bytes_eq(a[i].sig2_key, b[i].sig2_key) && bytes_eq(a[i].kem2_key, b[i].kem2_key) && same_peer_keys(a, b, i + 1);
+}
+
+List(PartyKeys) strip_pq(List(PartyKeys) ks, Int i, List(PartyKeys) acc) {
+    if (i >= ks.len()) { return acc; }
+    return strip_pq(ks, i + 1, acc.concat([PartyKeys {.party = ks[i].party, .auth_key = ks[i].auth_key, .hpke_key = ks[i].hpke_key, .sig2_key = [], .kem2_key = []}]));
 }
 
 @requires(filesystem)
@@ -1282,17 +1351,18 @@ Bool veto_spread(Cosigner c, LogView lv, SignedEvent v) {
     List(List(Int)) before = raw_events(lv.events, 0, []);
     UInt(64) seq = v.payload.sequence;
     if (before.len() != (Int)seq) { return false; }
-    List(Int) bare = cbor_of_event(StoredEvent {.encoded = v.encoded, .sigs = v.sigs, .cosigs = []});
+    List(Int) bare = cbor_of_event(StoredEvent {.encoded = v.encoded, .sigs = v.sigs, .cosigs = [], .sigs2 = v.sigs2, .cosigs2 = []});
     List(Int) d = sha256_bytes(v.encoded);
     ClaimOut co = claim_post(relay, l, seq, bare);
     Option(RelayClaim) cl = if (co.status == 200) { co.claim } else { None };
     List(WitnessRef) ws = witnesses_at(il_witnesses(l, lv.events), local_host(c.dir));
-    List(WitnessCosignature) cs = cosign_refs(ws, c.cfg.ca, l, seq, d, before.concat([bare]), cl, 0, []);
+    RefCs got = cosign_refs(ws, cosig_form(v.payload), c.cfg.ca, l, seq, d, before.concat([bare]), cl, 0, RefCs {.cs = [], .cs2 = []});
+    List(WitnessCosignature) cs = got.cs;
     if (cs.len() * 2 <= ws.len() || cs.len() < 2) {
         eprintln(f"cosigner: the veto it holds of event {target_of(v)} is not co-signed by a majority of the witnesses yet; trying again");
         return false;
     }
-    Bool put = log_put(relay, l, seq, cbor_of_event(StoredEvent {.encoded = v.encoded, .sigs = v.sigs, .cosigs = cs}));
+    Bool put = log_put(relay, l, seq, cbor_of_event(StoredEvent {.encoded = v.encoded, .sigs = v.sigs, .cosigs = cs, .sigs2 = v.sigs2, .cosigs2 = got.cs2}));
     println(f"cosigner: published the veto it holds of event {target_of(v)} at sequence {seq}" + if (put) { "" } else { " (witnessed; the relay did not store it, the witnesses show it)" });
     // Witnessed by a majority is in the log, whatever the relay does: the
     // witnesses show it to every device and to the cosigner (log_seen).
@@ -1347,18 +1417,26 @@ Cosigner take_loose(Cosigner c, LogView lv, List(SignedEvent) loose, Int i) {
     Int target = target_of(v);
     Str f = c.dir + "/veto-" + f"{target}-{v.payload.sequence}";
     Bool take = target >= 1 && (Int)v.payload.sequence == lv.events.len() && get_file(f).len() == 0;
-    List(Int) raw = cbor_of_event(StoredEvent {.encoded = v.encoded, .sigs = v.sigs, .cosigs = []});
+    List(Int) raw = cbor_of_event(StoredEvent {.encoded = v.encoded, .sigs = v.sigs, .cosigs = [], .sigs2 = v.sigs2, .cosigs2 = []});
     Cosigner c2 = if (take) { veto_check(c, lv, v, raw, f) } else { c };
     return take_loose(c2, lv, loose, i + 1);
 }
 
-// Each witness of `ws` asked to co-sign the event with digest `d` at `seq`.
+// Each witness of `ws` asked to co-sign the event with digest `d` at `seq`,
+// in co-signature form `form` (SPEC 6.3.5: 2 for a suite-2 event, with the
+// composite halves in cs2).
+pub type RefCs = { List(WitnessCosignature) cs; List(WitnessCosignature) cs2; };
+
 @requires(network, clock(readonly), declassify)
-List(WitnessCosignature) cosign_refs(List(WitnessRef) ws, Str ca, List(Int) l, UInt(64) seq, List(Int) d, List(List(Int)) events, Option(RelayClaim) cl, Int i, List(WitnessCosignature) acc) {
+RefCs cosign_refs(List(WitnessRef) ws, Int form, Str ca, List(Int) l, UInt(64) seq, List(Int) d, List(List(Int)) events, Option(RelayClaim) cl, Int i, RefCs acc) {
     if (i >= ws.len()) { return acc; }
     Option(Endpoint) oe = endpoint_of_url(ws[i].url, ca);
-    Option(WitnessCosignature) w = match oe { None => None, Some(e) => cosign_try(e, ws[i].key, l, seq, d, events, cl).cosig };
-    return cosign_refs(ws, ca, l, seq, d, events, cl, i + 1, match w { None => acc, Some(x) => acc.concat([x]) });
+    CosignOut none = CosignOut {.cosig = None, .cosig2 = None, .other = [], .other_claim = None};
+    CosignOut o = match oe { None => none, Some(e) => cosign_try_f(e, ws[i].key, ws[i].key2, form, l, seq, d, events, cl) };
+    Option(WitnessCosignature) w = o.cosig;
+    Option(WitnessCosignature) w2 = o.cosig2;
+    RefCs next = RefCs {.cs = match w { None => acc.cs, Some(x) => acc.cs.concat([x]) }, .cs2 = match w2 { None => acc.cs2, Some(x) => acc.cs2.concat([x]) }};
+    return cosign_refs(ws, form, ca, l, seq, d, events, cl, i + 1, next);
 }
 
 Int target_of(SignedEvent v) { EventBody b = v.payload.body; return match b { VetoBody(t) => (Int)t, _ => -1 }; }
@@ -1444,7 +1522,7 @@ Cosigner kv_inception_deal(Cosigner c, List(Int) from, KvDealMsg m) {
     if (mine < 1 || dev < 1 || n != 3 || !bytes_eq(m.session_id, get_file(c.dir + "/keygen.sid")) || m.dealer != dev) { return cos_fail(c, "a vault OPRF dealing outside an inception"); }
     Int kit = 6 - mine - dev;
     KvDealing d = kv_dealing(KvGenerate, 2, n, [dev, mine], mine);
-    return kv_deal_back(c, m, d, mine, [dev, mine], [], kit, 1, c.dir + "/kvpend-1", [Remote {.party = from, .cg = dev, .hpke_pub = peer_hpke(c.cfg.peers, from, 0)}]);
+    return kv_deal_back(c, m, d, mine, [dev, mine], [], kit, 1, c.dir + "/kvpend-1", [Remote {.party = from, .cg = dev, .hpke_pub = peer_hpke(c.cfg.peers, from, 0), .lk = [], .kk = []}]);
 }
 
 List(Int) peer_hpke(List(PartyKeys) ps, List(Int) p, Int i) {
@@ -1595,6 +1673,48 @@ Cosigner evaluated(Cosigner c, List(Int) from, EvalRequest r, CosignerState s, T
     return c;
 }
 
+// ─── Application grants (SPEC 12.5) ─────────────────────────────
+//
+// Checked as a signing request is, against the purpose's hourly budget;
+// answered during a duress window, restricted when the duress sub-key
+// asked. The cosigner signs the grant with its DK (and, in a suite-2 log,
+// with its LK too). It never learns what the digest stands for.
+
+@requires(network, filesystem, declassify, clock)
+Cosigner on_app_grant(Cosigner c, List(Int) from, List(Int) via, AppGrantRequest r) {
+    Remote back = back_of(c, from, via);
+    if (c.cfg.log_id.len() == 0 || !bytes_eq(r.log_id, c.cfg.log_id) || !bytes_eq(from, r.requester) || r.epoch < 0) { return refuse_to(c, back, r.session_id); }
+    Result(VerifiedHead, SymbolonError) rv = cos_log(c);
+    return match rv {
+        Err(_) => refuse_to(c, back, r.session_id),
+        Ok(vh) => app_grant_decide(c, back, r, vh)
+    };
+}
+
+@requires(network, filesystem, declassify, clock)
+Cosigner app_grant_decide(Cosigner c, Remote back, AppGrantRequest r, VerifiedHead vh) {
+    CosignerState st = load_state(c, vh);
+    AppRequest req = AppRequest {.session_id = r.session_id, .purpose = r.purpose, .digest = r.digest, .epoch = (UInt(32))r.epoch, .requester = r.requester, .sig = r.sig};
+    Int now = policy_now(c, vh);
+    AppOutcome o = cosign_decide_app(st, req, now);
+    return match o {
+        AppRefused(s, _) => refused_saved_to(c, back, r.session_id, s),
+        Granted(s, restricted) => app_granted(c, back, s, grant_of(s, req, restricted, now))
+    };
+}
+
+@requires(network, filesystem, declassify, clock)
+Cosigner app_granted(Cosigner c, Remote back, CosignerState s, AppGrant g) {
+    _ = put_secret_file(c.dir + "/state.cbor", cbor_of_state(s));
+    List(Int) sig = sw_sign(cos_dk(c.root), grant_tbs(g));
+    // In a suite-2 log the grant carries the cosigner's composite signature
+    // too (SPEC 12.5): an application's party checks it later.
+    List(Int) sig2 = if (s.verified.suite >= 2) { hybrid_sign(cos_pq(c.root).lk_seed, grant_tbs(g), grant_ctx2()) } else { [] };
+    _ = send_to(mail_of(c), me_of(c), back, WAppGranted(AppGrantAnswer {.session_id = g.session_id, .restricted = g.restricted, .time = g.time, .sig = sig, .sig2 = sig2}));
+    println("cosigner: an application grant, purpose " + g.purpose);
+    return c;
+}
+
 // The evaluation records of the past seven days, for a device of the
 // verified quorum that signs the request with its DK. Read-only: nothing
 // is recorded, and no budget is used.
@@ -1723,7 +1843,7 @@ Bool duress_recorded(CosignerState s) {
 // outage looks.
 @requires(network, filesystem, declassify, clock)
 Cosigner on_alert_config(Cosigner c, List(Int) from, List(Int) via, AlertConfig a) {
-    Remote back = Remote {.party = from, .cg = 0, .hpke_pub = via};
+    Remote back = back_of(c, from, via);
     if (c.cfg.log_id.len() == 0 || !bytes_eq(a.log_id, c.cfg.log_id) || !bytes_eq(from, a.requester) || a.session_id.len() != 32 || a.contacts.len() > 32) { return refuse_to(c, back, a.session_id); }
     Result(VerifiedHead, SymbolonError) rv = cos_log(c);
     return match rv { Err(_) => refuse_to(c, back, a.session_id), Ok(vh) => alert_config_with(c, back, a, vh) };

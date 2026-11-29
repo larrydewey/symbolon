@@ -72,7 +72,7 @@ test "old epochs' vault OPRF shares and the inception's kit half go with the res
 }
 
 Party party_of(Int n, UInt(8) kind) {
-    return Party {.id = [n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n], .kind = kind, .auth_key = [], .hpke_key = [], .label = "p", .attestation = NoAttestation};
+    return Party {.id = [n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n], .kind = kind, .auth_key = [], .hpke_key = [], .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 @requires(filesystem, declassify)

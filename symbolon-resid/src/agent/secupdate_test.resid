@@ -50,7 +50,7 @@ Str new_device(Bool duress) {
 
 DeviceConfig no_config() {
     return DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = true, .argon_m_kib = 0, .argon_t = 0, .salt = [],
-        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
+        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = [], .sig2_pub = [], .kem2_pub = []};
 }
 
 @requires(filesystem)
@@ -357,7 +357,7 @@ test "without a duress PIN the update leaves decoys of the same shape" {
 @requires(declassify)
 Cosigner cosigner_with(Str dir, List(Int) dev, List(Int) dev_pk, List(Secret(UInt(8))) root) {
     CosignerConfig cfg = CosignerConfig {.relay_host = "127.0.0.1", .relay_port = 1, .ca = "", .party = rep(1, 32), .dk_pub = [], .hpke_pub = [],
-                                         .log_id = rep(7, 32), .mbox_next = 0, .peers = [PartyKeys {.party = dev, .auth_key = [], .hpke_key = dev_pk}], .accept_inception = false};
+                                         .log_id = rep(7, 32), .mbox_next = 0, .peers = [PartyKeys {.party = dev, .auth_key = [], .hpke_key = dev_pk, .sig2_key = [], .kem2_key = []}], .accept_inception = false};
     return Cosigner {.dir = dir, .cfg = cfg, .root = root, .mail = ""};
 }
 
@@ -380,7 +380,7 @@ test "the cosigner knows a duress profile by its own transport key, only for wha
     expect(peer_key(c, dev, dk.pk)).toBeTrue();
     expect(peer_key(c, dev, tk.pk)).toBeFalse();
     // Envelopes from the device open under either key; the cosigner learns which.
-    Local me = Local {.party = c.cfg.party, .cg = 0, .hpke_sk = cos.sk};
+    Local me = Local {.party = c.cfg.party, .cg = 0, .hpke_sk = cos.sk, .pq = no_pq(), .log_id = []};
     List(Secret(UInt(8))) fresh = [];
     List(Int) by_dev = envelope_encode(seal(dev, dk.sk, c.cfg.party, cos.pk, WBeacon(Beacon {.session_id = [], .log_id = [], .epoch = 0, .time = 0, .location = [], .requester = dev, .sig = []}), fresh) else { Envelope {.from = [], .to = [], .enc = [], .ct = []} });
     List(Int) by_dur = envelope_encode(seal(dev, tk.sk, c.cfg.party, cos.pk, WSign(SignInvite {.session_id = [], .message = [], .epoch = 0, .requester = dev, .kind = 1, .sig = [], .signers = [], .proto = session_proto()}), fresh) else { Envelope {.from = [], .to = [], .enc = [], .ct = []} });

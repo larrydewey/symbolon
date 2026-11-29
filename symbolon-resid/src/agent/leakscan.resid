@@ -278,7 +278,7 @@ List(List(Int)) ls_read_all(svc.Endpoint relay, List(Int) party, Int next, Int p
 
 List(Remote) ls_remotes_of_keys(List(PartyKeys) ps, Int i, List(Remote) acc) {
     if (i >= ps.len()) { return acc; }
-    return ls_remotes_of_keys(ps, i + 1, acc.concat([Remote {.party = ps[i].party, .cg = 0, .hpke_pub = ps[i].hpke_key}]));
+    return ls_remotes_of_keys(ps, i + 1, acc.concat([Remote {.party = ps[i].party, .cg = 0, .hpke_pub = ps[i].hpke_key, .lk = ps[i].sig2_key, .kk = ps[i].kem2_key}]));
 }
 
 // The scan of this party's mailbox: a cosigner's (`dir` holds
@@ -307,7 +307,7 @@ LeakScan ls_device_scan_with(Str dir, DeviceConfig c, Str pin) {
     Option(CgConfig) cfg = load_share(dir, u.real.dek);
     List(CgConfig) held = match cfg { None => [], Some(x) => [x] };
     svc.Endpoint relay = mail_ep(dir, c, u);
-    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk};
+    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
     return scan_envelopes(me, ls_remotes_of_keys(c.peers, 0, []), ls_read_all(relay, c.party, 0, 0, []), held);
 }
 

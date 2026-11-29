@@ -15,9 +15,9 @@ List(Int) priv(Int n) {
 List(Int) pubk(Int n) { return ec_public_key(P256, priv(n)); }
 List(Int) pid(Int n) { return sha256_bytes(pubk(n)); }
 
-Party dev(Int n) { return Party {.id = pid(n), .kind = party_kind_device(), .auth_key = pubk(n), .hpke_key = pubk(n + 40), .label = "d", .attestation = NoAttestation}; }
-Party kit() { return Party {.id = pid(20), .kind = party_kind_kit(), .auth_key = pubk(20), .hpke_key = pubk(21), .label = "k", .attestation = NoAttestation}; }
-Party cos() { return Party {.id = pid(30), .kind = party_kind_cosigner(), .auth_key = pubk(30), .hpke_key = pubk(31), .label = "c", .attestation = NoAttestation}; }
+Party dev(Int n) { return Party {.id = pid(n), .kind = party_kind_device(), .auth_key = pubk(n), .hpke_key = pubk(n + 40), .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
+Party kit() { return Party {.id = pid(20), .kind = party_kind_kit(), .auth_key = pubk(20), .hpke_key = pubk(21), .label = "k", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
+Party cos() { return Party {.id = pid(30), .kind = party_kind_cosigner(), .auth_key = pubk(30), .hpke_key = pubk(31), .label = "c", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
 
 List(Int) logid() { return [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]; }
 List(Int) tr(Int n) { return [n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n]; }
@@ -30,7 +30,7 @@ Policy pol() {
 
 SignedEvent ev(UInt(64) seq, EventBody b) {
     return SignedEvent {.payload = EventPayload {.log_id = None, .sequence = seq, .predecessor_digest = None, .suite = 1, .body = b, .next_recovery_key_digests = [], .advisory_time = 0},
-                        .encoded = [], .sigs = [], .cosigs = []};
+                        .encoded = [], .sigs = [], .cosigs = [], .sigs2 = [], .cosigs2 = []};
 }
 
 // Inception (epoch 1, device 1, kit, cosigner), device 2 enrolled at epoch 2

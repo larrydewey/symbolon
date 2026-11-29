@@ -155,7 +155,7 @@ pub Result(Opened, Str) open_vault(Str dir) {
     Result(VerifiedHead, SymbolonError) rv = region_log(pl);
     return match rv {
         Err(e) => Err(err_text(e)),
-        Ok(vh) => match vault_from(dir, c, vh, region_blob(pb)) { Err(m) => Err(m), Ok(st) => Ok(Opened {.c = c, .u = u, .vh = vh, .st = st, .pin = pin, .p = own_place(c, u), .ep = relay_ep(c), .writers = [c.log_id]}) }
+        Ok(vh) => match vault_from(dir, c, vh, blob_again(c, region_blob(pb))) { Err(m) => Err(m), Ok(st) => Ok(Opened {.c = c, .u = u, .vh = vh, .st = st, .pin = pin, .p = own_place(c, u), .ep = relay_ep(c), .writers = [c.log_id]}) }
     };
 }
 
@@ -179,9 +179,18 @@ pub Result(VerifiedHead, SymbolonError) region_log(Result(Result(VerifiedHead, S
 }
 pub Option(List(Int)) region_blob(Result(Option(List(Int)), RegionError) r) { return match r { Ok(b) => b, Err(_) => None }; }
 
+// The vault fetched ahead (`b`), or, when that fetch gave nothing (its
+// region failed, or the relay did not answer while the log was verified
+// beside it), fetched once more now: "no vault" is then the relay's
+// answer, not a lost request.
+@requires(network, clock(readonly), declassify)
+pub Option(List(Int)) blob_again(DeviceConfig c, Option(List(Int)) b) {
+    return match b { Some(x) => Some(x), None => blob_get(relay_ep(c), vault_blob(c.log_id)) };
+}
+
 DeviceConfig return_none() {
     return DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = true, .argon_m_kib = 0, .argon_t = 0, .salt = [],
-        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
+        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = [], .sig2_pub = [], .kem2_pub = []};
 }
 
 pub Option(Item) item_by_id(List(Item) xs, List(Int) id, Int i) {
@@ -388,7 +397,7 @@ pub Result(View, Str) open_view(Str dir) {
     Result(Result(VerifiedHead, SymbolonError), RegionError) pl = spawn (filesystem, network, clock(readonly), declassify) { return verified_log_dir(dir, relay_ep(c), c.log_id); };
     Result(Option(List(Int)), RegionError) pb = spawn (network, clock(readonly), declassify) { return blob_get(relay_ep(c), vault_blob(c.log_id)); };
     Unlocked u = unlock_dir(dir, c, read_pin());
-    return view_for(dir, c, u, region_log(pl), region_blob(pb));
+    return view_for(dir, c, u, region_log(pl), blob_again(c, region_blob(pb)));
 }
 
 // The vault for reading under whichever profile the PIN opened: the real

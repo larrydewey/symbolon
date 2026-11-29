@@ -27,6 +27,7 @@ import "../net/proto.resid";
 import "../net/services.resid";
 import "state.resid";
 import "common.resid";
+import "pqkeys.resid";
 import "../ssh/sshwire.resid";
 import "fidokey.resid";
 import "session.resid";
@@ -184,6 +185,15 @@ pub List(Secret(UInt(8))) pin_bytes(Str p) { return secret_bytes(utf8(p)); }
 // device the phone's (duress.resid). Any other pair, and the phone's on any
 // other device, is never used: the SPEC's are, so an altered configuration
 // cannot make a stretch cheaper (the profiles then do not open).
+// The device's suite-2 keys (SPEC 6.3.2), from a secret of the real
+// profile only (device_material: the DEK under a label of its own): the
+// duress profile has none, and speaks to the cosigner under its own
+// transport key in HPKE (SPEC 14.2); none when locked.
+@requires(declassify)
+pub PqKeys device_pq(Unlocked u) {
+    return if (u.kind == 1) { device_pq_of(device_material(u.real.dek)) } else { no_pq() };
+}
+
 @requires(declassify)
 pub List(Secret(UInt(8))) stretch(DeviceConfig c, List(Secret(UInt(8))) pin) {
     Int m = c.argon_m_kib;
@@ -537,7 +547,7 @@ pub Int device_new_pins(Str dir, Str host, Int port, Bool unprotected, Bool keys
     Int t = kdf[1];
     DeviceConfig c0 = DeviceConfig {.relay_host = host, .relay_port = port, .ca = ca, .witnesses = [], .unprotected = unprotected, .argon_m_kib = m, .argon_t = t,
         .salt = salt, .tpm_dk = if (keystore && !unprotected) { keystore_profile() } else { dk_v2_handle() }, .tpm_unlock_a = unlock_a_handle(), .tpm_unlock_b = unlock_b_handle(),
-        .party = [], .dk_pub = [], .hpke_pub = device_hpke2(dek).pk, .log_id = [], .mbox_next = 0, .peers = []};
+        .party = [], .dk_pub = [], .hpke_pub = device_hpke2(dek).pk, .log_id = [], .mbox_next = 0, .peers = [], .sig2_pub = device_pq_of(device_material(dek)).lk, .kem2_pub = device_pq_of(device_material(dek)).kk};
     List(Secret(UInt(8))) st = stretch(c0, pin_bytes(pin));
     List(Secret(UInt(8))) dst = if (str_len(dpin) > 0) { stretch(c0, pin_bytes(dpin)) } else { random_secret(32) };
     Result(List(Int), Str) dk = make_dk(c0, dek, st);
@@ -608,7 +618,9 @@ Int finish_new(Str dir, DeviceConfig c0, List(Int) dk_pub, List(Secret(UInt(8)))
     Bool ok = filesystem.write_bytes(dir + "/duress.pub", dpub) && write_profiles(dir, if (real_first) { "a" } else { "b" }, ka, kb, blob_real, blob_dur, real_on_a, has_duress)
            && filesystem.write_bytes(dir + "/slot", slot) && write_order(dir, c, st, real_on_a, dst, has_duress) && save_config(dir, c) && security_update_done(dir);
     if (!ok) { return dfail("cannot write the profile"); }
-    println(hex_encode(cbor_of_keys(PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub})));
+    // With its suite-2 keys, for an enrollment into a suite-2 log (unused before).
+    PqKeys pq = device_pq_of(device_material(dek));
+    println(hex_encode(cbor_of_keys(PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub, .sig2_key = pq.lk, .kem2_key = pq.kk})));
     return 0;
 }
 
@@ -762,7 +774,7 @@ Bool mark_fixed_at(Str dir, DeviceConfig c, Unlocked u, LogView v, Int epoch, Li
 pub DeviceConfig with_kdf(DeviceConfig c, Int m, Int t) {
     return DeviceConfig {.relay_host = c.relay_host, .relay_port = c.relay_port, .ca = c.ca, .witnesses = c.witnesses, .unprotected = c.unprotected,
         .argon_m_kib = m, .argon_t = t, .salt = c.salt, .tpm_dk = c.tpm_dk, .tpm_unlock_a = c.tpm_unlock_a, .tpm_unlock_b = c.tpm_unlock_b,
-        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = c.hpke_pub, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers};
+        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = c.hpke_pub, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers, .sig2_pub = c.sig2_pub, .kem2_pub = c.kem2_pub};
 }
 
 // The configuration written whole: a new file, synced, renamed over the
@@ -780,13 +792,13 @@ pub Bool save_config_whole(Str dir, DeviceConfig c) {
 DeviceConfig with_identity(DeviceConfig c, List(Int) dk_pub) {
     return DeviceConfig {.relay_host = c.relay_host, .relay_port = c.relay_port, .ca = c.ca, .witnesses = c.witnesses, .unprotected = c.unprotected,
         .argon_m_kib = c.argon_m_kib, .argon_t = c.argon_t, .salt = c.salt, .tpm_dk = c.tpm_dk, .tpm_unlock_a = c.tpm_unlock_a, .tpm_unlock_b = c.tpm_unlock_b,
-        .party = party_of_key(dk_pub), .dk_pub = dk_pub, .hpke_pub = c.hpke_pub, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers};
+        .party = party_of_key(dk_pub), .dk_pub = dk_pub, .hpke_pub = c.hpke_pub, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers, .sig2_pub = c.sig2_pub, .kem2_pub = c.kem2_pub};
 }
 
 pub DeviceConfig with_log(DeviceConfig c, List(WitnessEp) ws, List(Int) l, Int next, List(PartyKeys) peers) {
     return DeviceConfig {.relay_host = c.relay_host, .relay_port = c.relay_port, .ca = c.ca, .witnesses = ws, .unprotected = c.unprotected,
         .argon_m_kib = c.argon_m_kib, .argon_t = c.argon_t, .salt = c.salt, .tpm_dk = c.tpm_dk, .tpm_unlock_a = c.tpm_unlock_a, .tpm_unlock_b = c.tpm_unlock_b,
-        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = c.hpke_pub, .log_id = l, .mbox_next = next, .peers = peers};
+        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = c.hpke_pub, .log_id = l, .mbox_next = next, .peers = peers, .sig2_pub = c.sig2_pub, .kem2_pub = c.kem2_pub};
 }
 
 // ─── The CGGMP configuration under the DEK ──────────────────────
@@ -855,13 +867,13 @@ Int init_unlocked(Str dir, DeviceConfig c, PartyKeys cos, InitArgs a, Str pin, S
     List(Int) sheet = new_kit_sheet(seed, kit_pass);
     if (sheet.len() == 0) { return dfail("cannot seal the kit"); }
     KitKeys kit = kit_keys(seed) else { KitKeys {.sign_priv = [], .sign_pub = [], .hpke_priv = [], .hpke_pub = []} };
-    PartyKeys me = PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub};
-    PartyKeys kp = PartyKeys {.party = recovery_key_digest(kit.sign_pub), .auth_key = kit.sign_pub, .hpke_key = kit.hpke_pub};
+    PartyKeys me = PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub, .sig2_key = [], .kem2_key = []};
+    PartyKeys kp = PartyKeys {.party = recovery_key_digest(kit.sign_pub), .auth_key = kit.sign_pub, .hpke_key = kit.hpke_pub, .sig2_key = [], .kem2_key = []};
     List(PartyKeys) parties = [me, kp, cos];
     List(Int) sid = random_bytes(32);
-    Local dev = Local {.party = me.party, .cg = 1, .hpke_sk = device_transport(c, u.real.dek).sk};
-    Local kitl = Local {.party = kp.party, .cg = 2, .hpke_sk = secret_bytes(kit.hpke_priv)};
-    Remote cr = Remote {.party = cos.party, .cg = 3, .hpke_pub = cos.hpke_key};
+    Local dev = Local {.party = me.party, .cg = 1, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
+    Local kitl = Local {.party = kp.party, .cg = 2, .hpke_sk = secret_bytes(kit.hpke_priv), .pq = no_pq(), .log_id = []};
+    Remote cr = Remote {.party = cos.party, .cg = 3, .hpke_pub = cos.hpke_key, .lk = [], .kk = []};   // inception: suite 1
     Endpoint relay = relay_ep(c);
     Int start = mailbox_end(relay, me.party, c.mbox_next);
     // No log names these mailboxes yet: their owners open them (SPEC 20.2).
@@ -895,7 +907,7 @@ Bool send_invite(Endpoint relay, Local dev, Remote cr, Packet w, Int until) {
 }
 
 Party party_from(PartyKeys k, UInt(8) kind, Str label) {
-    return Party {.id = k.party, .kind = kind, .auth_key = k.auth_key, .hpke_key = k.hpke_key, .label = label, .attestation = NoAttestation};
+    return Party {.id = k.party, .kind = kind, .auth_key = k.auth_key, .hpke_key = k.hpke_key, .label = label, .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 // The first witness URL that is not canonical (core/log.resid witness_url_ok), or "".
@@ -908,13 +920,13 @@ Str bad_witness_url(List(WitnessRef) ws, Int i) {
 List(WitnessRef) witness_refs(List(WitnessEp) ws, Int i, List(WitnessRef) acc) {
     if (i >= ws.len()) { return acc; }
     // The host in lower case: a policy names canonical witness URLs only (core/log.resid witness_url_ok).
-    return witness_refs(ws, i + 1, acc.concat([WitnessRef {.url = "http://" + str_to_lower(ws[i].host) + ":" + f"{ws[i].port}", .key = ws[i].key}]));
+    return witness_refs(ws, i + 1, acc.concat([WitnessRef {.url = "http://" + str_to_lower(ws[i].host) + ":" + f"{ws[i].port}", .key = ws[i].key, .key2 = []}]));
 }
 
 @requires(filesystem, network, device, declassify, clock, environment)
 Int after_keygen(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, List(PartyKeys) parties, Remote cr, InitArgs a, Run(KgState) r, Str pin, List(Int) sheet, List(Int) sid) {
     if (str_len(r.fail) > 0) { return dfail("keygen: " + r.fail); }
-    KvInit kv = kv_inception(relay_ep(c), Local {.party = c.party, .cg = 1, .hpke_sk = device_transport(c, u.real.dek).sk}, cr, sid, mailbox_end(relay_ep(c), c.party, c.mbox_next));
+    KvInit kv = kv_inception(relay_ep(c), Local {.party = c.party, .cg = 1, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id}, cr, sid, mailbox_end(relay_ep(c), c.party, c.mbox_next));
     if (str_len(kv.why) > 0) { return dfail(kv.why); }
     CgConfig none = CgConfig {.id = 0, .threshold = 0, .ecdsa = [], .elgamal = [], .p = [], .q = [], .rid = [], .chain_key = [], .public = []};
     CgConfig mine = kg_result(r.seats[0].st) else { none };
@@ -932,7 +944,7 @@ Int after_keygen(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, List(PartyKey
     if (ck.len() == 0) { return dfail("the relay serves no claim key (GET /claim-key): it cannot sequence the log (SPEC 20.3)"); }
     Policy pol = Policy {.device_sigs_for_authority = 1, .recovery_delay_sec = 259200, .guardians = [], .guardian_threshold = 0,
                          .witnesses = witness_refs(a.witnesses, 0, []), .duress_window_sec = 3600,
-                         .sequencer = [WitnessRef {.url = c.relay_host + f":{c.relay_port}", .key = ck}], .cosigner_policy = if (kv.on) { CosignerLimits(Limits {.sign = 60, .eval = 60}) } else { CosignerLimit(60) }};
+                         .sequencer = [WitnessRef {.url = c.relay_host + f":{c.relay_port}", .key = ck, .key2 = []}], .cosigner_policy = if (kv.on) { CosignerLimits(Limits {.sign = 60, .eval = 60, .purposes = []}) } else { CosignerLimit(60) }};
     EventPayload e0 = EventPayload {.log_id = None, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(q, pol),
                                     .next_recovery_key_digests = [recovery_key_digest(kit.sign_pub)], .advisory_time = (UInt(64))clock_now_seconds()};
     List(Int) enc = payload_cbor(e0) else { [] };
@@ -967,7 +979,7 @@ KvInit kv_inception(Endpoint relay, Local dev, Remote cr, List(Int) sid, Int sta
 Int sign_inception_event(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, List(PartyKeys) parties, Remote cr, InitArgs a,
                          CgConfig mine, CgConfig kitc, Quorum q, EventPayload e0, List(Int) enc, Str pin, List(Int) sheet, KvInit kv) {
     Endpoint relay = relay_ep(c);
-    Local dev = Local {.party = c.party, .cg = 1, .hpke_sk = device_transport(c, u.real.dek).sk};
+    Local dev = Local {.party = c.party, .cg = 1, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
     Int start = mailbox_end(relay, c.party, c.mbox_next);
     if (!send_to(relay, dev, cr, WSignEvent(enc))) { return dfail("cannot reach the relay"); }
     List(Int) csig = wait_event_sig(relay, dev, cr, Cursor {.party = c.party, .next = start}, clock_now_seconds());
@@ -978,12 +990,12 @@ Int sign_inception_event(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, List(
     List(Int) l = sha256_bytes(enc);
     List(EventSig) sigs = [EventSig {.signer = c.party, .sig = mysig}, EventSig {.signer = parties[1].party, .sig = ecdsa_sign_raw(P256, Sha256, kit.sign_priv, enc)},
                            EventSig {.signer = cr.party, .sig = csig}];
-    List(WitnessCosignature) cs = cosigs(a.witnesses, c.ca, l, StoredEvent {.encoded = enc, .sigs = sigs, .cosigs = []});
-    SignedEvent se = SignedEvent {.payload = e0, .encoded = enc, .sigs = sigs, .cosigs = cs};
+    List(WitnessCosignature) cs = cosigs(a.witnesses, c.ca, l, StoredEvent {.encoded = enc, .sigs = sigs, .cosigs = [], .sigs2 = [], .cosigs2 = []});
+    SignedEvent se = SignedEvent {.payload = e0, .encoded = enc, .sigs = sigs, .cosigs = cs, .sigs2 = [], .cosigs2 = []};
     Result(VerifiedHead, SymbolonError) v = il_verify(l, [se], last_time([se], policy_of_e0([se])), lambda(p) { false });
     return match v {
         Err(e) => dfail("the inception does not verify: " + err_text(e)),
-        Ok(vh) => publish(dir, c, u, kit, parties, cr, a, mine, kitc, StoredEvent {.encoded = enc, .sigs = sigs, .cosigs = cs}, l, sheet, kv, q)
+        Ok(vh) => publish(dir, c, u, kit, parties, cr, a, mine, kitc, StoredEvent {.encoded = enc, .sigs = sigs, .cosigs = cs, .sigs2 = [], .cosigs2 = []}, l, sheet, kv, q)
     };
 }
 
@@ -1071,7 +1083,7 @@ Int publish(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, List(PartyKeys) pa
     Wrapped wa = offline_wrap(kit.hpke_pub, l, 1, parties[1].party, half_bytes(halves.a, halves.ka), random_bytes(32)) else { Wrapped {.enc = [], .ct = []} };
     Wrapped wb = offline_wrap(cr.hpke_pub, l, 1, cr.party, half_bytes(halves.b, halves.kb), random_bytes(32)) else { Wrapped {.enc = [], .ct = []} };
     List(Int) secrets = kit_secrets_seal(secret_bytes(kk), l, 1, u.real.cc, u.real.vault_key);
-    Local dev = Local {.party = c.party, .cg = 1, .hpke_sk = device_transport(c, u.real.dek).sk};
+    Local dev = Local {.party = c.party, .cg = 1, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
     Bool ok = blob_put(relay, kit_a_blob(l, 1), cbor_of_blob(WrappedBlob {.enc = wa.enc, .ct = wa.ct}))
            && blob_put(relay, kit_secrets_blob(l, 1), secrets)
            && send_to(relay, dev, cr, WKitHalf(WrappedBlob {.enc = wb.enc, .ct = wb.ct}))
@@ -1079,7 +1091,7 @@ Int publish(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, List(PartyKeys) pa
            // k_v: this device's share (never in the duress profile), and
            // its part for the kit, a_v, wrapped to the kit (SPEC 18.10.1).
            && (!kv.on || (kv_store(dir, u.real.dek, KvKept {.epoch = 1, .id = 1, .share = kv.out.share})
-                          && kv_put_kit_half(relay, party_from(parties[1], party_kind_kit(), "recovery kit"), l, 1, kv.mine, 2)))
+                          && kv_put_kit_half(relay, party_from(parties[1], party_kind_kit(), "recovery kit"), l, 1, kv.mine, 2, c.party, no_pq())))
            && send_duress_key(dir, relay, dev, cr)
            && filesystem.write_bytes(dir + "/log/0", cbor_of_event(se))
            && save_config(dir, with_log(c, a.witnesses, l, mailbox_end(relay, c.party, c.mbox_next), parties));
@@ -1225,7 +1237,7 @@ Result(List(Int), Str) duress_sign(Str dir, DeviceConfig c, Unlocked u, List(Int
 Result(List(Int), Str) run_sign_as(Str dir, DeviceConfig c, List(Secret(UInt(8))) hpke_ikm, List(Secret(UInt(8))) rkey, CgConfig x, VerifiedHead vh, List(UInt(64)) tau, List(Int) m) {
     List(Int) sid = random_bytes(32);
     List(Int) rsig = sw_sign(rkey, request_tbs(sid, m, vh.head.quorum.epoch, c.party, request_sign()));
-    return run_sign_core(dir, c, hpkeg_derive_keypair(16, hpke_ikm).sk, x, vh, tau, m, sid, rsig);
+    return run_sign_core(dir, c, hpkeg_derive_keypair(16, hpke_ikm).sk, no_pq(), x, vh, tau, m, sid, rsig);
 }
 
 pub Option(Party) cosigner_of(List(Party) ps, Int i) {
@@ -1238,22 +1250,22 @@ pub Option(Party) cosigner_of(List(Party) ps, Int i) {
 Result(List(Int), Str) run_sign(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh, List(UInt(64)) tau, List(Int) m) {
     Quorum q = vh.head.quorum;
     Option(Party) ocos = cosigner_of(q.parties, 0);
-    Party cos = ocos else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation} };
+    Party cos = ocos else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []} };
     if (cos.id.len() == 0) { return Err("no cosigner in the quorum"); }
     List(Int) sid = random_bytes(32);
     List(List(Int)) signers = [c.party, cos.id];
     Result(List(Int), Str) rs = dk_sign(c, u.real, u.st, request_tbs(sid, m, q.epoch, c.party, request_sign()));
     List(Int) rsig = match rs { Ok(s) => s, Err(_) => [] };
     _ = mail_ep(dir, c, u);
-    return run_sign_core(dir, c, device_transport(c, u.real.dek).sk, x, vh, tau, m, sid, rsig);
+    return run_sign_core(dir, c, device_transport(c, u.real.dek).sk, device_pq(u), x, vh, tau, m, sid, rsig);
 }
 
 // The session itself, given the HPKE key the device's envelopes use and
 // the request's signature (by the DK, or under duress by the sub-key).
 @requires(filesystem, network, declassify, clock)
-Result(List(Int), Str) run_sign_core(Str dir, DeviceConfig c, List(Secret(UInt(8))) hpke_sk, CgConfig x, VerifiedHead vh, List(UInt(64)) tau, List(Int) m, List(Int) sid, List(Int) rsig) {
+Result(List(Int), Str) run_sign_core(Str dir, DeviceConfig c, List(Secret(UInt(8))) hpke_sk, PqKeys pq, CgConfig x, VerifiedHead vh, List(UInt(64)) tau, List(Int) m, List(Int) sid, List(Int) rsig) {
     Quorum q = vh.head.quorum;
-    Party cos = cosigner_of(q.parties, 0) else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation} };
+    Party cos = cosigner_of(q.parties, 0) else { Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []} };
     if (cos.id.len() == 0) { return Err("no cosigner in the quorum"); }
     List(List(Int)) signers = [c.party, cos.id];
     if (rsig.len() != 64) { return Err("the device key did not sign the request"); }
@@ -1262,8 +1274,8 @@ Result(List(Int), Str) run_sign_core(Str dir, DeviceConfig c, List(Secret(UInt(8
     Result(Int, SymbolonError) mr = may_run(load_aborts(dir, q), signers);
     if (match mr { Err(_) => true, Ok(_) => false }) { return Err("signing stopped after an abort: " + match mr { Err(e) => err_text(e), Ok(_) => "" }); }
     Endpoint relay = mail_relay(dir, c);
-    Local dev = Local {.party = c.party, .cg = cg_id_of(q, c.party, 0), .hpke_sk = hpke_sk};
-    Remote cr = Remote {.party = cos.id, .cg = cg_id_of(q, cos.id, 0), .hpke_pub = cos.hpke_key};
+    Local dev = Local {.party = c.party, .cg = cg_id_of(q, c.party, 0), .hpke_sk = hpke_sk, .pq = pq, .log_id = c.log_id};
+    Remote cr = Remote {.party = cos.id, .cg = cg_id_of(q, cos.id, 0), .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key};
     Int start = mailbox_end(relay, c.party, c.mbox_next);
     SignInvite inv = SignInvite {.session_id = sid, .message = m, .epoch = (Int)q.epoch, .requester = c.party, .kind = (Int)request_sign(), .sig = rsig, .signers = signers, .proto = session_proto()};
     if (!send_to(relay, dev, cr, WSign(inv))) { return Err("cannot reach the relay"); }
@@ -1390,6 +1402,7 @@ Int print_seen(WitnessedView s) {
 
 Int print_head(VerifiedHead vh) {
     println(f"head sequence {vh.head.sequence} epoch {vh.head.quorum.epoch} parties {vh.head.quorum.parties.len()} threshold {vh.head.quorum.t} pending {vh.pending.len()}");
+    println(f"suite {if (vh.suite >= 2) { 2 } else { 1 }}");
     // Whether the quorum has a vault OPRF key (SPEC 18.10): protected items
     // can be used only then; its public key C_0 names it.
     println("protected " + (if (vh.head.quorum.kv_commits.len() > 0) { "on " + hex_encode(vh.head.quorum.kv_commits[0]) } else { "off" }));
@@ -1418,7 +1431,7 @@ Int print_head(VerifiedHead vh) {
 pub Int device_pin(Str dir) {
     Option(DeviceConfig) oc = load_config(dir);
     if (match oc { None => true, Some(_) => false }) { return dfail("not set up (device new)"); }
-    DeviceConfig c = oc else { with_identity(load_config(dir) else { DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = true, .argon_m_kib = 0, .argon_t = 0, .salt = [], .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []} }, []) };
+    DeviceConfig c = oc else { with_identity(load_config(dir) else { DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = true, .argon_m_kib = 0, .argon_t = 0, .salt = [], .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = [], .sig2_pub = [], .kem2_pub = []} }, []) };
     Str pin = read_pin();
     Str npin = read_pin();
     Int r = device_pin_with(dir, c, pin, npin);
@@ -1642,7 +1655,7 @@ Int tpm_repin(Str dir, DeviceConfig c, Unlocked u, Bool on_a, List(Secret(UInt(8
 pub DeviceConfig with_handles(DeviceConfig c, Int dk, Int ua, Int ub) {
     return DeviceConfig {.relay_host = c.relay_host, .relay_port = c.relay_port, .ca = c.ca, .witnesses = c.witnesses, .unprotected = c.unprotected,
         .argon_m_kib = c.argon_m_kib, .argon_t = c.argon_t, .salt = c.salt, .tpm_dk = dk, .tpm_unlock_a = ua, .tpm_unlock_b = ub,
-        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = c.hpke_pub, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers};
+        .party = c.party, .dk_pub = c.dk_pub, .hpke_pub = c.hpke_pub, .log_id = c.log_id, .mbox_next = c.mbox_next, .peers = c.peers, .sig2_pub = c.sig2_pub, .kem2_pub = c.kem2_pub};
 }
 
 // The key at `from` with authValue `nst`, persistent at `to` (the old one stays until the caller evicts it).

@@ -1,0 +1,119 @@
+// The suite-2 envelope (SPEC 6.3.4): party-to-party encryption that holds
+// against an adversary who later breaks X25519 and P-256 (A11).
+//
+// KEM, then sign. Confidentiality from the hybrid KEM (ML-KEM-1024 +
+// X25519 under the QSF/X-Wing combiner, lib/pqhybrid.resid) to the
+// recipient's KK; authentication from the sender's composite signature
+// (ML-DSA-87 + Ed25519) under its LK. Both parties, the log and both keys
+// are bound into the key schedule and the signature:
+//
+//   ctx    = ["symbolon v2 envelope", log-id, from, to, H(KK_to), H(LK_from)]
+//   ct, ss = HybridKem.Encaps(KK_to)
+//   k || n = HKDF-SHA3-256(ikm = ss, salt = ct, info = ctx, 44)
+//   c      = AES-256-GCM(k, n, plaintext, aad = ctx)
+//   sig    = Composite.Sign(LK_from, ctx || ct || c, "symbolon v2 envelope")
+//
+// A shared secret is fresh per envelope, so its key and nonce are used
+// once. The recipient checks the signature first, with keys reached from
+// its verified log head (G5), then decapsulates and opens.
+
+import "../core/log.resid";
+import "envelope.resid";
+import "proto.resid";
+import "pqhybrid.resid";
+import "sha3kdf.resid";
+import "keccakg.resid";
+import "aesgcmg.resid";
+import "cborv.resid";
+import "cose.resid";
+import "word.resid";
+import "crypto.resid";
+
+pub type Envelope2 = { List(Int) from; List(Int) to; List(Int) kem; List(Int) ct; List(Int) sig; };
+
+pub List(Int) envelope_ctx2() { return bytes_of("symbolon v2 envelope"); }
+
+pub List(Int) env2_ctx(List(Int) log_id, List(Int) from, List(Int) to, List(Int) kk_to, List(Int) lk_from) {
+    List(Int) a = cbe_text("symbolon v2 envelope", cbe_array(6, []));
+    List(Int) b = cbe_bytes(to, cbe_bytes(from, cbe_bytes(log_id, a)));
+    return cbe_bytes(sha3_256g(lk_from), cbe_bytes(sha3_256g(kk_to), b));
+}
+
+List(Int) env2_signed(List(Int) ctx, List(Int) kem, List(Int) ct) { return ctx.concat(kem).concat(ct); }
+
+List(Int) ints_of2(List(UInt(8)) b, Int i, ListBuf(Int) acc) {
+    if (i >= b.len()) { return acc.finish(); }
+    return ints_of2(b, i + 1, acc.push((Int)b[i]));
+}
+
+// The AEAD key and nonce of one envelope.
+List(Secret(UInt(8))) env2_okm(List(Secret(UInt(8))) ss, List(Int) kem, List(Int) ctx) {
+    return hkdf_sha3_256g(secret_bytes(kem), ss, secret_bytes(ctx), 44);
+}
+
+// Seals `pt` for log `log_id` from party `from` (LK seed `lk_seed`, public
+// LK `lk_from`) to party `to` (KK `kk_to`). None when `kk_to` is refused
+// (wrong size, a bad ML-KEM key or a low-order X25519 point) or the seed is
+// not 32 bytes.
+@requires(declassify)
+pub Option(Envelope2) seal2(List(Int) log_id, List(Int) from, List(Secret(UInt(8))) lk_seed, List(Int) lk_from, List(Int) to, List(Int) kk_to, List(Int) pt) {
+    if (lk_seed.len() != 32 || lk_from.len() != lk_len() || kk_to.len() != kk_len()) { return None; }
+    HybridEncaps e = hybrid_kem_encaps(kk_to);
+    if (e.ct.len() != kk_len() || e.k.len() != 32) { return None; }
+    List(Int) ctx = env2_ctx(log_id, from, to, kk_to, lk_from);
+    List(Secret(UInt(8))) okm = env2_okm(e.k, e.ct, ctx);
+    List(Secret(UInt(8))) c = aes_gcmg_seal_ivb(okm[0..32], okm[32..44], secret_bytes(pt), ctx);
+    List(Int) ct = ints_of2(declassify(secret_join(c), "AES-GCM output is public"), 0, ListBuf());
+    List(Int) sig = hybrid_sign(lk_seed, env2_signed(ctx, e.ct, ct), envelope_ctx2());
+    if (sig.len() == 0) { return None; }
+    return Some(Envelope2 {.from = from, .to = to, .kem = e.ct, .ct = ct, .sig = sig});
+}
+
+// Opens an envelope of log `log_id` addressed to `me` (KK seed `kk_seed`,
+// public KK `kk_me`) from a sender whose LK is `lk_from`, both reached from
+// a verified log head. None on any failure: another recipient, a signature
+// that does not verify under `lk_from`, or a ciphertext that does not open.
+@requires(declassify)
+pub Option(List(Int)) open2(Envelope2 e, List(Int) log_id, List(Int) me, List(Secret(UInt(8))) kk_seed, List(Int) kk_me, List(Int) lk_from) {
+    if (!bytes_eq(e.to, me) || e.kem.len() != kk_len()) { return None; }
+    List(Int) ctx = env2_ctx(log_id, e.from, e.to, kk_me, lk_from);
+    if (!hybrid_verify(lk_from, env2_signed(ctx, e.kem, e.ct), envelope_ctx2(), e.sig)) { return None; }
+    List(Secret(UInt(8))) ss = hybrid_kem_decaps(kk_seed, e.kem);
+    if (ss.len() != 32) { return None; }
+    List(Secret(UInt(8))) okm = env2_okm(ss, e.kem, ctx);
+    Option(List(Secret(UInt(8)))) pt = aes_gcmg_decrypt_ivb(okm[0..32], okm[32..44], e.ct, ctx);
+    return match pt {
+        None => None,
+        Some(p) => Some(ints_of2(declassify(secret_join(p), "a protocol message for this party, signed by its sender"), 0, ListBuf()))
+    };
+}
+
+// A Packet (src/net/proto.resid) in a suite-2 envelope, and back.
+@requires(declassify)
+pub Option(Envelope2) seal2_packet(List(Int) log_id, List(Int) from, List(Secret(UInt(8))) lk_seed, List(Int) lk_from, List(Int) to, List(Int) kk_to, Packet w) {
+    List(Int) pt = wire_encode(w);
+    if (pt.len() == 0) { return None; }
+    return seal2(log_id, from, lk_seed, lk_from, to, kk_to, pt);
+}
+
+@requires(declassify)
+pub Option(Packet) open2_packet(Envelope2 e, List(Int) log_id, List(Int) me, List(Secret(UInt(8))) kk_seed, List(Int) kk_me, List(Int) lk_from) {
+    Option(List(Int)) pt = open2(e, log_id, me, kk_seed, kk_me, lk_from);
+    return match pt { None => None, Some(b) => wire_decode(b) };
+}
+
+// ─── Encoding ────────────────────────────────────────────────────────
+
+// {1: from, 2: to, 3: 2, 4: kem, 5: ct, 6: sig}, deterministic CBOR.
+pub List(Int) envelope2_encode(Envelope2 e) {
+    return cv_encode(CvMap([cv_ik(1, CvBytes(e.from)), cv_ik(2, CvBytes(e.to)), cv_ik(3, CvInt(2)), cv_ik(4, CvBytes(e.kem)), cv_ik(5, CvBytes(e.ct)), cv_ik(6, CvBytes(e.sig))]));
+}
+
+// The envelope in `b`, which must be exactly its encoding.
+pub Option(Envelope2) envelope2_decode(List(Int) b) {
+    if (b.len() == 0 || b.len() > max_batch() + 8192) { return None; }
+    Cv m = cv_decode(b)?;
+    if (cv_int(cv_get(m, 3), 0) != 2) { return None; }
+    Envelope2 e = Envelope2 {.from = cv_bytes(cv_get(m, 1)), .to = cv_bytes(cv_get(m, 2)), .kem = cv_bytes(cv_get(m, 4)), .ct = cv_bytes(cv_get(m, 5)), .sig = cv_bytes(cv_get(m, 6))};
+    return if (bytes_eq(envelope2_encode(e), b)) { Some(e) } else { None };
+}

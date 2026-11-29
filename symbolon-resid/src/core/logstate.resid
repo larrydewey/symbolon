@@ -8,7 +8,10 @@
 // comes from a request. A file that does not read back whole (cut short,
 // another version) is no state, and the witness asks for the log again.
 //
-// CBOR [bstr, ...]: a version tag, then each field. The quorum, policy,
+// CBOR [bstr, ...]: a version tag, then each field. Version 2 adds the
+// suite, the vetoed delayed events, whether the log's times are signed
+// (B-01) and its last one is, each pending event's signed flag and each
+// co-signature's timed signature; a version-1 state reads as none. The quorum, policy,
 // parties and pending bodies ride as event payloads (core/event.resid
 // payload_cbor, read back by payload_decode, which re-encodes and
 // compares), so they are written and read exactly as the log's own events
@@ -20,7 +23,7 @@ import "event.resid";
 import "event_decode.resid";
 import "cose.resid";
 
-List(Int) state_tag() { List(Int) t = cbe_text("symbolon v1 witness state", []); return t; }
+List(Int) state_tag() { List(Int) t = cbe_text("symbolon v2 witness state", []); return t; }
 
 // The state's bytes; [] when a field cannot be written (it is then not
 // kept).
@@ -38,14 +41,15 @@ pub List(Int) logstate_cbor(LogState s) {
     if (!whole) { return []; }
     List(Int) b = bstrs_cbor([state_tag(), q, p, f6, bstrs_cbor(props), rm, bstrs_cbor(pend), cbe_uint(s.vetoes, []), s.prev_digest,
                               cbe_uint((Int)s.next_seq, []), cbe_uint(s.last_time, []), bstrs_cbor(cosigs_bytes(s.last_cosigs, 0, [])), rt,
-                              bstrs_cbor(times_bytes(s.key_times, 0, [])), bstrs_cbor(slots_bytes(s.slots, 0, []))]);
+                              bstrs_cbor(times_bytes(s.key_times, 0, [])), bstrs_cbor(slots_bytes(s.slots, 0, [])),
+                              cbe_uint((Int)s.suite, []), bstrs_cbor(vetoed_bytes(s.vetoed, 0, [])), [if (s.timed) { 1 } else { 0 }, if (s.time_signed) { 1 } else { 0 }]]);
     return b;
 }
 
 // The state `logstate_cbor` wrote, or None.
 pub Option(LogState) logstate_of(List(Int) b) {
     List(List(Int)) xs = bstrs_of(b) else { [] };
-    if (xs.len() != 15 || !bytes_eq(xs[0], state_tag())) { return None; }
+    if (xs.len() != 18 || !bytes_eq(xs[0], state_tag())) { return None; }
     Option(Quorum) q = quorum_in(xs[1]);
     Option(Policy) p = policy_in(xs[2]);
     Option(List(List(Int))) f6 = digests_in(xs[3]);
@@ -59,14 +63,20 @@ pub Option(LogState) logstate_of(List(Int) b) {
     Option(List(List(Int))) rt = digests_in(xs[12]);
     Option(List(PartyTime)) kt = times_in(bstrs_of(xs[13]) else { [[0]] }, 0, []);
     Option(List(Slot)) sl = slots_in(bstrs_of(xs[14]) else { [[0]] }, 0, []);
-    if (vetoes < 0 || next < 1 || last < 0 || xs[8].len() != 32) { return None; }
+    Int suite = uint_in(xs[15]);
+    Option(List(PendingInfo)) vd = vetoed_in(bstrs_of(xs[16]) else { [[0]] }, 0, []);
+    List(Int) fl = xs[17];
+    if (vetoes < 0 || next < 1 || last < 0 || xs[8].len() != 32 || suite < 1 || suite > 2 || fl.len() != 2 || fl[0] > 1 || fl[1] > 1) { return None; }
+    List(PendingInfo) vdv = vd else { [] };
+    if (match vd { None => true, Some(_) => false }) { return None; }
     return match q { None => None, Some(qv) => match p { None => None, Some(pv) => match f6 { None => None, Some(f6v) =>
            match props { None => None, Some(propsv) => match rm { None => None, Some(rmv) => match pend { None => None, Some(pendv) =>
            match cs { None => None, Some(csv) => match rt { None => None, Some(rtv) => match kt { None => None, Some(ktv) =>
            match sl { None => None, Some(slv) => Some(LogState {
                .quorum = qv, .policy = pv, .recovery_digests = f6v, .proposed = propsv, .removed = rmv, .pending = pendv,
                .vetoes = vetoes, .prev_digest = xs[8], .next_seq = (UInt(64))next, .last_time = last, .last_cosigs = csv,
-               .rotated_to = rtv, .key_times = ktv, .slots = slv }) } } } } } } } } } };
+               .rotated_to = rtv, .key_times = ktv, .slots = slv,
+               .suite = (UInt(8))suite, .vetoed = vdv, .timed = fl[0] == 1, .time_signed = fl[1] == 1 }) } } } } } } } } } };
 }
 
 // ─── CBOR [bstr, ...] ─────────────────────────────────────────────
@@ -159,7 +169,7 @@ List(List(Int)) pendings_bytes(List(Pending) ps, Int i, List(List(Int)) acc) {
     Pending x = ps[i];
     List(Int) e = as_payload(x.body, (Int)x.seq, x.next_digests, 0);
     if (e.len() == 0 || x.ready_at < 0 || x.time < 0) { return acc; }
-    List(Int) one = bstrs_cbor([e, cbe_uint(x.ready_at, []), x.event_digest, [if (x.kit) { 1 } else { 0 }, if (x.forced) { 1 } else { 0 }], bstrs_cbor(x.signers), cbe_uint(x.time, [])]);
+    List(Int) one = bstrs_cbor([e, cbe_uint(x.ready_at, []), x.event_digest, [if (x.kit) { 1 } else { 0 }, if (x.forced) { 1 } else { 0 }, if (x.signed) { 1 } else { 0 }], bstrs_cbor(x.signers), cbe_uint(x.time, [])]);
     return pendings_bytes(ps, i + 1, acc.concat([one]));
 }
 
@@ -170,7 +180,7 @@ Option(List(Pending)) pendings_in(List(List(Int)) xs, Int i, List(Pending) acc) 
 }
 
 Option(Pending) pending_in(List(List(Int)) f) {
-    if (f.len() != 6 || f[3].len() != 2 || f[3][0] > 1 || f[3][1] > 1) { return None; }
+    if (f.len() != 6 || f[3].len() != 3 || f[3][0] > 1 || f[3][1] > 1 || f[3][2] > 1) { return None; }
     Option(EventPayload) p = payload_in(f[0]);
     Option(List(List(Int))) signers = bstrs_of(f[4]);
     Int ready = uint_in(f[1]);
@@ -178,23 +188,23 @@ Option(Pending) pending_in(List(List(Int)) f) {
     if (ready < 0 || time < 0) { return None; }
     return match p { None => None, Some(x) => match signers { None => None, Some(sv) => Some(Pending {
         .seq = x.sequence, .ready_at = ready, .body = x.body, .event_digest = f[2], .next_digests = x.next_recovery_key_digests,
-        .kit = f[3][0] == 1, .signers = sv, .forced = f[3][1] == 1, .time = time }) } };
+        .kit = f[3][0] == 1, .signers = sv, .forced = f[3][1] == 1, .time = time, .signed = f[3][2] == 1 }) } };
 }
 
-// A co-signature: [log, seq, digest, witness key, r || s, time].
+// A co-signature: [log, seq, digest, witness key, r || s, time, timed r || s or empty].
 List(List(Int)) cosigs_bytes(List(WitnessCosignature) cs, Int i, List(List(Int)) acc) {
     if (i >= cs.len()) { return acc; }
     WitnessCosignature c = cs[i];
-    List(Int) one = bstrs_cbor([c.log_id, cbe_uint((Int)c.sequence, []), c.digest, c.witness_key, c.signature, cbe_uint((Int)c.witness_time, [])]);
+    List(Int) one = bstrs_cbor([c.log_id, cbe_uint((Int)c.sequence, []), c.digest, c.witness_key, c.signature, cbe_uint((Int)c.witness_time, []), c.signature_t]);
     return cosigs_bytes(cs, i + 1, acc.concat([one]));
 }
 
 Option(List(WitnessCosignature)) cosigs_in(List(List(Int)) xs, Int i, List(WitnessCosignature) acc) {
     if (i >= xs.len()) { return Some(acc); }
     List(List(Int)) f = bstrs_of(xs[i]) else { [] };
-    if (f.len() != 6 || uint_in(f[1]) < 0 || uint_in(f[5]) < 0) { return None; }
+    if (f.len() != 7 || uint_in(f[1]) < 0 || uint_in(f[5]) < 0) { return None; }
     WitnessCosignature c = WitnessCosignature {.log_id = f[0], .sequence = (UInt(64))uint_in(f[1]), .digest = f[2], .witness_key = f[3],
-                                               .signature = f[4], .witness_time = (UInt(64))uint_in(f[5])};
+                                               .signature = f[4], .witness_time = (UInt(64))uint_in(f[5]), .signature_t = f[6]};
     return cosigs_in(xs, i + 1, acc.concat([c]));
 }
 
@@ -224,4 +234,18 @@ Option(List(Slot)) slots_in(List(List(Int)) xs, Int i, List(Slot) acc) {
     Option(List(List(Int))) signers = if (f.len() == 2) { bstrs_of(f[0]) } else { None };
     if (f.len() != 2 || uint_in(f[1]) < 0) { return None; }
     return match signers { None => None, Some(sv) => slots_in(xs, i + 1, acc.concat([Slot {.signers = sv, .until = uint_in(f[1])}])) };
+}
+
+// A vetoed delayed event: [seq, tag, ready_at].
+List(List(Int)) vetoed_bytes(List(PendingInfo) vs, Int i, List(List(Int)) acc) {
+    if (i >= vs.len()) { return acc; }
+    PendingInfo v = vs[i];
+    return vetoed_bytes(vs, i + 1, acc.concat([bstrs_cbor([cbe_uint((Int)v.seq, []), cbe_uint(v.tag, []), cbe_uint(if (v.ready_at < 0) { 0 } else { v.ready_at }, [])])]));
+}
+
+Option(List(PendingInfo)) vetoed_in(List(List(Int)) xs, Int i, List(PendingInfo) acc) {
+    if (i >= xs.len()) { return Some(acc); }
+    List(List(Int)) f = bstrs_of(xs[i]) else { [] };
+    if (f.len() != 3 || uint_in(f[0]) < 0 || uint_in(f[1]) < 0 || uint_in(f[2]) < 0) { return None; }
+    return vetoed_in(xs, i + 1, acc.concat([PendingInfo {.seq = (UInt(64))uint_in(f[0]), .tag = uint_in(f[1]), .ready_at = uint_in(f[2])}]));
 }

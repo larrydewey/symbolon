@@ -73,7 +73,7 @@ pub Str next_kit_line(NextKit k) { return hex_encode(k.sign_pub) + " " + hex_enc
 // The new kit as a party of the quorum: its id is SHA-256 of its recovery
 // key, the digest the rotate-recovery puts in field 6.
 pub Party next_kit_party(NextKit k) {
-    return Party {.id = recovery_key_digest(k.sign_pub), .kind = party_kind_kit(), .auth_key = k.sign_pub, .hpke_key = k.hpke_pub, .label = "recovery kit", .attestation = NoAttestation};
+    return Party {.id = recovery_key_digest(k.sign_pub), .kind = party_kind_kit(), .auth_key = k.sign_pub, .hpke_key = k.hpke_pub, .label = "recovery kit", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 // Where a replacement whose new kit has party id `d` stands in the log `es`
@@ -189,7 +189,7 @@ Int new_kit(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, Str pin, Str p
     // Kept before the event is published: a run cut short after it still
     // knows the new kit's keys.
     if (!filesystem.write_all(dir + "/kit-next", next_kit_line(nk))) { return dfail("cannot store DIR/kit-next"); }
-    return match publish_event(c, p, enc, [EventSig {.signer = c.party, .sig = sig}]) {
+    return match publish_event2(c, p, enc, [EventSig {.signer = c.party, .sig = sig}], my_sig2(c, u, p, enc)) {
         Err(m) => dfail("rotate-recovery: " + m),
         Ok(_) => rotated(dir, c, u, pin, primes_file, sheet, recovery_key_digest(k.sign_pub))
     };
@@ -231,7 +231,7 @@ Int replace_kit(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh
     List(Party) np = with_kit(q.parties, next_kit_party(nk), 0, []);
     if (other_devices_of(q.parties, c.party, 0, 0) > 0) {
         println("device: every other device of this identity takes part in this re-share: on each, run now");
-        println("  symbolon device join DIR " + hex_encode(cbor_of_keys(PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub})));
+        println("  symbolon device join DIR " + hex_encode(cbor_of_keys(PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub, .sig2_key = [], .kem2_key = []})));
     }
     println("device: the kit replacement is in force; re-sharing to the new kit...");
     Int r = reshare_in(dir, c, u, x, vh, np, pin, primes_file, kv_mode_of(dir, u, q, c.party, false));

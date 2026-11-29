@@ -1,0 +1,479 @@
+// Suite 2 of the identity log (SPEC 6.3): the migrate event, composite
+// signatures beside ES256, signed witness times, and no downgrade.
+//
+// Every event here is a real payload encoding (payload_cbor), so the
+// migrate's bindings are in the bytes every party signs. Keys are fixed:
+// ES256 scalar n, composite (ML-DSA-87 + Ed25519) seed n repeated, made at
+// run time (`rt`) rather than folded by the compiler.
+
+import "../types.resid";
+import "log.resid";
+import "event.resid";
+import "event_decode.resid";
+import "hash.resid";
+import "ecdsa.resid";
+import "crypto.resid";
+import "pqhybrid.resid";
+
+List(Int) rep(Int b, Int n, ListBuf(Int) acc) {
+    if (n <= 0) { return acc.finish(); }
+    return rep(b, n - 1, acc.push(b));
+}
+
+List(Int) priv(Int n) { return rep(0, 31, ListBuf()).concat([n]); }
+List(Int) pubk(Int n) { return ec_public_key(P256, priv(n)); }
+List(Int) es256(Int n, List(Int) msg) { return ecdsa_raw_of(P256, ecdsa_sign_digest(P256, Sha256, priv(n), hash_bytes(Sha256, msg))); }
+// A party's id is the digest of its key (core/log.resid party_id_ok).
+List(Int) id32(Int n) { return sha256_bytes(pubk(n)); }
+
+List(Secret(UInt(8))) seed(Int n) { Int m = rt n; return secret_bytes(rep(m, 32, ListBuf())); }
+
+@requires(declassify)
+List(Int) lk(Int n) { return hybrid_sig_keygen_internal(seed(n)).pk; }
+
+@requires(declassify)
+List(Int) comp(Int n, List(Int) msg, List(Int) ctx) { return hybrid_sign_deterministic(seed(n), msg, ctx); }
+
+// The KEM key only has to have its size for the verifier.
+List(Int) kk(Int n) { return rep(n, 1600, ListBuf()); }
+
+// Parties: devices 2 and 3, the kit 4 (its party id the digest of its key,
+// as SPEC 13.2 has it). Witnesses 7, 8, 11; 7 and 8 co-sign.
+Party plain(Int n, UInt(8) kind) {
+    List(Int) id = if (kind == party_kind_kit()) { sha256_bytes(pubk(n)) } else { id32(n) };
+    return Party {.id = id, .kind = kind, .auth_key = pubk(n), .hpke_key = pubk(n), .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
+}
+
+@requires(declassify)
+Party pq(Int n, UInt(8) kind) {
+    Party p = plain(n, kind);
+    return Party {.id = p.id, .kind = p.kind, .auth_key = p.auth_key, .hpke_key = p.hpke_key, .label = p.label, .attestation = p.attestation, .sig2_key = lk(n), .kem2_key = kk(n)};
+}
+
+List(Int) pid(Int n) { return if (n == 4) { sha256_bytes(pubk(4)) } else { id32(n) }; }
+
+List(Party) parties1() { return [plain(2, party_kind_device()), plain(3, party_kind_device()), plain(4, party_kind_kit())]; }
+
+Quorum quorum_of(List(Party) ps, UInt(32) epoch) {
+    return Quorum {.parties = ps, .t = 2, .root_pubkey = pubk(9), .epoch = epoch, .transcript_digest = id32(99), .kv_commits = []};
+}
+
+List(WitnessRef) witnesses1() {
+    return [WitnessRef {.url = "w1", .key = pubk(7), .key2 = []}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3", .key = pubk(11), .key2 = []}];
+}
+
+@requires(declassify)
+List(WitnessRef) witnesses2() {
+    return [WitnessRef {.url = "w1", .key = pubk(7), .key2 = lk(7)}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = lk(8)}, WitnessRef {.url = "w3", .key = pubk(11), .key2 = lk(11)}];
+}
+
+Policy policy_with(List(WitnessRef) ws, UInt(64) delay) {
+    return Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = delay, .guardians = [], .guardian_threshold = 0, .witnesses = ws,
+                   .duress_window_sec = 3600, .sequencer = [], .cosigner_policy = NoCosignerPolicy};
+}
+
+List(List(Int)) field6() { return [sha256_bytes(pubk(4))]; }
+
+// ─── Signing ─────────────────────────────────────────────────────────
+
+List(EventSig) es_sigs(List(Int) who, List(Int) msg, Int i, ListBuf(EventSig) acc) {
+    if (i >= who.len()) { return acc.finish(); }
+    return es_sigs(who, msg, i + 1, acc.push(EventSig {.signer = pid(who[i]), .sig = es256(who[i], msg)}));
+}
+
+@requires(declassify)
+List(EventSig) comp_sigs(List(Int) who, List(Int) msg, Int i, ListBuf(EventSig) acc) {
+    if (i >= who.len()) { return acc.finish(); }
+    return comp_sigs(who, msg, i + 1, acc.push(EventSig {.signer = pid(who[i]), .sig = comp(who[i], msg, log_ctx2())}));
+}
+
+List(WitnessCosignature) cosigs1(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time) {
+    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7), .signature = es256(7, witness_message(l, seq, d)), .witness_time = time, .signature_t = []},
+            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = es256(8, witness_message(l, seq, d)), .witness_time = time, .signature_t = []}];
+}
+
+List(WitnessCosignature) cosigs2_es(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time) {
+    List(Int) m = witness_message2(l, seq, d, time);
+    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7), .signature = es256(7, m), .witness_time = time, .signature_t = []},
+            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = es256(8, m), .witness_time = time, .signature_t = []}];
+}
+
+@requires(declassify)
+List(WitnessCosignature) cosigs2_comp(List(Int) l, UInt(64) seq, List(Int) d, UInt(64) time) {
+    List(Int) m = witness_message2(l, seq, d, time);
+    return [WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(7), .signature = comp(7, m, witness_ctx2()), .witness_time = time, .signature_t = []},
+            WitnessCosignature {.log_id = l, .sequence = seq, .digest = d, .witness_key = pubk(8), .signature = comp(8, m, witness_ctx2()), .witness_time = time, .signature_t = []}];
+}
+
+// An event of suite `suite` signed by `who` (both halves in suite 2, or when
+// `dual`: a migrate is a suite-1 payload whose signers and witnesses sign
+// under both suites' keys).
+@requires(declassify)
+SignedEvent signed(EventPayload p, List(Int) l, List(Int) who, Bool dual, UInt(64) time) {
+    List(Int) enc = payload_cbor(p) else { [] };
+    List(Int) lid = if (p.sequence == 0) { sha256_bytes(enc) } else { l };
+    List(Int) d = sha256_bytes(enc);
+    Bool two = dual || p.suite == 2;
+    return SignedEvent {.payload = p, .encoded = enc, .sigs = es_sigs(who, enc, 0, ListBuf()),
+                        .cosigs = if (two) { cosigs2_es(lid, p.sequence, d, time) } else { cosigs1(lid, p.sequence, d, time) },
+                        .sigs2 = if (two) { comp_sigs(who, enc, 0, ListBuf()) } else { [] },
+                        .cosigs2 = if (two) { cosigs2_comp(lid, p.sequence, d, time) } else { [] }};
+}
+
+EventPayload payload(Option(List(Int)) l, UInt(64) seq, Option(List(Int)) prev, UInt(8) suite, EventBody b) {
+    return EventPayload {.log_id = l, .sequence = seq, .predecessor_digest = prev, .suite = suite, .body = b, .next_recovery_key_digests = field6(), .advisory_time = 0};
+}
+
+// ─── A log, then its migrate ─────────────────────────────────────────
+
+@requires(declassify)
+SignedEvent e0() { return signed(payload(None, 0, None, 1, InceptionBody(quorum_of(parties1(), 0), policy_with(witnesses1(), 86400))), [], [2, 3, 4], false, 1000); }
+
+@requires(declassify)
+List(Int) log_id() { return sha256_bytes(e0().encoded); }
+
+List(Int) dig(SignedEvent e) { return sha256_bytes(e.encoded); }
+
+@requires(declassify)
+List(PqBinding) party_bindings(List(Int) who, Int i, ListBuf(PqBinding) acc) {
+    if (i >= who.len()) { return acc.finish(); }
+    return party_bindings(who, i + 1, acc.push(PqBinding {.id = pid(who[i]), .lk = lk(who[i]), .kk = kk(who[i])}));
+}
+
+@requires(declassify)
+List(PqBinding) witness_bindings() {
+    return [PqBinding {.id = pubk(7), .lk = lk(7), .kk = []}, PqBinding {.id = pubk(8), .lk = lk(8), .kk = []}, PqBinding {.id = pubk(11), .lk = lk(11), .kk = []}];
+}
+
+@requires(declassify)
+EventBody migrate_body() { return MigrateBody(2, party_bindings([2, 3, 4], 0, ListBuf()), witness_bindings()); }
+
+// The migrate as event 1: suite 1, signed by every party under both keys.
+@requires(declassify)
+SignedEvent migrate_ev(List(Int) who, EventBody b) {
+    SignedEvent z = e0();
+    return signed(payload(Some(log_id()), 1, Some(dig(z)), 1, b), log_id(), who, true, 2000);
+}
+
+@requires(declassify)
+SignedEvent after(SignedEvent prev, UInt(8) suite, EventBody b, List(Int) who, UInt(64) time) {
+    return signed(payload(Some(log_id()), prev.payload.sequence + 1, Some(dig(prev)), suite, b), log_id(), who, false, time);
+}
+
+// As after, with every signature under both suites' keys whatever the
+// payload says: only the payload's suite field is wrong.
+@requires(declassify)
+SignedEvent after_dual(SignedEvent prev, UInt(8) suite, EventBody b, List(Int) who, UInt(64) time) {
+    return signed(payload(Some(log_id()), prev.payload.sequence + 1, Some(dig(prev)), suite, b), log_id(), who, true, time);
+}
+
+Bool ok(Result(VerifiedHead, SymbolonError) r) { return match r { Ok(_) => true, Err(_) => false }; }
+Int suite_of(Result(VerifiedHead, SymbolonError) r) { return match r { Ok(v) => (Int)v.suite, Err(_) => -1 }; }
+Int pending_n(Result(VerifiedHead, SymbolonError) r) { return match r { Ok(v) => v.pending.len(), Err(_) => -1 }; }
+Str why(Result(VerifiedHead, SymbolonError) r) { return match r { Ok(_) => "", Err(e) => match e { ErrInvalidLog(s) => s, _ => "other" } }; }
+
+Result(VerifiedHead, SymbolonError) verify(List(Int) l, List(SignedEvent) es, Int now) { return il_verify(l, es, now, lambda(x) { false }); }
+
+// ─── Migration of an existing log ────────────────────────────────────
+
+@requires(declassify)
+test "a suite-1 log verifies, and its migrate moves it to suite 2" {
+    List(Int) l = log_id();
+    expect(suite_of(verify(l, [e0()], 1000))).toEqual(1);
+    Result(VerifiedHead, SymbolonError) r = verify(l, [e0(), migrate_ev([2, 3, 4], migrate_body())], 2000);
+    expect(why(r)).toEqual("");
+    expect(suite_of(r)).toEqual(2);
+    LogHead h = match r { Ok(v) => v.head, Err(_) => LogHead {.log_id = [], .sequence = 0, .digest = [], .quorum = quorum_of([], 0), .policy = policy_with([], 0)} };
+    // Every party and witness now carries the keys the migrate bound.
+    expect(h.quorum.parties.len()).toEqual(3);
+    expect(hex_encode(h.quorum.parties[0].sig2_key) == hex_encode(lk(2))).toBeTrue();
+    expect(h.quorum.parties[2].kem2_key.len()).toEqual(1600);
+    expect(hex_encode(h.policy.witnesses[2].key2) == hex_encode(lk(11))).toBeTrue();
+    // The epoch is unchanged: a migrate binds keys, it does not re-share.
+    expect((Int)h.quorum.epoch).toEqual(0);
+}
+
+@requires(declassify)
+test "after the migrate, suite-2 events signed under both keys are accepted" {
+    List(Int) l = log_id();
+    SignedEvent m = migrate_ev([2, 3, 4], migrate_body());
+    SignedEvent sp = after(m, 2, SetPolicyBody(policy_with(witnesses2(), 172800)), [2, 3], 3000);
+    Result(VerifiedHead, SymbolonError) r = verify(l, [e0(), m, sp], 3000);
+    expect(why(r)).toEqual("");
+    expect(pending_n(r)).toEqual(0);
+    expect(match r { Ok(v) => (Int)v.head.policy.recovery_delay_sec, Err(_) => 0 }).toEqual(172800);
+}
+
+@requires(declassify)
+test "the migrate and its bindings survive the payload encoding" {
+    SignedEvent m = migrate_ev([2, 3, 4], migrate_body());
+    Option(EventPayload) back = payload_decode(m.encoded);
+    expect(match back { None => false, Some(p) => hex_encode(payload_cbor(p) else { [] }) == hex_encode(m.encoded) }).toBeTrue();
+    expect(match back { None => -1, Some(p) => migrate_shape(p.body) }).toEqual(233);
+    // A suite-2 party (fields 7 and 8) and witness (field 3) round-trip too.
+    SignedEvent sp = after(m, 2, ProposePartyBody(pq(5, party_kind_device()), id32(1)), [2, 3], 3000);
+    Option(EventPayload) back2 = payload_decode(sp.encoded);
+    expect(match back2 { None => false, Some(p) => hex_encode(payload_cbor(p) else { [] }) == hex_encode(sp.encoded) }).toBeTrue();
+    expect(match back2 { None => 0, Some(p) => proposed_pq_len(p.body) }).toEqual(4224);
+}
+
+Int migrate_shape(EventBody b) { return match b { MigrateBody(s, pb, wb) => (Int)s * 100 + pb.len() * 10 + wb.len(), _ => -2 }; }
+Int proposed_pq_len(EventBody b) { return match b { ProposePartyBody(x, _) => x.sig2_key.len() + x.kem2_key.len(), _ => 0 }; }
+
+// ─── Mixed suites: no downgrade ──────────────────────────────────────
+
+@requires(declassify)
+test "after a migrate a suite-1 event is refused" {
+    List(Int) l = log_id();
+    SignedEvent m = migrate_ev([2, 3, 4], migrate_body());
+    // Signed and co-signed as suite 1 throughout: refused (its witnesses
+    // do not count under suite 2).
+    SignedEvent old = after(m, 1, SetPolicyBody(policy_with(witnesses2(), 172800)), [2, 3], 3000);
+    expect(ok(verify(l, [e0(), m, old], 3000))).toBeFalse();
+    // Signed under both suites but labelled suite 1: refused for its suite.
+    SignedEvent relabelled = after_dual(m, 1, SetPolicyBody(policy_with(witnesses2(), 172800)), [2, 3], 3000);
+    expect(why(verify(l, [e0(), m, relabelled], 3000))).toEqual("suite");
+}
+
+@requires(declassify)
+test "a suite-2 event before any migrate is refused" {
+    List(Int) l = log_id();
+    // Co-signed under suite 1's rule (the log's) but labelled suite 2.
+    SignedEvent z = e0();
+    EventPayload p = payload(Some(l), 1, Some(dig(z)), 2, SetPolicyBody(policy_with(witnesses1(), 172800)));
+    List(Int) enc = payload_cbor(p) else { [] };
+    SignedEvent early = SignedEvent {.payload = p, .encoded = enc, .sigs = es_sigs([2, 3], enc, 0, ListBuf()), .cosigs = cosigs1(l, 1, sha256_bytes(enc), 2000), .sigs2 = [], .cosigs2 = []};
+    expect(why(verify(l, [z, early], 2000))).toEqual("suite");
+}
+
+@requires(declassify)
+test "a second migrate is refused" {
+    List(Int) l = log_id();
+    SignedEvent m = migrate_ev([2, 3, 4], migrate_body());
+    SignedEvent again = after(m, 2, migrate_body(), [2, 3, 4], 3000);
+    expect(ok(verify(l, [e0(), m, again], 3000))).toBeFalse();
+}
+
+@requires(declassify)
+test "after a migrate, an ES256 signature alone does not count" {
+    List(Int) l = log_id();
+    SignedEvent m = migrate_ev([2, 3, 4], migrate_body());
+    SignedEvent sp = after(m, 2, SetPolicyBody(policy_with(witnesses2(), 172800)), [2, 3], 3000);
+    // Both devices' composite signatures dropped: no signer counts.
+    SignedEvent bare = SignedEvent {.payload = sp.payload, .encoded = sp.encoded, .sigs = sp.sigs, .cosigs = sp.cosigs, .sigs2 = [], .cosigs2 = sp.cosigs2};
+    expect(ok(verify(l, [e0(), m, bare], 3000))).toBeFalse();
+    // One device's dropped: one signer counts, so the change is delayed (A-04).
+    SignedEvent half = SignedEvent {.payload = sp.payload, .encoded = sp.encoded, .sigs = sp.sigs, .cosigs = sp.cosigs, .sigs2 = [sp.sigs2[0]], .cosigs2 = sp.cosigs2};
+    expect(pending_n(verify(l, [e0(), m, half], 3000))).toEqual(1);
+}
+
+@requires(declassify)
+test "after a migrate, a party without suite-2 keys cannot be proposed" {
+    List(Int) l = log_id();
+    SignedEvent m = migrate_ev([2, 3, 4], migrate_body());
+    SignedEvent bad = after(m, 2, ProposePartyBody(plain(5, party_kind_device()), id32(1)), [2, 3], 3000);
+    expect(ok(verify(l, [e0(), m, bad], 3000))).toBeFalse();
+    SignedEvent good = after(m, 2, ProposePartyBody(pq(5, party_kind_device()), id32(1)), [2, 3], 3000);
+    expect(why(verify(l, [e0(), m, good], 3000))).toEqual("");
+    // And before a migrate, a party may not carry them (only a migrate binds).
+    SignedEvent early = after(e0(), 1, ProposePartyBody(pq(5, party_kind_device()), id32(1)), [2, 3], 2000);
+    expect(ok(verify(l, [e0(), early], 2000))).toBeFalse();
+}
+
+@requires(declassify)
+test "a reshare after the migrate keeps each party's suite-2 keys" {
+    List(Int) l = log_id();
+    SignedEvent m = migrate_ev([2, 3, 4], migrate_body());
+    List(Party) kept = [pq(2, party_kind_device()), pq(3, party_kind_device()), pq(4, party_kind_kit())];
+    SignedEvent rs = after(m, 2, ReshareBody(quorum_of(kept, 1)), [2, 3], 3000);
+    expect(why(verify(l, [e0(), m, rs], 3000))).toEqual("");
+    // Device 3 given device 5's LK: refused, whoever signs.
+    Party p3 = pq(3, party_kind_device());
+    Party swapped = Party {.id = p3.id, .kind = p3.kind, .auth_key = p3.auth_key, .hpke_key = p3.hpke_key, .label = p3.label, .attestation = p3.attestation, .sig2_key = lk(5), .kem2_key = p3.kem2_key};
+    SignedEvent rs2 = after(m, 2, ReshareBody(quorum_of([pq(2, party_kind_device()), swapped, pq(4, party_kind_kit())], 1)), [2, 3], 3000);
+    expect(ok(verify(l, [e0(), m, rs2], 3000))).toBeFalse();
+}
+
+// ─── The migrate's own rules ─────────────────────────────────────────
+
+@requires(declassify)
+test "a migrate without the kit's signatures is refused" {
+    List(Int) l = log_id();
+    Result(VerifiedHead, SymbolonError) r = verify(l, [e0(), migrate_ev([2, 3], migrate_body())], 2000);
+    expect(ok(r)).toBeFalse();
+}
+
+@requires(declassify)
+test "a migrate that leaves a party or a witness unbound is refused" {
+    List(Int) l = log_id();
+    EventBody no_kit = MigrateBody(2, party_bindings([2, 3], 0, ListBuf()), witness_bindings());
+    expect(ok(verify(l, [e0(), migrate_ev([2, 3, 4], no_kit)], 2000))).toBeFalse();
+    List(PqBinding) ws = witness_bindings();
+    EventBody two_ws = MigrateBody(2, party_bindings([2, 3, 4], 0, ListBuf()), [ws[0], ws[1]]);
+    expect(ok(verify(l, [e0(), migrate_ev([2, 3, 4], two_ws)], 2000))).toBeFalse();
+    EventBody twice = MigrateBody(2, party_bindings([2, 3, 3], 0, ListBuf()), witness_bindings());
+    expect(ok(verify(l, [e0(), migrate_ev([2, 3, 4], twice)], 2000))).toBeFalse();
+}
+
+@requires(declassify)
+test "a migrate to another suite, or while a proposal waits, is refused" {
+    List(Int) l = log_id();
+    EventBody three = MigrateBody(3, party_bindings([2, 3, 4], 0, ListBuf()), witness_bindings());
+    expect(ok(verify(l, [e0(), migrate_ev([2, 3, 4], three)], 2000))).toBeFalse();
+    SignedEvent prop = after(e0(), 1, ProposePartyBody(plain(5, party_kind_device()), id32(1)), [2, 3], 2000);
+    SignedEvent m = signed(payload(Some(l), 2, Some(dig(prop)), 1, migrate_body()), l, [2, 3, 4], true, 3000);
+    Result(VerifiedHead, SymbolonError) r = verify(l, [e0(), prop, m], 3000);
+    expect(why(r)).toEqual("migrate while an event is pending or a party proposed");
+}
+
+// ─── Tampering ───────────────────────────────────────────────────────
+
+List(Int) flip(List(Int) b, Int at) { return b[0..at].concat([(b[at] + 1) % 256]).concat(b[at + 1..b.len()]); }
+
+@requires(declassify)
+test "a tampered composite signature on the migrate is refused" {
+    List(Int) l = log_id();
+    SignedEvent m = migrate_ev([2, 3, 4], migrate_body());
+    // The kit's ML-DSA half, then its Ed25519 half.
+    List(EventSig) s2 = m.sigs2;
+    SignedEvent t1 = SignedEvent {.payload = m.payload, .encoded = m.encoded, .sigs = m.sigs, .cosigs = m.cosigs, .cosigs2 = m.cosigs2,
+                                  .sigs2 = [s2[0], s2[1], EventSig {.signer = s2[2].signer, .sig = flip(s2[2].sig, 100)}]};
+    expect(ok(verify(l, [e0(), t1], 2000))).toBeFalse();
+    SignedEvent t2 = SignedEvent {.payload = m.payload, .encoded = m.encoded, .sigs = m.sigs, .cosigs = m.cosigs, .cosigs2 = m.cosigs2,
+                                  .sigs2 = [s2[0], s2[1], EventSig {.signer = s2[2].signer, .sig = flip(s2[2].sig, 4650)}]};
+    expect(ok(verify(l, [e0(), t2], 2000))).toBeFalse();
+}
+
+@requires(declassify)
+test "a migrate binding a key its party did not sign with is refused" {
+    List(Int) l = log_id();
+    // Device 2 binds its own LK for device 3 (B-05) and signs for it.
+    List(PqBinding) pb = party_bindings([2, 3, 4], 0, ListBuf());
+    EventBody b = MigrateBody(2, [pb[0], PqBinding {.id = pid(3), .lk = lk(2), .kk = kk(3)}, pb[2]], witness_bindings());
+    SignedEvent m = migrate_ev([2, 3, 4], b);
+    // Device 3's composite signature is under its own LK, not the bound one.
+    expect(ok(verify(l, [e0(), m], 2000))).toBeFalse();
+}
+
+@requires(declassify)
+test "a tampered payload is refused" {
+    List(Int) l = log_id();
+    SignedEvent m = migrate_ev([2, 3, 4], migrate_body());
+    SignedEvent t = SignedEvent {.payload = m.payload, .encoded = flip(m.encoded, 40), .sigs = m.sigs, .cosigs = m.cosigs, .sigs2 = m.sigs2, .cosigs2 = m.cosigs2};
+    expect(ok(verify(l, [e0(), t], 2000))).toBeFalse();
+}
+
+@requires(declassify)
+test "in suite 2 the witness time is signed: a moved time is refused" {
+    List(Int) l = log_id();
+    SignedEvent m = migrate_ev([2, 3, 4], migrate_body());
+    SignedEvent sp = after(m, 2, SetPolicyBody(policy_with(witnesses2(), 172800)), [2, 3], 3000);
+    // The relay sets both witnesses' times back to the migrate's (B-01).
+    List(WitnessCosignature) moved = [retime(sp.cosigs[0], 2000), retime(sp.cosigs[1], 2000)];
+    List(WitnessCosignature) moved2 = [retime(sp.cosigs2[0], 2000), retime(sp.cosigs2[1], 2000)];
+    SignedEvent t = SignedEvent {.payload = sp.payload, .encoded = sp.encoded, .sigs = sp.sigs, .sigs2 = sp.sigs2, .cosigs = moved, .cosigs2 = moved2};
+    expect(ok(verify(l, [e0(), m, t], 3000))).toBeFalse();
+    // Suite-1 style co-signatures (no composite half) do not count either.
+    SignedEvent t2 = SignedEvent {.payload = sp.payload, .encoded = sp.encoded, .sigs = sp.sigs, .sigs2 = sp.sigs2, .cosigs = cosigs1(l, 2, dig(sp), 3000), .cosigs2 = []};
+    expect(ok(verify(l, [e0(), m, t2], 3000))).toBeFalse();
+}
+
+WitnessCosignature retime(WitnessCosignature c, UInt(64) t) {
+    return WitnessCosignature {.log_id = c.log_id, .sequence = c.sequence, .digest = c.digest, .witness_key = c.witness_key, .signature = c.signature, .witness_time = t, .signature_t = []};
+}
+
+// The suite-1 flaw itself, kept visible: a suite-1 co-signature's time is
+// not covered, so the same move is accepted there (SPEC Appendix B, B-01).
+@requires(declassify)
+test "in suite 1 the witness time is not signed (B-01, documented)" {
+    List(Int) l = log_id();
+    SignedEvent sp = after(e0(), 1, SetPolicyBody(policy_with(witnesses1(), 172800)), [2, 3], 3000);
+    SignedEvent t = SignedEvent {.payload = sp.payload, .encoded = sp.encoded, .sigs = sp.sigs, .sigs2 = [], .cosigs2 = [],
+                                 .cosigs = [retime(sp.cosigs[0], 1000), retime(sp.cosigs[1], 1000)]};
+    expect(ok(verify(l, [e0(), t], 3000))).toBeTrue();
+}
+
+// ─── Recovery under suite 2 ──────────────────────────────────────────
+
+@requires(declassify)
+test "after a migrate, a kit recovery needs the kit's composite signature" {
+    List(Int) l = log_id();
+    SignedEvent m = migrate_ev([2, 3, 4], migrate_body());
+    RecoverBodyInner r = RecoverBodyInner {.path = recover_path_kit(), .new_parties = [pq(6, party_kind_device())],
+                                           .revealed_recovery_key = Some(pubk(4)), .guardian_approvals = []};
+    EventPayload p = EventPayload {.log_id = Some(l), .sequence = 2, .predecessor_digest = Some(dig(m)), .suite = 2, .body = RecoverBody(r),
+                                   .next_recovery_key_digests = [id32(51)], .advisory_time = 0};
+    SignedEvent rec = signed(p, l, [4], false, 3000);
+    expect(pending_n(verify(l, [e0(), m, rec], 3000))).toEqual(1);
+    // The revealed key's ES256 signature alone (B-03) is refused.
+    SignedEvent es_only = SignedEvent {.payload = rec.payload, .encoded = rec.encoded, .sigs = rec.sigs, .cosigs = rec.cosigs, .sigs2 = [], .cosigs2 = rec.cosigs2};
+    expect(ok(verify(l, [e0(), m, es_only], 3000))).toBeFalse();
+    // New parties without suite-2 keys are refused.
+    RecoverBodyInner r1 = RecoverBodyInner {.path = recover_path_kit(), .new_parties = [plain(6, party_kind_device())],
+                                            .revealed_recovery_key = Some(pubk(4)), .guardian_approvals = []};
+    EventPayload p1 = EventPayload {.log_id = Some(l), .sequence = 2, .predecessor_digest = Some(dig(m)), .suite = 2, .body = RecoverBody(r1),
+                                    .next_recovery_key_digests = [id32(51)], .advisory_time = 0};
+    expect(ok(verify(l, [e0(), m, signed(p1, l, [4], false, 3000)], 3000))).toBeFalse();
+}
+
+@requires(declassify)
+test "the head reports pending events, their effect time and vetoes" {
+    List(Int) l = log_id();
+    SignedEvent m = migrate_ev([2, 3, 4], migrate_body());
+    SignedEvent one = after(m, 2, SetPolicyBody(policy_with(witnesses2(), 172800)), [2], 3000);
+    Result(VerifiedHead, SymbolonError) r = verify(l, [e0(), m, one], 3000);
+    expect(match r { Ok(v) => v.pending_info.len() == 1 && v.pending_info[0].tag == 4 && v.pending_info[0].ready_at == 3000 + 86400, Err(_) => false }).toBeTrue();
+    SignedEvent veto = after(one, 2, VetoBody(2), [3], 4000);
+    Result(VerifiedHead, SymbolonError) r2 = verify(l, [e0(), m, one, veto], 4000);
+    expect(match r2 { Ok(v) => v.pending_info.len() == 0 && v.vetoed.len() == 1 && v.vetoed[0].seq == 2 && v.vetoed[0].tag == 4, Err(_) => false }).toBeTrue();
+    expect(match r2 { Ok(v) => v.time, Err(_) => 0 }).toEqual(4000);
+}
+
+// ─── A log that starts at suite 2 ────────────────────────────────────
+
+@requires(declassify)
+test "a log may start at suite 2, and then refuses suite 1" {
+    List(Party) ps = [pq(2, party_kind_device()), pq(3, party_kind_device()), pq(4, party_kind_kit())];
+    SignedEvent z = signed(payload(None, 0, None, 2, InceptionBody(quorum_of(ps, 0), policy_with(witnesses2(), 86400))), [], [2, 3, 4], false, 1000);
+    List(Int) l = sha256_bytes(z.encoded);
+    expect(suite_of(verify(l, [z], 1000))).toEqual(2);
+    // Its parties must carry their suite-2 keys.
+    SignedEvent z1 = signed(payload(None, 0, None, 2, InceptionBody(quorum_of(parties1(), 0), policy_with(witnesses2(), 86400))), [], [2, 3, 4], false, 1000);
+    expect(ok(verify(sha256_bytes(z1.encoded), [z1], 1000))).toBeFalse();
+    EventPayload p = EventPayload {.log_id = Some(l), .sequence = 1, .predecessor_digest = Some(dig(z)), .suite = 1, .body = SetPolicyBody(policy_with(witnesses2(), 172800)),
+                                   .next_recovery_key_digests = field6(), .advisory_time = 0};
+    expect(why(verify(l, [z, signed(p, l, [2, 3], true, 2000)], 2000))).toEqual("suite");
+}
+
+// ─── Cosigner-policy field 4 (SPEC 12.5) ─────────────────────────────
+
+Int purposes_back(List(Int) enc) {
+    Option(EventPayload) p = payload_decode(enc);
+    return match p { None => -1, Some(x) => purposes_of(x.body) };
+}
+
+Int purposes_of(EventBody b) {
+    return match b { SetPolicyBody(pol) => purposes_in(pol.cosigner_policy), _ => -3 };
+}
+
+Int purposes_in(CosignerPolicy cp) {
+    return match cp { CosignerLimits(l) => if (l.purposes.len() == 2 && l.purposes[0].purpose == "hythe sealed" && l.purposes[1].per_hour == 2) { 2 } else { 0 }, _ => -2 };
+}
+
+test "per-purpose grant limits encode in deterministic order and decode back" {
+    Policy base = policy_with(witnesses1(), 86400);
+    // Given out of order: the encoder sorts ("hythe sealed" before "hythe unlock").
+    CosignerPolicy cp = CosignerLimits(Limits {.sign = 60, .eval = 60, .purposes = [PurposeLimit {.purpose = "hythe unlock", .per_hour = 2}, PurposeLimit {.purpose = "hythe sealed", .per_hour = 0}]});
+    Policy pol = Policy {.device_sigs_for_authority = base.device_sigs_for_authority, .recovery_delay_sec = base.recovery_delay_sec, .guardians = [], .guardian_threshold = 0,
+                         .witnesses = base.witnesses, .duress_window_sec = base.duress_window_sec, .sequencer = base.sequencer, .cosigner_policy = cp};
+    EventPayload p = payload(Some(id32(1)), 1, Some(id32(2)), 1, SetPolicyBody(pol));
+    List(Int) enc = payload_cbor(p) else { [] };
+    expect(purposes_back(enc)).toEqual(2);
+    // Without field 4 the policy encodes as before (three fields).
+    CosignerPolicy cp3 = CosignerLimits(Limits {.sign = 60, .eval = 60, .purposes = []});
+    Policy pol3 = Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
+                          .witnesses = base.witnesses, .duress_window_sec = 3600, .sequencer = [], .cosigner_policy = cp3};
+    List(Int) enc3 = payload_cbor(payload(Some(id32(1)), 1, Some(id32(2)), 1, SetPolicyBody(pol3))) else { [] };
+    expect(match payload_decode(enc3) { None => false, Some(_) => true }).toBeTrue();
+    expect(enc.len() > enc3.len()).toBeTrue();
+}

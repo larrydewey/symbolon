@@ -1,0 +1,363 @@
+// Moving a log to suite 2 (SPEC 6.3.6): `symbolon device migrate DIR
+// KIT_SEED` on one device, `symbolon device migrate-join DIR` on each other
+// device of the quorum; and publishing events of a suite-2 log.
+//
+// The migrating device asks every other online party (the cosigner, other
+// devices) for its suite-2 keys, derives the kit's from the seed the
+// principal presents and its own from its profile, fetches each witness's
+// LK, and builds the migrate event binding them all. Every bound party
+// signs it with ES256 and with the composite signature under the LK it
+// binds; the witnesses co-sign it in the suite-2 form under theirs. Then
+// the log is at suite 2 and the device rotates the vault key and the chain
+// code (SPEC 6.3.6: what crossed the sync service under suite 1 stays
+// exposed, so the keys in use must not depend on it).
+
+import "../types.resid";
+import "../core/log.resid";
+import "../core/event.resid";
+import "../core/event_decode.resid";
+import "../recovery/recovery.resid";
+import "../duress/duress.resid";
+import "../net/proto.resid";
+import "../net/services.resid";
+import "state.resid";
+import "common.resid";
+import "session.resid";
+import "device.resid";
+import "enroll.resid";
+import "vaultcli.resid";
+import "fidokey.resid";
+import "../vault/vault.resid";
+import "../threshold/threshold.resid";
+import "pqkeys.resid";
+import "pqhybrid.resid";
+import "word.resid";
+import "crypto.resid";
+import "clock.resid";
+import "aesgcmg.resid";
+import "kitpass.resid";
+
+// ─── `device migrate DIR KIT` ───────────────────────────────────────
+// Standard input: the PIN, then the kit's passphrase if KIT is protected.
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Int device_migrate(Str dir, Str kit_text) {
+    Option(DeviceConfig) oc = load_config(dir);
+    return match oc {
+        None => dfail("not set up"),
+        Some(c) => migrate_kit(dir, c, unlock_dir(dir, c, read_pin()), kit_text)
+    };
+}
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+Int migrate_kit(Str dir, DeviceConfig c, Unlocked u, Str kit_text) {
+    if (u.kind == 2) { return dfail(duress_refusal(dir, c)); }
+    if (u.kind != 1) { return dfail("wrong PIN"); }
+    Result(List(Int), Str) rs = read_kit_seed(kit_text);
+    return match rs { Err(m) => dfail(m), Ok(seed) => migrate_unlocked(dir, c, seed, u) };
+}
+
+Option(Party) party_with_key(List(Party) ps, List(Int) k, Int i) {
+    if (i >= ps.len()) { return None; }
+    if (bytes_eq(ps[i].auth_key, k)) { return Some(ps[i]); }
+    return party_with_key(ps, k, i + 1);
+}
+
+// The parties that answer for themselves: neither this device, nor the kit, nor guardians.
+List(Party) online_others(List(Party) ps, List(Int) me, Int i, List(Party) acc) {
+    if (i >= ps.len()) { return acc; }
+    Party p = ps[i];
+    Bool skip = bytes_eq(p.id, me) || p.kind == party_kind_kit() || p.kind == party_kind_guardian();
+    return online_others(ps, me, i + 1, if (skip) { acc } else { acc.concat([p]) });
+}
+
+List(Remote) remotes_for(List(Party) ps, Int i, List(Remote) acc) {
+    if (i >= ps.len()) { return acc; }
+    return remotes_for(ps, i + 1, acc.concat([Remote {.party = ps[i].id, .cg = 0, .hpke_pub = ps[i].hpke_key, .lk = [], .kk = []}]));
+}
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+Int migrate_unlocked(Str dir, DeviceConfig c, List(Int) seed, Unlocked u) {
+    if (u.kind != 1) { return dfail("wrong PIN"); }
+    Option(KitKeys) okit = kit_keys(seed);
+    KitKeys kit = okit else { KitKeys {.sign_priv = [], .sign_pub = [], .hpke_priv = [], .hpke_pub = []} };
+    if (kit.sign_pub.len() == 0) { return dfail("that is not a kit seed"); }
+    Result(VerifiedHead, SymbolonError) rv = verified_log_dir(dir, relay_ep(c), c.log_id);
+    return match rv {
+        Err(e) => dfail("the log does not verify: " + err_text(e)),
+        Ok(vh) => migrate_with(dir, c, u, kit, kit_pq(seed), vh)
+    };
+}
+
+@requires(filesystem, network, device, declassify, clock, environment)
+Int migrate_with(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, PqKeys kpq, VerifiedHead vh) {
+    if (vh.suite >= 2) { println("the log is at suite 2 already"); return 0; }
+    if (vh.pending.len() > 0) { return dfail("a change is pending in the log: let it take effect or veto it first (SPEC 6.3.6)"); }
+    Quorum q = vh.head.quorum;
+    Party kp = party_with_key(q.parties, kit.sign_pub, 0) else { none_party() };
+    if (kp.kind != party_kind_kit()) { return dfail("that kit is not this identity's"); }
+    PqKeys mine = device_pq(u);
+    List(Party) others = online_others(q.parties, c.party, 0, []);
+    List(Remote) rem = remotes_for(others, 0, []);
+    Endpoint relay = relay_ep(c);
+    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = no_pq(), .log_id = c.log_id};
+    Int start = mailbox_end(relay, c.party, c.mbox_next);
+    if (!send_all_invites(relay, me, rem, WMigrateAsk(c.log_id), 0)) { return dfail("cannot reach the relay"); }
+    println(f"device: asking {rem.len()} part{if (rem.len() == 1) { "y" } else { "ies" }} for their suite-2 keys (other devices run `device migrate-join`)...");
+    List(PartyKeys) theirs = collect_keys(relay, me, rem, Cursor {.party = c.party, .next = start}, 0, []);
+    if (theirs.len() != rem.len()) { return dfail("not every party gave its suite-2 keys"); }
+    List(PqBinding) pb = [PqBinding {.id = c.party, .lk = mine.lk, .kk = mine.kk}, PqBinding {.id = kp.id, .lk = kpq.lk, .kk = kpq.kk}].concat(bindings_of(theirs, 0, []));
+    List(PqBinding) wb = witness_bindings(vh.head.policy.witnesses, c.ca, 0, []);
+    if (wb.len() != vh.head.policy.witnesses.len()) { return dfail("a witness gave no suite-2 key (it must run this release)"); }
+    List(SignedEvent) es = fetch_log(relay, c.log_id, 0, []);
+    EventPayload p = EventPayload {.log_id = Some(vh.head.log_id), .sequence = vh.head.sequence + 1, .predecessor_digest = Some(vh.head.digest), .suite = 1,
+                                   .body = MigrateBody(2, pb, wb), .next_recovery_key_digests = field6_in_force(es, vh.pending, es.len() - 1), .advisory_time = (UInt(64))0};
+    List(Int) enc = payload_cbor(p) else { [] };
+    Int start2 = mailbox_end(relay, c.party, start);
+    if (!send_all_invites(relay, me, rem, WSignEvent(enc), 0)) { return dfail("cannot reach the relay"); }
+    SigsBoth got = collect_both(relay, me, rem, Cursor {.party = c.party, .next = start2}, 0, SigsBoth {.es = [], .comp = []});
+    if (got.comp.len() != rem.len()) { return dfail("not every party signed the migrate under both keys"); }
+    Result(List(Int), Str) ms = dk_sign(c, u.real, u.st, enc);
+    List(Int) es1 = match ms { Ok(x) => x, Err(_) => [] };
+    if (es1.len() != 64) { return dfail("the device key did not sign"); }
+    List(EventSig) sigs = [EventSig {.signer = c.party, .sig = es1}, event_sig(kp.id, kit.sign_priv, enc)].concat(got.es);
+    List(EventSig) sigs2 = [EventSig {.signer = c.party, .sig = sign_event2(mine, enc)}, EventSig {.signer = kp.id, .sig = sign_event2(kpq, enc)}].concat(got.comp);
+    List(WitnessRef) ws2 = witnesses_with(vh.head.policy.witnesses, wb, 0, []);
+    println("device: publishing the migrate event...");
+    return match publish_signed(c, ws2, p, enc, sigs, sigs2) {
+        Err(m) => dfail("migrate: " + m),
+        Ok(vh2) => migrated(dir, c, vh2)
+    };
+}
+
+@requires(filesystem, network, clock(readonly), declassify)
+Int migrated(Str dir, DeviceConfig c, VerifiedHead vh) {
+    if (vh.suite < 2) { return dfail("the log did not move to suite 2"); }
+    _ = save_config(dir, with_log(c, c.witnesses, c.log_id, mailbox_end(relay_ep(c), c.party, c.mbox_next), c.peers));
+    println(f"migrated: suite 2 at sequence {vh.head.sequence}; every party and witness holds its suite-2 keys");
+    println("next: rotate the vault key and refresh the shares (`symbolon device rotate-keys DIR`, SPEC 6.3.6)");
+    return 0;
+}
+
+List(PqBinding) bindings_of(List(PartyKeys) ks, Int i, List(PqBinding) acc) {
+    if (i >= ks.len()) { return acc; }
+    return bindings_of(ks, i + 1, acc.concat([PqBinding {.id = ks[i].party, .lk = ks[i].sig2_key, .kk = ks[i].kem2_key}]));
+}
+
+@requires(network, clock(readonly), declassify)
+List(PqBinding) witness_bindings(List(WitnessRef) ws, Str ca, Int i, List(PqBinding) acc) {
+    if (i >= ws.len()) { return acc; }
+    Option(Endpoint) oe = endpoint_of_url(ws[i].url, ca);
+    List(Int) lk = match oe { None => [], Some(e) => witness_lk_from(e, ws[i].key) };
+    return witness_bindings(ws, ca, i + 1, if (lk.len() == lk_len()) { acc.concat([PqBinding {.id = ws[i].key, .lk = lk, .kk = []}]) } else { acc });
+}
+
+List(WitnessRef) witnesses_with(List(WitnessRef) ws, List(PqBinding) wb, Int i, List(WitnessRef) acc) {
+    if (i >= ws.len()) { return acc; }
+    List(Int) k2 = key2_in(wb, ws[i].key, 0);
+    return witnesses_with(ws, wb, i + 1, acc.concat([WitnessRef {.url = ws[i].url, .key = ws[i].key, .key2 = k2}]));
+}
+
+List(Int) key2_in(List(PqBinding) wb, List(Int) k, Int i) {
+    if (i >= wb.len()) { return []; }
+    if (bytes_eq(wb[i].id, k)) { return wb[i].lk; }
+    return key2_in(wb, k, i + 1);
+}
+
+// Each remote's WMigrateKeys answer: its own keys (party id checked), with LK and KK of the right sizes.
+@requires(network, declassify, clock)
+List(PartyKeys) collect_keys(Endpoint relay, Local me, List(Remote) rem, Cursor cur, Int i, List(PartyKeys) acc) {
+    if (i >= rem.len()) { return acc; }
+    Option(PartyKeys) k = wait_keys(relay, me, rem[i], cur, clock_now_seconds());
+    return collect_keys(relay, me, rem, cur, i + 1, match k { None => acc, Some(x) => acc.concat([x]) });
+}
+
+@requires(network, declassify, clock)
+Option(PartyKeys) wait_keys(Endpoint relay, Local me, Remote from, Cursor cur, Int since) {
+    Drained d = drain(relay, me, [from], cur, ListBuf());
+    Option(PartyKeys) k = keys_in(d.got, from.party, 0);
+    return match k {
+        Some(_) => k,
+        None => if (clock_now_seconds() - since > 300) { None } else { wait_keys_more(relay, me, from, d.cur, since) }
+    };
+}
+
+@requires(network, declassify, clock)
+Option(PartyKeys) wait_keys_more(Endpoint relay, Local me, Remote from, Cursor cur, Int since) { _ = clock_sleep_ms(200); return wait_keys(relay, me, from, cur, since); }
+
+Option(PartyKeys) keys_in(List(Got) gs, List(Int) from, Int i) {
+    if (i >= gs.len()) { return None; }
+    Packet w = gs[i].w;
+    Option(PartyKeys) k = match w {
+        WMigrateKeys(x) => if (bytes_eq(gs[i].from, from) && bytes_eq(x.party, from) && x.sig2_key.len() == lk_len() && x.kem2_key.len() == kk_len()) { Some(x) } else { None },
+        _ => None
+    };
+    return match k { Some(_) => k, None => keys_in(gs, from, i + 1) };
+}
+
+// ─── `device migrate-join DIR` ──────────────────────────────────────
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Int device_migrate_join(Str dir) {
+    Option(DeviceConfig) oc = load_config(dir);
+    return match oc {
+        None => dfail("not set up"),
+        Some(c) => join_migrate(dir, c, unlock_dir(dir, c, read_pin()))
+    };
+}
+
+@requires(filesystem, network, device, declassify, clock, environment)
+Int join_migrate(Str dir, DeviceConfig c, Unlocked u) {
+    if (u.kind == 2) { return dfail(duress_refusal(dir, c)); }
+    if (u.kind != 1) { return dfail("wrong PIN"); }
+    Result(VerifiedHead, SymbolonError) rv = verified_log_dir(dir, relay_ep(c), c.log_id);
+    return match rv {
+        Err(e) => dfail("the log does not verify: " + err_text(e)),
+        Ok(vh) => join_migrate_with(dir, c, u, vh)
+    };
+}
+
+@requires(filesystem, network, device, declassify, clock, environment)
+Int join_migrate_with(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh) {
+    List(Party) devs = devices_but(vh.head.quorum.parties, c.party, 0, []);
+    List(Remote) from = remotes_for(devs, 0, []);
+    Endpoint relay = relay_ep(c);
+    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = no_pq(), .log_id = c.log_id};
+    println("device: waiting for a migrate from another device of the quorum...");
+    Waited ask = wait_wire(relay, me, from, Cursor {.party = c.party, .next = c.mbox_next}, clock_now_seconds(), 600, 4);
+    Option(Got) asker = first_ask(ask.all, 0);
+    return match asker {
+        None => dfail("no migrate asked"),
+        Some(g) => join_answer(dir, c, u, vh, me, from, g.from, ask)
+    };
+}
+
+@requires(filesystem, network, device, declassify, clock, environment)
+Int join_answer(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, Local me, List(Remote) from, List(Int) asker, Waited ask) {
+    Endpoint relay = relay_ep(c);
+    Remote x = remote_by_party(from, asker, 0) else { Remote {.party = [], .cg = 0, .hpke_pub = [], .lk = [], .kk = []} };
+    PqKeys mine = device_pq(u);
+    PartyKeys pk = PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub, .sig2_key = mine.lk, .kem2_key = mine.kk};
+    if (!send_to(relay, me, x, WMigrateKeys(pk))) { return dfail("cannot reach the relay"); }
+    Waited ev = wait_wire(relay, me, [x], ask.cur, clock_now_seconds(), 600, 2);
+    Option(Packet) evw = ev.w;
+    List(Int) enc = match evw { Some(wv) => sign_event_of(wv), None => [] };
+    Option(EventPayload) op = payload_decode(enc);
+    Bool ok = match op { None => false, Some(p) => migrate_binds(p, vh, c.party, mine.lk, mine.kk) };
+    if (!ok) { return dfail("not a migrate of this log binding this device's keys"); }
+    Result(List(Int), Str) s = dk_sign(c, u.real, u.st, enc);
+    List(Int) sig = match s { Ok(v) => v, Err(_) => [] };
+    if (sig.len() != 64 || !send_to(relay, me, x, WEventSig(sig.concat(sign_event2(mine, enc))))) { return dfail("cannot sign the migrate"); }
+    _ = save_config(dir, with_log(c, c.witnesses, c.log_id, ev.cur.next, c.peers));
+    println("device: signed the migrate under both keys");
+    return 0;
+}
+
+Option(Got) first_ask(List(Got) gs, Int i) {
+    if (i >= gs.len()) { return None; }
+    Packet w = gs[i].w;
+    Bool hit = match w { WMigrateAsk(_) => true, _ => false };
+    return if (hit) { Some(gs[i]) } else { first_ask(gs, i + 1) };
+}
+
+List(Party) devices_but(List(Party) ps, List(Int) me, Int i, List(Party) acc) {
+    if (i >= ps.len()) { return acc; }
+    Bool take = ps[i].kind == party_kind_device() && !bytes_eq(ps[i].id, me);
+    return devices_but(ps, me, i + 1, if (take) { acc.concat([ps[i]]) } else { acc });
+}
+
+// ─── `device rotate-keys DIR [PRIMES]` (SPEC 6.3.6, 18.6) ───────────
+//
+// After a migrate: what crossed the sync service under suite 1 (the vault
+// key in enrollment transfers and in the kit's material, shares in
+// re-share dealings) is exposed to a harvesting adversary, so the keys in
+// use must not depend on it. A new vault key: every standard item opened
+// and sealed again under it (its id derived again from the new key and
+// its name), the vault published, the profile sealed with it. Then a
+// refresh of the shares with the cosigner, which also wraps the kit's
+// material again, in a suite-2 envelope, with the new vault key.
+//
+// As `protection enable`, from a quorum with this device only: another
+// device would have to join the refresh and receive the new key. Protected
+// items keep their key under the OPRF and are refused here (move them to
+// the standard tier first). The chain code is not rotated (SPEC 28, item
+// 20). A new vault key waits in rotate.enc (under the DEK) until the
+// profile holds it, so an interrupted rotation can be run again.
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Int device_rotate_keys(Str dir, Str primes_file) {
+    Result(Opened, Str) ro = open_vault(dir);
+    return match ro { Err(m) => dfail(m), Ok(o) => rotate_opened(dir, o, primes_file) };
+}
+
+Bool any_protected(List(Item) xs, Int i) { return i < xs.len() && (item_is_protected(xs[i]) || any_protected(xs, i + 1)); }
+
+@requires(declassify)
+Str item_name(List(FieldPlain) fs, Int i) {
+    if (i >= fs.len()) { return ""; }
+    if (fs[i].name == "name") { return text_of(reveal(fs[i].value)); }
+    return item_name(fs, i + 1);
+}
+
+// Every item under the new key, version + 1, id from the new key and its name.
+@requires(declassify)
+Result(List(Item), Str) rekey_items(List(Secret(UInt(8))) old, List(Secret(UInt(8))) nk, List(Int) vid, List(Item) xs, Int i, ListBuf(Item) acc) {
+    if (i >= xs.len()) { return Ok(acc.finish()); }
+    Item it = xs[i];
+    Result(List(FieldPlain), SymbolonError) rf = item_open(old, vid, it);
+    Result(Item, SymbolonError) rs = match rf {
+        Err(e) => Err(e),
+        Ok(fs) => item_seal(nk, vid, if (str_len(item_name(fs, 0)) > 0) { item_id_of(nk, item_name(fs, 0)) } else { it.id }, it.version + 1, it.kind, fs, it.in_duress_subset, it.handling_policy)
+    };
+    return match rs {
+        Err(e) => rekey_failed(acc, "an item does not open under the vault key: " + err_text(e)),
+        Ok(x) => rekey_items(old, nk, vid, xs, i + 1, acc.push(x))
+    };
+}
+
+Result(List(Item), Str) rekey_failed(ListBuf(Item) acc, Str m) { acc.discard(); return Err(m); }
+
+List(Int) rotate_aad() { return utf8("symbolon v1 vault key rotation"); }
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+Int rotate_opened(Str dir, Opened o, Str primes_file) {
+    Quorum q = o.vh.head.quorum;
+    if (count_devices(q.parties, 0, 0) > 1) { return dfail("other devices would have to receive the new vault key and join the refresh: rotate from a quorum with this device only"); }
+    if (o.vh.pending.len() > 0) { return dfail("a change is pending in the log: let it take effect or veto it first"); }
+    if (any_protected(o.st.items, 0)) { return dfail("protected items keep their key under the OPRF: move them to the standard tier (vault unprotect) first"); }
+    Option(CgConfig) cg = load_share(dir, o.u.real.dek);
+    CgConfig x = cg else { CgConfig {.id = 0, .threshold = 0, .ecdsa = [], .elgamal = [], .p = [], .q = [], .rid = [], .chain_key = [], .public = []} };
+    if (x.ecdsa.len() == 0) { return dfail("no share"); }
+    // A key from an interrupted rotation first; else a new one, kept before use.
+    List(Int) pend = get_file(dir + "/rotate.enc");
+    Option(List(Secret(UInt(8)))) held = if (pend.len() > 28) { aes_gcmg_decrypt(o.u.real.dek, pend[0..12], pend[12..pend.len()], rotate_aad()) } else { None };
+    List(Secret(UInt(8))) nk = held else { random_secret(32) };
+    List(Int) iv = random_bytes(12);
+    if (pend.len() <= 28 && !put_secret_file(dir + "/rotate.enc", iv.concat(reveal(aes_gcmg_seal(o.u.real.dek, iv, nk, rotate_aad()))))) { return dfail("cannot keep the new key"); }
+    // The vault may be under the new key already (an interrupted run).
+    Bool done_before = o.st.items.len() > 0 && match item_open(nk, o.p.vid, o.st.items[0]) { Ok(_) => true, Err(_) => false };
+    Result(List(Item), Str) ri = if (done_before) { Ok(o.st.items) } else { rekey_items(o.u.real.vault_key, nk, o.p.vid, o.st.items, 0, ListBuf()) };
+    return match ri {
+        Err(m) => dfail(m),
+        Ok(items) => rotate_publish(dir, o, nk, items, done_before, x, primes_file)
+    };
+}
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+Int rotate_publish(Str dir, Opened o, List(Secret(UInt(8))) nk, List(Item) items, Bool done_before, CgConfig x, Str primes_file) {
+    if (str_len(real_blob_refusal(dir)) > 0) { return dfail(real_blob_refusal(dir)); }
+    Opened on = Opened {.c = o.c, .u = o.u, .vh = o.vh, .st = o.st, .pin = o.pin, .p = Place {.share = "", .vk = nk, .vid = o.p.vid}, .ep = o.ep, .writers = o.writers};
+    if (!done_before && publish_items(dir, on, items) != 0) { return dfail("cannot publish the vault under the new key"); }
+    RealProfile real = RealProfile {.share = o.u.real.share, .cc = o.u.real.cc, .vault_key = nk, .dek = o.u.real.dek, .duress_hpke_pub = o.u.real.duress_hpke_pub};
+    Unlocked u = Unlocked {.kind = 1, .real = real, .duress = o.u.duress, .st = o.u.st, .wrap = o.u.wrap, .ukey = o.u.ukey};
+    List(Secret(UInt(8))) rp = encode_real(real) else { [] };
+    // The real profile's file sealed afresh, written as every change
+    // writes both files (device.resid write_real_blob, SPEC 14.2).
+    if (!write_real_blob(dir, o.u, seal_blob(o.u.ukey, random_bytes(12), rp))) { return dfail("cannot seal the profile with the new key"); }
+    _ = filesystem.remove(dir + "/rotate.enc");
+    println("rotated the vault key; refreshing the shares with the cosigner (minutes)...");
+    Quorum q = o.vh.head.quorum;
+    Result(VerifiedHead, SymbolonError) rv = verified_log_dir(dir, relay_ep(o.c), o.c.log_id);
+    VerifiedHead vh = match rv { Ok(v) => v, Err(_) => o.vh };
+    return reshare_in(dir, load_config(dir) else { o.c }, u, x, vh, q.parties, o.pin, primes_file, kv_mode_of(dir, u, q, o.c.party, false));
+}

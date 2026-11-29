@@ -8,7 +8,7 @@ import "device.resid";
 List(Int) rep(Int b, Int n) { return if (n == 0) { [] } else { [b].concat(rep(b, n - 1)) }; }
 
 Party party_of(Int n, UInt(8) kind) {
-    return Party {.id = rep(n, 32), .kind = kind, .auth_key = rep(n + 100, 65), .hpke_key = rep(n + 50, 65), .label = "p", .attestation = NoAttestation};
+    return Party {.id = rep(n, 32), .kind = kind, .auth_key = rep(n + 100, 65), .hpke_key = rep(n + 50, 65), .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
 List(Party) parties() { return [party_of(1, party_kind_device()), party_of(2, party_kind_kit()), party_of(3, party_kind_cosigner())]; }
@@ -28,7 +28,7 @@ test "a reshare event is signed only for the threshold and keys dealt to" {
     expect(event_is_invite(event_quorum(parties(), 2), Some(invite(1)))).toBeTrue();
     expect(event_is_invite(event_quorum(parties(), 1), Some(invite(1)))).toBeFalse();
     expect(event_is_invite(event_quorum(parties(), 3), Some(invite(1)))).toBeFalse();
-    Party other = Party {.id = rep(1, 32), .kind = party_kind_device(), .auth_key = rep(9, 65), .hpke_key = rep(9, 65), .label = "p", .attestation = NoAttestation};
+    Party other = Party {.id = rep(1, 32), .kind = party_kind_device(), .auth_key = rep(9, 65), .hpke_key = rep(9, 65), .label = "p", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
     expect(event_is_invite(event_quorum([other, party_of(2, party_kind_kit()), party_of(3, party_kind_cosigner())], 2), Some(invite(1)))).toBeFalse();
     expect(event_is_invite(event_quorum(parties(), 2), None)).toBeFalse();
 }

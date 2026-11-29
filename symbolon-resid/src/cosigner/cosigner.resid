@@ -12,6 +12,7 @@ import "../core/log.resid";
 import "crypto.resid";
 import "ecdsa.resid";
 import "cose.resid";
+import "pqhybrid.resid";
 
 // What the session is for. Everything but signing is an authority request,
 // refused during a duress window (SPEC 14.3).
@@ -29,6 +30,10 @@ pub UInt(8) request_eval() { return 6; }
 // like a request, never co-signed.
 pub UInt(8) request_beacon() { return 7; }
 pub UInt(8) request_alert_config() { return 8; }
+// An application grant (SPEC 12.5): checked as a signing request is, under
+// its own budget per purpose; answered during a duress window, restricted
+// when the duress sub-key asked.
+pub UInt(8) request_app() { return 9; }
 
 pub type CosignRequest = {
     List(Int) session_id;                // 32 fresh bytes
@@ -45,9 +50,13 @@ pub type CosignRequest = {
 //@ serial
 // kind: the request's (request_eval's counts against the evaluation
 // budget); count: its blinded elements (0 in records kept before either).
+// purpose: an application grant's (request_app), "" otherwise.
 pub type SessionRecord = { Int time; List(Int) requester; List(Int) message_hash; Int kind; //@ default
     Int count; //@ default
+    Str purpose; //@ default, skip_encoding_if = "no_text"
 };
+
+pub Bool no_text(Str s) { return str_len(s) == 0; }
 
 // A device's duress sub-key, registered with the cosigner at setup.
 //@ serial
@@ -122,7 +131,9 @@ Bool seen(List(List(Int)) ss, List(Int) id, Int i) {
 Int recent_count(List(SessionRecord) rs, List(Int) party, Int since, Bool evals, Int i, Int acc) {
     if (i >= rs.len()) { return acc; }
     Bool is_eval = rs[i].kind == (Int)request_eval();
-    Bool mine = rs[i].time > since && bytes_eq(rs[i].requester, party) && is_eval == evals;
+    // Application grants have budgets of their own (grants_used).
+    Bool is_app = rs[i].kind == (Int)request_app();
+    Bool mine = rs[i].time > since && bytes_eq(rs[i].requester, party) && is_eval == evals && !is_app;
     Int add = if (!mine) { 0 } else { if (evals) { if (rs[i].count > 0) { rs[i].count } else { 1 } } else { 1 } };
     return recent_count(rs, party, since, evals, i + 1, acc + add);
 }
@@ -263,7 +274,7 @@ CosignOutcome decide_party(CosignerState s, Party p, CosignRequest r, Int now, I
     if (in_duress && r.kind != request_sign()) { return Refuse(s2, transient()); }
     if (r.kind > request_eval()) { return refuse_as(s2, ErrPolicyViolation("unknown request kind")); }
     if (!under_limit(h.policy.cosigner_policy, s2.records, p.id, now, r.kind, n)) { return refuse_as(s2, ErrPolicyViolation("rate limit")); }
-    return Proceed(with_record(s2, SessionRecord {.time = now, .requester = p.id, .message_hash = sha256_bytes(r.message), .kind = (Int)r.kind, .count = n}));
+    return Proceed(with_record(s2, SessionRecord {.time = now, .requester = p.id, .message_hash = sha256_bytes(r.message), .kind = (Int)r.kind, .count = n, .purpose = ""}));
 }
 
 // ============================================================================
@@ -384,7 +395,8 @@ pub Str reshare_plan_problem(List(Party) np, List(Int) dealers, List(Int) receiv
 Bool offline_kind(UInt(8) k) { return k == party_kind_kit() || k == party_kind_guardian(); }
 
 Bool same_party(Party a, Party b) {
-    return bytes_eq(a.id, b.id) && a.kind == b.kind && bytes_eq(a.auth_key, b.auth_key) && bytes_eq(a.hpke_key, b.hpke_key);
+    return bytes_eq(a.id, b.id) && a.kind == b.kind && bytes_eq(a.auth_key, b.auth_key) && bytes_eq(a.hpke_key, b.hpke_key)
+        && bytes_eq(a.sig2_key, b.sig2_key) && bytes_eq(a.kem2_key, b.kem2_key);
 }
 
 Bool same_parties(List(Party) np, List(Party) keep, List(List(Int)) rotated_to, Int i) {
@@ -437,4 +449,148 @@ Bool dealers_ok(List(Int) ds, Quorum old_q, Bool recovery, Int i) {
     if (d < 1 || d > old_q.parties.len() || int_in(ds, d, i + 1)) { return false; }
     if (offline_kind(old_q.parties[d - 1].kind) && !recovery) { return false; }
     return dealers_ok(ds, old_q, recovery, i + 1);
+}
+
+// ============================================================================
+// Application grants (SPEC 12.5)
+// ============================================================================
+
+pub type AppRequest = {
+    List(Int) session_id;                // 32 fresh bytes
+    Str purpose;                         // "hythe unlock", ...
+    List(Int) digest;                    // 32 bytes: the application's own request, opaque here
+    UInt(32) epoch;
+    List(Int) requester;
+    List(Int) sig;                       // r || s by the DK or the duress sub-key
+};
+
+// ["symbolon v1 cosign app", session_id, purpose, digest, epoch, requester]
+pub List(Int) app_request_tbs(List(Int) session_id, Str purpose, List(Int) digest, UInt(32) epoch, List(Int) requester) {
+    List(Int) a = cbe_text("symbolon v1 cosign app", cbe_array(6, []));
+    return cbe_bytes(requester, cbe_uint((Int)epoch, cbe_bytes(digest, cbe_text(purpose, cbe_bytes(session_id, a)))));
+}
+
+// What the cosigner signs: ["symbolon v1 cosign grant", log-id, epoch,
+// session_id, purpose, digest, requester, restricted, time].
+pub type AppGrant = {
+    List(Int) log_id; UInt(32) epoch; List(Int) session_id; Str purpose; List(Int) digest; List(Int) requester;
+    Bool restricted;                     // the duress sub-key asked
+    Int time;                            // the cosigner's witness time
+};
+
+pub List(Int) grant_tbs(AppGrant g) {
+    List(Int) a = cbe_text("symbolon v1 cosign grant", cbe_array(9, []));
+    List(Int) b = cbe_bytes(g.session_id, cbe_uint((Int)g.epoch, cbe_bytes(g.log_id, a)));
+    List(Int) c = cbe_bytes(g.requester, cbe_bytes(g.digest, cbe_text(g.purpose, b)));
+    return cbe_uint(g.time, cbe_head(7, if (g.restricted) { 21 } else { 20 }, c));
+}
+
+pub List(Int) grant_ctx2() { return bytes_of("symbolon v2 cosign grant"); }
+
+// A purpose is 1 to 64 printable ASCII characters.
+pub Bool purpose_ok(Str p) {
+    Int n = str_len(p);
+    return n >= 1 && n <= 64 && printable_from(p, 0);
+}
+
+Bool printable_from(Str p, Int i) {
+    if (i >= str_len(p)) { return true; }
+    Int c = str_char_at(p, i);
+    return c >= 32 && c <= 126 && printable_from(p, i + 1);
+}
+
+// Grants per device per hour for `purpose`: field 4's entry, 30 when the
+// field or the purpose is absent; 0 turns it off.
+pub Int grant_limit(CosignerPolicy p, Str purpose) {
+    return match p {
+        CosignerLimits(l) => limit_in(l.purposes, purpose, 0),
+        _ => 30
+    };
+}
+
+Int limit_in(List(PurposeLimit) ps, Str purpose, Int i) {
+    if (i >= ps.len()) { return 30; }
+    if (ps[i].purpose == purpose) { return (Int)ps[i].per_hour; }
+    return limit_in(ps, purpose, i + 1);
+}
+
+// Grants of `party` for `purpose` since `since`.
+pub Int grants_used(List(SessionRecord) rs, List(Int) party, Str purpose, Int since) { return grants_from(rs, party, purpose, since, 0, 0); }
+
+Int grants_from(List(SessionRecord) rs, List(Int) party, Str purpose, Int since, Int i, Int acc) {
+    if (i >= rs.len()) { return acc; }
+    Bool mine = rs[i].kind == (Int)request_app() && rs[i].time > since && bytes_eq(rs[i].requester, party) && rs[i].purpose == purpose;
+    return grants_from(rs, party, purpose, since, i + 1, acc + if (mine) { 1 } else { 0 });
+}
+
+// Granted: the new state and whether the grant is restricted.
+pub type AppOutcome = Granted(CosignerState, Bool) | AppRefused(CosignerState, SymbolonError);
+
+AppOutcome app_refuse(CosignerState s, SymbolonError e) {
+    Option(DuressState) d = s.duress;
+    return match d { None => AppRefused(s, e), Some(_) => AppRefused(s, transient()) };
+}
+
+// SPEC 12.5: the checks of 12.3 (a device of the current quorum, its DK or
+// duress sub-key, a fresh session, the current epoch), then the purpose's
+// budget. A grant is not an authority request: it is answered during a
+// duress window, restricted when the sub-key asked, and every refusal in
+// the window is the transient one.
+pub AppOutcome cosign_decide_app(CosignerState s0, AppRequest r, Int now) {
+    LogHead h = s0.verified.head;
+    CosignerState s = with_duress(s0, window_at(s0.duress, h.policy, now));
+    if (r.session_id.len() != 32 || r.digest.len() != 32 || !purpose_ok(r.purpose)) { return app_refuse(s, ErrPolicyViolation("malformed grant request")); }
+    Option(Party) op = party_by_id(h.quorum.parties, r.requester, 0);
+    return match op {
+        None => app_refuse(s, ErrPolicyViolation("requester is not a device of the current quorum")),
+        Some(p) => decide_app(s, p, r, now)
+    };
+}
+
+AppOutcome decide_app(CosignerState s, Party p, AppRequest r, Int now) {
+    LogHead h = s.verified.head;
+    if (p.kind != party_kind_device()) { return app_refuse(s, ErrPolicyViolation("requester is not a device of the current quorum")); }
+    Int key = which_key_tbs(s, p, app_request_tbs(r.session_id, r.purpose, r.digest, r.epoch, r.requester), r.sig);
+    if (key == 0) { return app_refuse(s, ErrInvalidSignature("grant request")); }
+    if (seen(s.seen_sessions, r.session_id, 0)) { return app_refuse(s, ErrPolicyViolation("session identifier seen before")); }
+    Option(DuressState) d = if (key == 2) {
+        Option(DuressState) cur = s.duress;
+        match cur { None => Some(DuressState {.party = p.id, .started_at = now}), Some(w) => Some(w) }
+    } else { s.duress };
+    CosignerState s2 = with_seen(with_duress(s, d), r.session_id);
+    if (r.epoch != h.quorum.epoch) { return app_refuse(s2, ErrStaleEpoch(r.epoch, h.quorum.epoch)); }
+    if (grants_used(s2.records, p.id, r.purpose, now - 3600) >= grant_limit(h.policy.cosigner_policy, r.purpose)) {
+        return app_refuse(s2, ErrPolicyViolation("rate limit"));
+    }
+    SessionRecord rec = SessionRecord {.time = now, .requester = p.id, .message_hash = sha256_bytes(r.digest), .kind = (Int)request_app(), .count = 1, .purpose = r.purpose};
+    return Granted(with_record(s2, rec), key == 2);
+}
+
+// The grant a Granted outcome gives, for the cosigner to sign.
+pub AppGrant grant_of(CosignerState s, AppRequest r, Bool restricted, Int now) {
+    LogHead h = s.verified.head;
+    return AppGrant {.log_id = h.log_id, .epoch = h.quorum.epoch, .session_id = r.session_id, .purpose = r.purpose, .digest = r.digest,
+                     .requester = r.requester, .restricted = restricted, .time = now};
+}
+
+// What an application's party checks (SPEC 12.5): the cosigner of the head
+// it verified signed the grant with its DK, and in a suite-2 log with its
+// LK too; the grant is of that log and epoch, for `digest`, and no older
+// than `max_age` seconds at `now`.
+pub Bool grant_valid(VerifiedHead vh, AppGrant g, List(Int) sig, List(Int) sig2, List(Int) digest, Int now, Int max_age) {
+    LogHead h = vh.head;
+    Option(Party) oc = grant_cosigner(h.quorum.parties, 0);
+    return match oc {
+        None => false,
+        Some(c) => bytes_eq(g.log_id, h.log_id) && g.epoch == h.quorum.epoch && bytes_eq(g.digest, digest)
+            && g.time <= now + 600 && now - g.time <= max_age
+            && ecdsa_verify_raw(P256, Sha256, c.auth_key, grant_tbs(g), sig)
+            && (vh.suite < 2 || hybrid_verify(c.sig2_key, grant_tbs(g), grant_ctx2(), sig2))
+    };
+}
+
+Option(Party) grant_cosigner(List(Party) ps, Int i) {
+    if (i >= ps.len()) { return None; }
+    if (ps[i].kind == party_kind_cosigner()) { return Some(ps[i]); }
+    return grant_cosigner(ps, i + 1);
 }
