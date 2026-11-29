@@ -217,3 +217,15 @@ test "the first security key leaves W as it was under either PIN, so a copy from
     List(Secret(UInt(8))) wd = list_w_for(od.list, cred, out);
     expect(unlock(fd.k, read_blob(dir, od.which, wd), []).kind).toEqual(2);
 }
+
+Str pair(List(Int) p) { return f"{p[0]} {p[1]}"; }
+
+test "a new Android Keystore device records the phone's parameters (64 MiB, t = 3); desktop, TPM and unprotected devices the SPEC's" {
+    // new_kdf_params(unprotected, keystore, fast)
+    expect(pair(new_kdf_params(false, true, false))).toEqual("65536 3");
+    expect(pair(new_kdf_params(false, false, false))).toEqual("262144 3");
+    expect(pair(new_kdf_params(true, false, false))).toEqual("262144 3");
+    // --unprotected wins over --keystore, as device new decides the profile.
+    expect(pair(new_kdf_params(true, true, false))).toEqual("262144 3");
+    expect(pair(new_kdf_params(false, true, true))).toEqual("64 1");
+}

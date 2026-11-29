@@ -180,14 +180,15 @@ pub List(Secret(UInt(8))) pin_bytes(Str p) { return secret_bytes(utf8(p)); }
 // ─── Profiles ───────────────────────────────────────────────────
 
 // The PIN stretched under the parameters this device's configuration names:
-// the SPEC's, the legacy ones or the tests' (duress.resid). Any other pair
-// is never used: the SPEC's are, so an altered configuration cannot make
-// a stretch cheaper (the profiles then do not open).
+// the SPEC's, the legacy ones, the tests', or on an Android Keystore
+// device the phone's (duress.resid). Any other pair, and the phone's on any
+// other device, is never used: the SPEC's are, so an altered configuration
+// cannot make a stretch cheaper (the profiles then do not open).
 @requires(declassify)
 pub List(Secret(UInt(8))) stretch(DeviceConfig c, List(Secret(UInt(8))) pin) {
     Int m = c.argon_m_kib;
     Int t = c.argon_t;
-    Bool known = (m == argon_m_kib() && t == argon_t()) || is_legacy_kdf(m, t) || is_test_kdf(m, t);
+    Bool known = (m == argon_m_kib() && t == argon_t()) || is_legacy_kdf(m, t) || is_test_kdf(m, t) || (is_keystore_kdf(m, t) && on_keystore(c));
     return if (known) { pin_stretch(pin, c.salt, m, t) } else { pin_stretch(pin, c.salt, argon_m_kib(), argon_t()) };
 }
 
@@ -503,6 +504,16 @@ pub Str fast_kdf_refusal() { return "--fast-kdf is for tests only (it makes the 
 pub Bool pin_long_enough(Str p) { return str_len(p) >= pin_floor(); }
 pub Str pin_floor_text() { return f"a PIN of at least {pin_floor()} characters (and a duress PIN, when there is one)"; }
 
+// The Argon2id parameters (m KiB, t) a new device records: the tests' with
+// --fast-kdf; on an Android Keystore device (--keystore without
+// --unprotected) the phone's, whose hardware HMAC carries the cost against
+// a copy of the files; else the SPEC's (desktop, TPM, unprotected).
+pub List(Int) new_kdf_params(Bool unprotected, Bool keystore, Bool fast) {
+    if (fast) { return [test_argon_m_kib(), test_argon_t()]; }
+    if (keystore && !unprotected) { return [keystore_argon_m_kib(), keystore_argon_t()]; }
+    return [argon_m_kib(), argon_t()];
+}
+
 // device new with the PIN and duress PIN already read (device link-new).
 @requires(filesystem, device, declassify, provision, network, environment)
 pub Int device_new_pins(Str dir, Str host, Int port, Bool unprotected, Bool keystore, Bool fast, Str ca, Str pin, Str dpin) {
@@ -518,8 +529,9 @@ pub Int device_new_pins(Str dir, Str host, Int port, Bool unprotected, Bool keys
     if (dpin == pin) { return dfail("the duress PIN must differ from the PIN"); }
     List(Int) salt = random_bytes(16);
     List(Secret(UInt(8))) dek = random_secret(32);
-    Int m = if (fast) { test_argon_m_kib() } else { argon_m_kib() };
-    Int t = if (fast) { test_argon_t() } else { argon_t() };
+    List(Int) kdf = new_kdf_params(unprotected, keystore, fast);
+    Int m = kdf[0];
+    Int t = kdf[1];
     DeviceConfig c0 = DeviceConfig {.relay_host = host, .relay_port = port, .ca = ca, .witnesses = [], .unprotected = unprotected, .argon_m_kib = m, .argon_t = t,
         .salt = salt, .tpm_dk = if (keystore && !unprotected) { keystore_profile() } else { dk_v2_handle() }, .tpm_unlock_a = unlock_a_handle(), .tpm_unlock_b = unlock_b_handle(),
         .party = [], .dk_pub = [], .hpke_pub = device_hpke2(dek).pk, .log_id = [], .mbox_next = 0, .peers = []};

@@ -105,3 +105,24 @@ test "while the duress profile is under the legacy parameters a new PIN equal to
     expect(opens_under(dir, c, dpin(), 19456, 2) == "").toBeFalse();
     expect(opens_under(dir, c, pin(), 19456, 2) == "").toBeFalse();
 }
+
+// Owner decision on D-7: new Android Keystore devices use m = 64 MiB, t = 3
+// (duress.resid keystore_argon_*), and only a Keystore device's
+// configuration may name that pair.
+DeviceConfig ks_cfg(Bool keystore) {
+    return DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = !keystore, .argon_m_kib = 65536, .argon_t = 3,
+        .salt = rep(7, 16), .tpm_dk = if (keystore) { -2 } else { 0 }, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [],
+        .log_id = [], .mbox_next = 0, .peers = []};
+}
+
+@requires(declassify)
+Str hx_of(List(Secret(UInt(8))) s) { return hex_encode(reveal(s)); }
+
+@requires(filesystem, device, declassify, provision, network, environment, clock)
+test "the phone's parameters (64 MiB, t = 3) stretch a Keystore device's PIN, and on any other device are taken as the SPEC's" {
+    List(Secret(UInt(8))) p = pin_bytes(pin());
+    // A Keystore device: its recorded pair.
+    expect(hx_of(stretch(ks_cfg(true), p))).toEqual(hx_of(pin_stretch(p, rep(7, 16), 65536, 3)));
+    // An unprotected (desktop) configuration edited to name it: 256 MiB, t = 3.
+    expect(hx_of(stretch(ks_cfg(false), p))).toEqual(hx_of(pin_stretch(p, rep(7, 16), 262144, 3)));
+}

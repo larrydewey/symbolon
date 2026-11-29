@@ -53,6 +53,18 @@ pub Int test_argon_t() { return 1; }
 pub Bool is_legacy_kdf(Int m, Int t) { return m == legacy_argon_m_kib() && t == legacy_argon_t(); }
 pub Bool is_test_kdf(Int m, Int t) { return m == test_argon_m_kib() && t == test_argon_t(); }
 
+// New Android Keystore devices (SPEC 6.1): m = 64 MiB, t = 3, p = 1, RFC
+// 9106's second recommended option (with one lane). The Keystore's
+// non-exportable HMAC key carries the cost against a copy of the files;
+// the stretch only paces guesses made on the unlocked phone itself
+// (measured here: about 1.2 s and 0.4 GB resident a stretch; a mid-range
+// phone about 3-4 times slower). Taken only on a Keystore device
+// (device.resid stretch): a desktop configuration naming it is stretched
+// under the SPEC's parameters.
+pub Int keystore_argon_m_kib() { return 65536; }
+pub Int keystore_argon_t() { return 3; }
+pub Bool is_keystore_kdf(Int m, Int t) { return m == keystore_argon_m_kib() && t == keystore_argon_t(); }
+
 // The shortest PIN (and duress PIN) a device takes when one is chosen or
 // changed: 8 characters (NIST SP 800-63B's minimum for a memorized
 // secret). An organization's min_pin_len can ask for more, never less.

@@ -332,7 +332,7 @@ suite is a new format version adopted by a signed `migrate` event.
 | Hash, KDF | SHA-256, HKDF-SHA256 |
 | AEAD | AES-256-GCM |
 | Public-key encryption | HPKE (RFC 9180) DHKEM(P-256), HKDF-SHA256, AES-256-GCM; mode_auth between parties |
-| Local stretching | Argon2id (RFC 9106), m = 256 MiB, t = 3, p = 1 (the reference agent currently uses m = 19 MiB, t = 2, OWASP's minimum, until its Argon2id is fast enough; each device records its parameters) |
+| Local stretching | Argon2id (RFC 9106), m = 256 MiB, t = 3, p = 1; on an Android Keystore device m = 64 MiB, t = 3, p = 1 (Section 9.1). Each device records its parameters; devices made before used m = 19 MiB, t = 2 and move to these (Section 9.1) |
 | Continuity tokens | Publicly verifiable blind RSA tokens (Privacy Pass, RFC 9578 type 2) |
 | Random | getrandom, optionally mixed with the hardware RNG |
 
@@ -791,6 +791,33 @@ unlock_key  = HKDF(hw_secret, salt_local, "symbolon v1 unlock", 32)
 ```
 
 `unlock_key` decrypts the device's share, chain code, vault keys and DEK.
+
+The Argon2id parameters (Section 6.1) depend on what holds `hw_secret`.
+On the unprotected profile `hw_secret` is `pin_stretch` itself: a copy
+of the device's files is guessed at one Argon2id per PIN, so it gets the
+full m = 256 MiB, t = 3, and a PIN of at least 8 characters. A TPM's
+lockout limits guesses, and it gets the same parameters. On an Android
+Keystore device `hw_secret` is an HMAC of `pin_stretch` under a key
+that never leaves StrongBox or the TEE: a copy of the files gives nothing
+to guess against, so the stretch carries no offline cost. It only paces
+guesses made by code running as the app on the unlocked phone, which the
+Keystore does not count. There the parameters are m = 64 MiB, t = 3, p = 1,
+the second option RFC 9106 (Section 4) recommends, with one lane, and
+well above OWASP's minimums (m = 19 MiB, t = 2 or their equivalents).
+The target on a mid-range phone is an unlock of at most about 5 s with at
+most about 0.5 GB resident: the reference agent's Argon2id takes about
+1.2 s and 0.4 GB on a desktop, and a mid-range phone's cores are about 3-4
+times slower. At that pace an 8-character numeric PIN takes years of
+on-device guessing. The phone's pair is taken only on a Keystore device:
+any other device's configuration naming it is stretched under 256 MiB,
+t = 3.
+
+A device made under m = 19 MiB, t = 2 keeps working. An unprotected one
+stretches each PIN under both parameter sets until `device
+security-update`, given both PINs, seals both profiles under m = 256 MiB,
+t = 3 and records them; an unlock before that writes nothing, so it does
+not show which PIN was used. TPM and Keystore devices keep the parameters
+they were made with.
 The TPM's lockout limits PIN guesses. A TPM holds one Symbolon device: its
 device key and unlock keys sit at persistent handles from a fixed set
 (the device key at one, each unlock key at one of four), so a second
@@ -3849,7 +3876,7 @@ check, and MUST be fuzzed on every message parser.
 |---|---|
 | Constant-time, secret-typed threshold ECDSA. CGGMP21 runs, but shares, Paillier `p`/`q` and nonces are public `List(UInt(64))`, and the tweak crosses in at one named `declassify` (PLAN-CGGMP layer 8). This blocks a release. | Sections 10-13, G15 |
 | RSA blind signatures and Privacy Pass issuance/redemption (RSA is verification and signing only) | Section 15 |
-| A fast Argon2id. It exists (`argon2g.resid`) but works on byte lists, so new devices use m = 19 MiB, t = 2 rather than 6.1's 256 MiB, t = 3 | Sections 6.1, 9 |
+| A faster Argon2id. `argon2g.resid` runs 6.1's 256 MiB, t = 3 in about 5 s with about 1 GB resident on a desktop, four times the memory it is asked for | Sections 6.1, 9 |
 | `mlock` of secret memory and exclusion from core dumps | G15 |
 | CTAP 2 hybrid transport (caBLE), and credential-provider bindings beyond Android | Section 22 |
 | Pairings and BBS | Section 17.3 |
