@@ -58,7 +58,9 @@ if [ "$1 $2" = "device link-add" ]; then
   echo "device: adding the new device to the identity (usually 1 to 3 minutes)"
   exit 0
 fi
-IN=$(cat)
+# Standard input as sent: $(cat) alone drops trailing empty lines, such as
+# the one that says "no passphrase". Only the last newline goes.
+IN=$(cat; printf x); IN=${IN%x}; IN=${IN%$'\n'}
 printf '%s\n--\n' "$IN" >> "$D/stdin.log"
 PIN=$(printf '%s\n' "$IN" | head -1)
 case "$1 $2" in
