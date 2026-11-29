@@ -233,6 +233,10 @@ AppD fresh_head(AppD d, VerifiedHead vh, Int now) {
 List(Sub) notify(List(Sub) ss, VerifiedHead old, VerifiedHead new, Int i, ListBuf(Sub) acc) {
     if (i >= ss.len()) { return acc.finish(); }
     Sub s = ss[i];
+    // A connection's deadline is a point in time (resid_unix_deadline): a
+    // fresh one for each round of events, so a subscriber that stopped
+    // reading holds the agent up two seconds at most, and then is dropped.
+    _ = resid_unix_deadline(s.fd, 2000);
     Bool ok1 = !s.epoch || !epoch_changed(old, new) || resid_unix_send(s.fd, frame(event_encode("epoch", head_info(new, new.time))));
     Bool ok2 = ok1 && (!s.recovery || send_events(s.fd, recovery_events(old, new), 0));
     if (!ok2) { _ = resid_unix_close(s.fd); }
