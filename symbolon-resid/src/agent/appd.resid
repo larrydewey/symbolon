@@ -23,6 +23,7 @@ import "../net/proto.resid";
 import "../net/services.resid";
 import "state.resid";
 import "common.resid";
+import "pqkeys.resid";
 import "device.resid";
 import "session.resid";
 import "alertscli.resid";
@@ -434,7 +435,7 @@ pub Result(GrantGot, Str) request_grant(AppD d, Str purpose, List(Int) digest) {
     if (sig.len() != 64) { return Err("the device key did not sign the request"); }
     Endpoint relay = relay_ep(d.c);
     Local me = local_of(d.c, d.u);
-    Remote cr = Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key};
+    Remote cr = Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key};
     Int start = mailbox_end(relay, d.c.party, d.c.mbox_next);
     AppGrantRequest req = AppGrantRequest {.session_id = sid, .log_id = d.c.log_id, .epoch = (Int)q.epoch, .purpose = purpose, .digest = digest, .requester = d.c.party, .sig = sig};
     if (!send_to(relay, me, cr, WAppGrant(req))) { return Err("the relay is unreachable"); }

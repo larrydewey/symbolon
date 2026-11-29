@@ -17,6 +17,7 @@ import "word.resid";
 import "ecdsa.resid";
 import "crypto.resid";
 import "cbor.resid";
+import "pqkeys.resid";
 
 pub List(Int) ints(List(UInt(8)) b) { return ints_at(b, 0, ListBuf()); }
 List(Int) ints_at(List(UInt(8)) b, Int i, ListBuf(Int) acc) {

@@ -24,6 +24,7 @@ import "../net/proto.resid";
 import "../net/services.resid";
 import "state.resid";
 import "common.resid";
+import "pqkeys.resid";
 import "session.resid";
 import "cosignerd.resid";
 import "device.resid";
@@ -31,6 +32,7 @@ import "fidokey.resid";
 import "duresscli.resid";
 import "serials.resid";
 import "kvagent.resid";
+import "offline2.resid";
 import "../vault/kvshare.resid";
 import "word.resid";
 import "crypto.resid";
@@ -38,7 +40,7 @@ import "clock.resid";
 
 pub Party none_party() { return Party {.id = [], .kind = 0, .auth_key = [], .hpke_key = [], .label = "", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []}; }
 
-Int count_devices(List(Party) ps, Int i, Int acc) {
+pub Int count_devices(List(Party) ps, Int i, Int acc) {
     if (i >= ps.len()) { return acc; }
     return count_devices(ps, i + 1, acc + (if (ps[i].kind == party_kind_device()) { 1 } else { 0 }));
 }
@@ -60,10 +62,75 @@ Bool in_seqs(List(UInt(64)) xs, UInt(64) s, Int i) {
     return in_seqs(xs, s, i + 1);
 }
 
-EventPayload next_event(VerifiedHead vh, EventBody b, List(List(Int)) digests) {
+// The log's suite (a record kept before suite 2 says 0: suite 1).
+pub UInt(8) suite_of(VerifiedHead vh) { return if (vh.suite >= 2) { 2 } else { 1 }; }
+
+pub EventPayload next_event(VerifiedHead vh, EventBody b, List(List(Int)) digests) {
     return EventPayload {.log_id = Some(vh.head.log_id), .sequence = vh.head.sequence + 1, .predecessor_digest = Some(vh.head.digest),
-                         .suite = 1, .body = b, .next_recovery_key_digests = digests, .advisory_time = (UInt(64))0};
+                         .suite = suite_of(vh), .body = b, .next_recovery_key_digests = digests, .advisory_time = (UInt(64))0};
 }
+
+// This device's composite signature of a suite-2 event, as the one entry
+// of `sigs2` (none in suite 1).
+@requires(declassify)
+pub List(EventSig) my_sig2(DeviceConfig c, Unlocked u, EventPayload p, List(Int) enc) {
+    return if (p.suite >= 2) { [EventSig {.signer = c.party, .sig = sign_event2(device_pq(u), enc)}] } else { [] };
+}
+
+// ─── Publishing at either suite ─────────────────────────────────────
+
+pub type Cosigs = { List(WitnessCosignature) cs; List(WitnessCosignature) cs2; };
+
+// Suite-2 co-signatures (SPEC 6.3.5) from the witnesses `ws`, whose LKs the
+// policy (or the migrate) gives.
+@requires(network, clock(readonly), declassify)
+pub Cosigs cosigs2_for(List(WitnessRef) ws, Str ca, List(Int) l, UInt(64) seq, List(Int) d, Int i, Cosigs acc) {
+    if (i >= ws.len()) { return acc; }
+    Option(Endpoint) oe = endpoint_of_url(ws[i].url, ca);
+    Option(Cosig2) c = match oe { None => None, Some(e) => cosign2_from(e, ws[i].key, ws[i].key2, l, seq, d) };
+    return cosigs2_for(ws, ca, l, seq, d, i + 1, match c { None => acc, Some(x) => Cosigs {.cs = acc.cs.concat([x.es]), .cs2 = acc.cs2.concat([x.comp])} });
+}
+
+// An event of a log whose policy names `ws`, witnessed in its suite's form
+// (suite 2, or a migrate: the suite-2 form; else both suite-1 forms) and
+// published; then the log again.
+@requires(network, clock(readonly), declassify)
+pub Result(VerifiedHead, Str) publish_signed(DeviceConfig c, List(WitnessRef) ws, EventPayload p, List(Int) enc, List(EventSig) sigs, List(EventSig) sigs2) {
+    List(Int) d = sha256_bytes(enc);
+    Bool two = p.suite >= 2 || is_migrate_body(p.body);
+    Cosigs cg = if (two) { cosigs2_for(ws, c.ca, c.log_id, p.sequence, d, 0, Cosigs {.cs = [], .cs2 = []}) }
+                else { Cosigs {.cs = cosigs_for(c.witnesses, c.ca, c.log_id, p.sequence, d, 0, []), .cs2 = []} };
+    if (cg.cs.len() * 2 <= ws.len()) { return Err("too few witnesses co-signed"); }
+    if (!log_put(relay_ep(c), c.log_id, p.sequence, cbor_of_event(StoredEvent {.encoded = enc, .sigs = sigs, .cosigs = cg.cs, .sigs2 = sigs2, .cosigs2 = cg.cs2}))) {
+        return Err("the relay refused the event");
+    }
+    return match verified_log(relay_ep(c), c.log_id) { Ok(v) => Ok(v), Err(e) => Err("the log does not verify: " + err_text(e)) };
+}
+
+Bool is_migrate_body(EventBody b) { return match b { MigrateBody(_, _, _) => true, _ => false }; }
+
+// A signature over an event as a party sends it: ES256 r || s, then in a
+// suite-2 log (or for a migrate) the composite signature.
+pub Int es_len() { return 64; }
+
+pub List(Int) es_part(List(Int) s) { return if (s.len() >= 64) { s[0..64] } else { [] }; }
+pub List(Int) comp_part(List(Int) s) { return if (s.len() > 64) { s[64..s.len()] } else { [] }; }
+
+// Collects each remote's signature over the event, split into its halves.
+pub type SigsBoth = { List(EventSig) es; List(EventSig) comp; };
+
+@requires(network, declassify, clock)
+pub SigsBoth collect_both(Endpoint relay, Local me, List(Remote) rem, Cursor cur, Int i, SigsBoth acc) {
+    if (i >= rem.len()) { return acc; }
+    List(Int) s = wait_event_sig(relay, me, rem[i], cur, clock_now_seconds());
+    SigsBoth next = if (s.len() < 64) { acc } else {
+        SigsBoth {.es = acc.es.concat([EventSig {.signer = rem[i].party, .sig = es_part(s)}]),
+                  .comp = if (s.len() > 64) { acc.comp.concat([EventSig {.signer = rem[i].party, .sig = comp_part(s)}]) } else { acc.comp }}
+    };
+    return collect_both(relay, me, rem, cur, i + 1, next);
+}
+
+
 
 // An event signed by `sigs`, witnessed and published; then the log again.
 @requires(network, clock(readonly), declassify)
@@ -149,8 +216,12 @@ pub Int enroll_unlocked(Str dir, DeviceConfig c, PartyKeys nk, Str pin, Str prim
 Int propose(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh, PartyKeys nk, Str pin, Str primes_file) {
     Quorum q = vh.head.quorum;
     if (pos1(q.parties, nk.party, 0) != 0) { return dfail("that device is already a party"); }
+    // In a suite-2 log the new device enters with its suite-2 keys (SPEC 6.3.6).
+    Bool two = vh.suite >= 2;
+    if (two && (nk.sig2_key.len() != lk_len() || nk.kem2_key.len() != kk_len())) { return dfail("that device gave no suite-2 keys, and this log is at suite 2"); }
     Party np = Party {.id = nk.party, .kind = party_kind_device(), .auth_key = nk.auth_key, .hpke_key = nk.hpke_key,
-                      .label = f"device {count_devices(q.parties, 0, 0) + 1}", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
+                      .label = f"device {count_devices(q.parties, 0, 0) + 1}", .attestation = NoAttestation,
+                      .sig2_key = if (two) { nk.sig2_key } else { [] }, .kem2_key = if (two) { nk.kem2_key } else { [] }};
     List(SignedEvent) es = fetch_log(relay_ep(c), c.log_id, 0, []);
     // An earlier try that was cut short after its propose-party: the log
     // refuses a second one ("party already known"). If the verified log
@@ -176,7 +247,7 @@ Int propose(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh, Pa
     Result(List(Int), Str) s = dk_sign(c, u.real, u.st, enc);
     return match s {
         Err(m) => dfail(m),
-        Ok(sig) => match publish_event(c, p, enc, [EventSig {.signer = c.party, .sig = sig}]) {
+        Ok(sig) => match publish_signed(c, vh.head.policy.witnesses, p, enc, [EventSig {.signer = c.party, .sig = sig}], my_sig2(c, u, p, enc)) {
             Err(m) => dfail("propose-party: " + m),
             Ok(vh2) => reshare_in(dir, c, u, x, vh2, q.parties.concat([np]), pin, primes_file, kv_mode_of(dir, u, q, c.party, false))
         }
@@ -230,10 +301,13 @@ pub Int reshare_in(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead
         .offline = inv0.offline, .degree = inv0.degree, .epoch = inv0.epoch, .requester = c.party, .sig = rsig};
     Endpoint relay = relay_ep(c);
     Int me_new = pos1(np, c.party, 0);
-    Local me = Local {.party = c.party, .cg = me_new, .hpke_sk = device_hpke(u.real.dek).sk};
+    Local me = Local {.party = c.party, .cg = me_new, .hpke_sk = device_hpke(u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
     List(Remote) rem = session_remotes(np, inv.receivers, c.party, 0, []);
     Int start = mailbox_end(relay, c.party, c.mbox_next);
-    if (!send_all_invites(relay, me, rem, WReshare(inv), 0)) { return dfail("cannot reach the relay"); }
+    // A new party does not know the log yet, so its invitation (public:
+    // the session, the parties, a DK signature) goes in HPKE; everything
+    // after it, in the log's suite (SPEC 6.3.4).
+    if (!send_all_invites(relay, me, invite_remotes(rem, q.parties, 0, []), WReshare(inv), 0)) { return dfail("cannot reach the relay"); }
     println("device: re-sharing to the new quorum (Paillier keys: this can take minutes)...");
     RsCtx rc = RsCtx {.self = me_new, .old_self = pos1(q.parties, c.party, 0), .dealers = inv.dealers, .receivers = inv.receivers, .offline = inv.offline,
         .degree = inv.degree, .old = [x], .root = q.root_pubkey, .session_id = sid, .seed = random_bytes(32), .primes = primes_of(primes_file)};
@@ -245,6 +319,14 @@ pub Int reshare_in(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead
     };
 }
 
+// The remotes an invitation goes to: a party not yet in the quorum without its KK (HPKE).
+pub List(Remote) invite_remotes(List(Remote) rs, List(Party) old, Int i, List(Remote) acc) {
+    if (i >= rs.len()) { return acc; }
+    Remote r = rs[i];
+    Bool new = pos1(old, r.party, 0) == 0;
+    return invite_remotes(rs, old, i + 1, acc.concat([if (new) { Remote {.party = r.party, .cg = r.cg, .hpke_pub = r.hpke_pub, .lk = r.lk, .kk = []} } else { r }]));
+}
+
 @requires(network, declassify, clock(readonly))
 pub Bool send_all_invites(Endpoint relay, Local me, List(Remote) rs, Packet w, Int i) {
     if (i >= rs.len()) { return true; }
@@ -254,7 +336,7 @@ pub Bool send_all_invites(Endpoint relay, Local me, List(Remote) rs, Packet w, I
 @requires(filesystem, network, device, declassify, clock, environment)
 pub Int after_session(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, List(Party) np, ReshareInvite inv, List(Remote) rem, Str pin, KvMode kv, Run(RsState) r) {
     if (str_len(r.fail) > 0) { return dfail("re-share: " + r.fail); }
-    KvDone kd = kv_reshare(relay_ep(c), Local {.party = c.party, .cg = 0, .hpke_sk = device_hpke(u.real.dek).sk}, vh.head.quorum, np, inv, rem, kv, mailbox_end(relay_ep(c), c.party, c.mbox_next));
+    KvDone kd = kv_reshare(relay_ep(c), Local {.party = c.party, .cg = 0, .hpke_sk = device_hpke(u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id}, vh.head.quorum, np, inv, rem, kv, mailbox_end(relay_ep(c), c.party, c.mbox_next));
     if (str_len(kd.why) > 0) { return dfail(kd.why); }
     RsResult res = rs_result(r.seats[0].st) else { RsResult {.cfg = None, .offline = [], .transcript = []} };
     Option(CgConfig) ocfg = res.cfg;
@@ -266,14 +348,14 @@ pub Int after_session(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, List
     EventPayload p = next_event(vh, ReshareBody(nq), field6_in_force(es, vh.pending, es.len() - 1));
     List(Int) enc = payload_cbor(p) else { [] };
     Endpoint relay = relay_ep(c);
-    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_hpke(u.real.dek).sk};
+    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_hpke(u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
     Int start = mailbox_end(relay, c.party, c.mbox_next);
     if (!send_all_invites(relay, me, rem, WSignEvent(enc), 0)) { return dfail("cannot reach the relay"); }
-    List(EventSig) theirs = collect_sigs(relay, me, rem, Cursor {.party = c.party, .next = start}, enc, 0, []);
-    if (theirs.len() != rem.len()) { return dfail("not every party signed the reshare event"); }
+    SigsBoth theirs = collect_both(relay, me, rem, Cursor {.party = c.party, .next = start}, 0, SigsBoth {.es = [], .comp = []});
+    if (theirs.es.len() != rem.len() || (p.suite >= 2 && theirs.comp.len() != rem.len())) { return dfail("not every party signed the reshare event"); }
     Result(List(Int), Str) ms = dk_sign(c, u.real, u.st, enc);
     List(Int) mine = match ms { Ok(s) => s, Err(_) => [] };
-    return match publish_event(c, p, enc, [EventSig {.signer = c.party, .sig = mine}].concat(theirs)) {
+    return match publish_signed(c, vh.head.policy.witnesses, p, enc, [EventSig {.signer = c.party, .sig = mine}].concat(theirs.es), my_sig2(c, u, p, enc).concat(theirs.comp)) {
         Err(m) => dfail("reshare: " + m),
         Ok(vh2) => finish_enroll(dir, c, u, vh2, ncfg, res, rem, kd)
     };
@@ -292,7 +374,7 @@ KvDone kv_reshare(Endpoint relay, Local me, Quorum q, List(Party) np, ReshareInv
     KvDealing mine = kv_dealing(kv, inv.degree + 1, np.len(), inv.dealers, inv.dealers[0]);
     if (!kv_on(kv)) { return KvDone {.on = false, .out = none, .mine = mine, .me = me_new, .kit = kit, .why = ""}; }
     Party cos = cosigner_of(np, 0) else { none_party() };
-    Remote cr = Remote {.party = cos.id, .cg = pos1(np, cos.id, 0), .hpke_pub = cos.hpke_key};
+    Remote cr = Remote {.party = cos.id, .cg = pos1(np, cos.id, 0), .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key};
     if (!kv_send(relay, me, rem, inv.session_id, inv.dealers[0], mine, 0)) { return KvDone {.on = false, .out = none, .mine = mine, .me = me_new, .kit = kit, .why = "cannot reach the relay"}; }
     List(KvGot) got = kv_collect(relay, me, [cr], Cursor {.party = me.party, .next = start}, inv.session_id, 120);
     if (got.len() == 0) { return KvDone {.on = false, .out = none, .mine = mine, .me = me_new, .kit = kit, .why = "the cosigner did not deal the vault OPRF key"}; }
@@ -320,20 +402,23 @@ Int finish_enroll(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, CgConfig
     Party kit = kit_of(nq.parties, 0) else { none_party() };
     Party cos = cosigner_of(nq.parties, 0) else { none_party() };
     Endpoint relay = relay_ep(c);
-    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_hpke(u.real.dek).sk};
+    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_hpke(u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
     List(Int) kk = random_bytes(32);
     List(Int) kb = random_bytes(32);
     List(Int) ka = kit_key(kk, kb);
-    Wrapped wa = offline_wrap(kit.hpke_key, c.log_id, nq.epoch, kit.id, half_bytes(res.offline[0].share, ka), random_bytes(32)) else { Wrapped {.enc = [], .ct = []} };
+    // In a suite-2 log the kit's half goes in a suite-2 envelope (SPEC 6.3.4).
+    Option(Wrapped) owa = if (kit.kem2_key.len() > 0) { offline_wrap2(c.log_id, c.party, device_pq(u), kit, nq.epoch, half_bytes(res.offline[0].share, ka)) }
+                          else { offline_wrap(kit.hpke_key, c.log_id, nq.epoch, kit.id, half_bytes(res.offline[0].share, ka), random_bytes(32)) };
+    Wrapped wa = owa else { Wrapped {.enc = [], .ct = []} };
     Bool ok = wa.ct.len() > 0
         && blob_put(relay, "kit-" + hex_encode(c.log_id) + "-a", cbor_of_blob(WrappedBlob {.enc = wa.enc, .ct = wa.ct}))
         && blob_put(relay, "kit-" + hex_encode(c.log_id) + "-secrets", kit_secrets_seal(secret_bytes(kk), c.log_id, nq.epoch, u.real.cc, u.real.vault_key))
-        && send_to(relay, me, Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key}, WKitKey(kb))
+        && send_to(relay, me, Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key}, WKitKey(kb))
         && send_secrets(relay, me, rem, cos.id, u, 0)
         && store_share(dir, u.real.dek, ncfg) && store_dshare(dir, u.real, ncfg)
         // k_v: this device's new share, and its part for the kit (a_v)
         && (!kd.on || (kv_store(dir, u.real.dek, KvKept {.epoch = (Int)nq.epoch, .id = kd.me, .share = kd.out.share})
-                       && kv_put_kit_half(relay, kit, c.log_id, nq.epoch, kd.mine, kd.kit)))
+                       && kv_put_kit_half(relay, kit, c.log_id, nq.epoch, kd.mine, kd.kit, c.party, device_pq(u))))
         && save_config(dir, with_log(c, c.witnesses, c.log_id, mailbox_end(relay, c.party, c.mbox_next), c.peers));
     if (!ok) { return dfail("cannot finish the enrollment"); }
     println(f"enrolled: epoch {nq.epoch}, {nq.parties.len()} parties");
@@ -369,8 +454,11 @@ pub Int device_join(Str dir, Str keys_hex, Str primes_file) {
 pub Int join_unlocked(Str dir, DeviceConfig c, PartyKeys xk, Str pin, Str primes_file) {
     Unlocked u = unlock_dir(dir, c, pin);
     if (u.kind != 1) { return dfail("wrong PIN"); }
-    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_hpke(u.real.dek).sk};
-    Remote x = Remote {.party = xk.party, .cg = 0, .hpke_pub = xk.hpke_key};
+    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_hpke(u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
+    // The enrolling device's LK, so its invitation opens whichever suite
+    // the log is at; no KK yet, so this device answers in HPKE until it
+    // has verified the log (join_session).
+    Remote x = Remote {.party = xk.party, .cg = 0, .hpke_pub = xk.hpke_key, .lk = xk.sig2_key, .kk = []};
     println("device: waiting for the enrolling device...");
     Waited w = wait_wire(relay_ep(c), me, [x], Cursor {.party = c.party, .next = c.mbox_next}, clock_now_seconds(), 600, 1);
     Option(Packet) ow = w.w;
@@ -384,10 +472,10 @@ pub Int join_unlocked(Str dir, DeviceConfig c, PartyKeys xk, Str pin, Str primes
 }
 
 // The first Packet of kind `kind` (1 reshare invite, 2 sign event, 3 enroll
-// secrets) from one of `from`, and the messages read with it.
+// secrets, 4 migrate ask) from one of `from`, and the messages read with it.
 pub type Waited = { Option(Packet) w; List(Got) all; Cursor cur; };
 
-Int kind_of(Packet w) { return match w { WReshare(_) => 1, WSignEvent(_) => 2, WEnrollSecrets(_) => 3, _ => 0 }; }
+Int kind_of(Packet w) { return match w { WReshare(_) => 1, WSignEvent(_) => 2, WEnrollSecrets(_) => 3, WMigrateAsk(_) => 4, _ => 0 }; }
 
 Option(Packet) first_kind(List(Got) gs, Int kind, Int i) {
     if (i >= gs.len()) { return None; }
@@ -421,12 +509,15 @@ Int join_session(Str dir, DeviceConfig c, Unlocked u, Remote x, ReshareInvite in
     Int me_new = pos1(inv.new_parties, c.party, 0);
     if (me_new == 0 || (Int)vh.head.quorum.epoch + 1 != inv.epoch) { return dfail("this device is not in that re-share"); }
     List(Remote) rem = session_remotes(inv.new_parties, inv.receivers, c.party, 0, []);
-    Local me = Local {.party = c.party, .cg = me_new, .hpke_sk = device_hpke(u.real.dek).sk};
+    Local me = Local {.party = c.party, .cg = me_new, .hpke_sk = device_hpke(u.real.dek).sk, .pq = device_pq(u), .log_id = inv.log_id};
+    // Now that the log is verified: in suite 2 the enrolling device is
+    // reached in suite-2 envelopes, under its keys from the head.
+    Remote x2 = if (vh.suite >= 2) { remote_by_party(rem, x.party, 0) else { x } } else { x };
     RsCtx rc = RsCtx {.self = me_new, .old_self = 0, .dealers = inv.dealers, .receivers = inv.receivers, .offline = inv.offline, .degree = inv.degree,
         .old = [], .root = vh.head.quorum.root_pubkey, .session_id = inv.session_id, .seed = random_bytes(32), .primes = primes_of(primes_file)};
     return match rs_start(rc) {
         Err(e) => dfail("re-share: " + e.why),
-        Ok(s0) => join_after(dir, c1, u, x, inv, vh, pin, w.cur,
+        Ok(s0) => join_after(dir, c1, u, x2, inv, vh, pin, w.cur,
             run_session(relay, inv.session_id, [Seat {.me = me, .st = s0.state, .round = 1, .out = s0.out, .done = false}], rem, [w.cur], w.all,
                         lambda(t, msgs) { rs_adapt(t, msgs) }, 1800))
     };
@@ -440,7 +531,7 @@ Int join_after(Str dir, DeviceConfig c, Unlocked u, Remote x, ReshareInvite inv,
     CgConfig ncfg = ocfg else { CgConfig {.id = 0, .threshold = 0, .ecdsa = [], .elgamal = [], .p = [], .q = [], .rid = [], .chain_key = [], .public = []} };
     if (ncfg.ecdsa.len() == 0) { return dfail("the re-share gave no share"); }
     Endpoint relay = relay_ep(c);
-    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_hpke(u.real.dek).sk};
+    Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_hpke(u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
     Cursor cur = r.cursors[0];
     Waited ev = wait_wire(relay, me, [x], cur, clock_now_seconds(), 600, 2);
     Option(Packet) evw = ev.w;
@@ -465,7 +556,9 @@ Int join_after(Str dir, DeviceConfig c, Unlocked u, Remote x, ReshareInvite inv,
     }
     Result(List(Int), Str) s = dk_sign(c, u.real, u.st, enc);
     List(Int) sig = match s { Ok(v) => v, Err(_) => [] };
-    if (sig.len() != 64 || !send_to(relay, me, x, WEventSig(sig))) { return dfail("cannot sign the reshare event"); }
+    // In a suite-2 log the signature carries its composite half too (SPEC 6.3.5).
+    List(Int) both = match op { Some(p) => if (p.suite >= 2) { sig.concat(sign_event2(device_pq(u), enc)) } else { sig }, None => sig };
+    if (sig.len() != 64 || !send_to(relay, me, x, WEventSig(both))) { return dfail("cannot sign the reshare event"); }
     Waited sec = wait_wire(relay, me, [x], ev.cur, clock_now_seconds(), 600, 3);
     Option(Packet) sw = sec.w;
     return match sw {
@@ -474,7 +567,7 @@ Int join_after(Str dir, DeviceConfig c, Unlocked u, Remote x, ReshareInvite inv,
     };
 }
 
-List(Int) sign_event_of(Packet w) { return match w { WSignEvent(b) => b, _ => [] }; }
+pub List(Int) sign_event_of(Packet w) { return match w { WSignEvent(b) => b, _ => [] }; }
 
 List(List(Int)) kv_named(EventPayload p) {
     EventBody b = p.body;
@@ -502,7 +595,7 @@ Int joined(Str dir, DeviceConfig c, Unlocked u, Str pin, CgConfig ncfg, EnrollSe
     Bool ok = write_blob(dir, if (a_real) { "a" } else { "b" }, blob, u.wrap)
         && store_share(dir, u.real.dek, ncfg) && store_dshare(dir, real, ncfg)
         && match kvo { None => true, Some(o) => kv_store(dir, u.real.dek, KvKept {.epoch = inv.epoch, .id = pos1(inv.new_parties, c.party, 0), .share = o.share}) }
-        && send_duress_key(dir, relay_ep(c), Local {.party = c.party, .cg = 0, .hpke_sk = device_hpke(u.real.dek).sk}, cos_remote(vh))
+        && send_duress_key(dir, relay_ep(c), Local {.party = c.party, .cg = 0, .hpke_sk = device_hpke(u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id}, cos_remote(vh))
         && save_config(dir, with_log(c, eps_of(vh.head.policy.witnesses, 0, []), c.log_id, cur.next, c.peers));
     if (!ok) { return dfail("cannot store the enrollment"); }
     println("joined the quorum: log " + hex_encode(c.log_id));
@@ -511,7 +604,7 @@ Int joined(Str dir, DeviceConfig c, Unlocked u, Str pin, CgConfig ncfg, EnrollSe
 
 pub Remote cos_remote(VerifiedHead vh) {
     Party cos = cosigner_of(vh.head.quorum.parties, 0) else { none_party() };
-    return Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key};
+    return Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key};
 }
 
 // Witness endpoints from the policy's URLs (http://host:port).

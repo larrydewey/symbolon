@@ -22,6 +22,10 @@ pub type DeviceConfig = {
     List(Int) log_id;
     Int mbox_next;
     List(PartyKeys) peers;               // every party of the quorum, this device included
+    // The device's suite-2 LK and KK (public; SPEC 6.3.2), for flows that
+    // run without the PIN (a recovery's new parties).
+    List(Int) sig2_pub; //@ default, skip_encoding_if = "no_bytes"
+    List(Int) kem2_pub; //@ default, skip_encoding_if = "no_bytes"
 };
 
 // One log event as the relay and the devices store it.

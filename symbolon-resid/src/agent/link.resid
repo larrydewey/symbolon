@@ -235,7 +235,7 @@ pub Int link_new(Str dir, Str hosts, Bool unprotected, Bool keystore, Bool fast,
     _ = resid_tcp_close(lfd);
     if (t.fd < 0) { return dfail("no device answered the code"); }
     Option(PartyKeys) ok = keys_of_cbor(t.o.keys);
-    PartyKeys xk = ok else { PartyKeys {.party = [], .auth_key = [], .hpke_key = []} };
+    PartyKeys xk = ok else { PartyKeys {.party = [], .auth_key = [], .hpke_key = [], .sig2_key = [], .kem2_key = []} };
     if (xk.party.len() == 0) { _ = resid_tcp_close(t.fd); return dfail("the other device's keys are malformed"); }
     if (made && (pc.relay_host != t.o.relay_host || pc.relay_port != t.o.relay_port)) {
         _ = resid_tcp_close(t.fd);
@@ -246,7 +246,7 @@ pub Int link_new(Str dir, Str hosts, Bool unprotected, Bool keystore, Bool fast,
     if (r != 0) { _ = resid_tcp_close(t.fd); return r; }
     Option(DeviceConfig) oc = load_config(dir);
     DeviceConfig c = oc else { return_cfg() };
-    List(Int) mine = cbor_of_keys(PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub});
+    List(Int) mine = cbor_of_keys(PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub, .sig2_key = c.sig2_pub, .kem2_key = c.kem2_pub});
     Bool sent = resid_tcp_send_bin(t.fd, utf8(accept_text(secret, t.o.mac, mine)));
     _ = resid_tcp_close(t.fd);
     if (!sent) { return dfail("cannot answer the other device"); }
@@ -256,7 +256,7 @@ pub Int link_new(Str dir, Str hosts, Bool unprotected, Bool keystore, Bool fast,
 
 DeviceConfig return_cfg() {
     return DeviceConfig {.relay_host = "", .relay_port = 0, .ca = "", .witnesses = [], .unprotected = true, .argon_m_kib = 0, .argon_t = 0, .salt = [],
-        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = []};
+        .tpm_dk = 0, .tpm_unlock_a = 0, .tpm_unlock_b = 0, .party = [], .dk_pub = [], .hpke_pub = [], .log_id = [], .mbox_next = 0, .peers = [], .sig2_pub = [], .kem2_pub = []};
 }
 
 // ============================================================================
@@ -286,7 +286,7 @@ pub Int link_add(Str dir, Str text, Str primes_file) {
     Int fd = connect_any(l.hosts, l.port, 0);
     if (fd < 0) { return dfail("cannot reach the new device: is it on the same network, with its code still showing?"); }
     _ = resid_tcp_deadline(fd, 600000);
-    List(Int) mine = cbor_of_keys(PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub});
+    List(Int) mine = cbor_of_keys(PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub, .sig2_key = c.sig2_pub, .kem2_key = c.kem2_pub});
     Str offer = offer_text(l.secret, c.relay_host, c.relay_port, c.ca, mine);
     Str omac = offer_mac(l.secret, offer_body(c.relay_host, c.relay_port, c.ca, mine));
     if (!resid_tcp_send_bin(fd, utf8(offer))) { _ = resid_tcp_close(fd); return dfail("cannot reach the new device"); }

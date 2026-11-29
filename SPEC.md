@@ -425,21 +425,30 @@ Each party of a suite-2 quorum holds, besides its suite-1 keys:
   and offline material are encapsulated.
 
 Each is a 32-byte seed expanded with SHAKE256 when used. No TPM,
-StrongBox or Secure Enclave runs ML-DSA or ML-KEM today, so a device keeps
-both seeds in software, sealed with its other secrets under `unlock_key`
-(Section 9.1) and wiped on lock (Section 9.3). The DK stays in hardware
-and keeps signing beside the LK: an event signature needs both, so a thief
-of the software seeds still needs the unlocked hardware key, and a breaker
-of P-256 still needs the LK. The duress blob holds copies of both seeds
-(written through the duress update slot, Section 9.2), so that a duress
-unlock speaks to the cosigner exactly as a real one does; it still holds
-no DK and so cannot sign a log event.
+StrongBox or Secure Enclave runs ML-DSA or ML-KEM today, so the seeds are
+software keys. None is stored: each party derives its seeds from 32 bytes
+of key material it already keeps secret, as `HKDF(material, nil,
+"symbolon v2 WHO lk", 32)` and `"... kk"`, WHO naming the kind of party. A
+device derives them from its device HPKE material, which both its
+profiles hold sealed under `unlock_key` (Section 9.1), so the duress
+profile has the same keys and a duress unlock speaks to the cosigner
+exactly as a real one does; they exist only while the device is unlocked
+(Section 9.3). The DK stays in hardware and keeps signing beside the LK:
+an event signature needs both, so a thief of the profile still needs the
+unlocked hardware key, and a breaker of P-256 still needs the LK. The
+duress profile holds no DK authorization (the DK's policy is the real
+PIN's) and so cannot sign a log event. A device's public LK and KK are in
+its configuration and in the keys `device new` prints, for the flows that
+run without the PIN (a recovery's new parties) and for an enrollment into
+a suite-2 log.
 
 The kit's keys derive from its seed, as its suite-1 keys do (Section
 13.2): the LK seed is `HKDF(seed, nil, "symbolon v2 kit lk", 32)`, the KK
-seed `HKDF(seed, nil, "symbolon v2 kit kk", 32)`. The cosigner generates
-its own and keeps them as it keeps its DK. A witness has an LK only. A
-guardian is another principal: its keys are those of its own log.
+seed `HKDF(seed, nil, "symbolon v2 kit kk", 32)`. The cosigner derives its
+own from its root key, a witness its LK from its signing key; a witness
+gives its LK at `GET /pq` (Section 20.3), and the migrate binds it only
+with the witness's own co-signatures under it. A guardian is another
+principal: its keys are those of its own log.
 
 #### 6.3.3 Data model
 
@@ -583,6 +592,19 @@ From the migrate on, the log is at suite 2:
 
 A new log MAY start at suite 2: an inception with suite 2 whose parties
 and witnesses carry their suite-2 keys and whose signatures follow 6.3.5.
+
+`symbolon device migrate DIR KIT_SEED` (with the PIN) runs it: the device
+asks every other online party for its keys (`WMigrateAsk`, answered
+`WMigrateKeys`; another device answers with `device migrate-join`),
+derives the kit's from the seed and forgets it, fetches each witness's LK,
+builds the event, and collects every party's two signatures (each party
+checks first that the event is the log's next and binds exactly its own
+keys) and the witnesses' suite-2 co-signatures. After it, every event the
+agent appends carries both signatures of each signer, the cosigner's
+grants carry its composite signature, party-to-party messages travel in
+suite-2 envelopes (a suite-1 envelope from a party with suite-2 keys is
+refused), and the kit's material at the relay is a suite-2 envelope from
+the dealing device to the kit's KK, with the epoch inside.
 
 **Everything sent before the migrate stays exposed to A11.** A migrate
 protects what follows it. Immediately after it, the devices MUST rotate
@@ -2331,7 +2353,10 @@ the same `(log-id, seq)`. A witness signs each co-signature twice, over
 timed form `["symbolon v1 witness timed", log-id, seq, digest, time]`,
 and answers `[time, signature, timed signature]`; a verifier that knows
 only the first form reads the first two. In a suite-2 log the witness
-signs `["symbolon v2 witness", ...]` (Section 6.3.5) instead. Agents and the cosigner MUST require a
+signs `["symbolon v2 witness", ...]` (Section 6.3.5) instead, at `POST
+/cosign2`, with ES256 and its LK, answering `[time, signature, composite
+signature]`; it gives that LK at `GET /pq`. Both forms of one `(log-id,
+seq)` are given for its first digest only. Agents and the cosigner MUST require a
 majority of the policy's witnesses on `recover`, delayed and `reshare`
 events and on heads they release material against, and SHOULD require
 them on all heads. A policy MUST name at least three witnesses run by

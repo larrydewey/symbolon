@@ -1,0 +1,51 @@
+// A party's suite-2 keys (SPEC 6.3.2), derived, never stored.
+
+import "../core/log.resid";
+import "pqhybrid.resid";
+import "sha256g.resid";
+import "word.resid";
+import "crypto.resid";
+
+List(Secret(UInt(8))) pq_hk(List(Secret(UInt(8))) ikm, Str label, Int n) {
+    List(Secret(UInt(8))) nil = [];
+    return hkdf256g_expand(hkdf256g_extract(nil, ikm), secret_bytes(bytes_of(label)), n);
+}
+
+// A party's suite-2 keys (SPEC 6.3.2): its log key LK (composite
+// ML-DSA-87 + Ed25519 signature) and its KEM key KK (ML-KEM-1024 + X25519),
+// each from a 32-byte seed. Empty before suite 2, or for a party without.
+pub type PqKeys = { List(Secret(UInt(8))) lk_seed; List(Int) lk; List(Secret(UInt(8))) kk_seed; List(Int) kk; };
+
+pub PqKeys no_pq() { return PqKeys {.lk_seed = [], .lk = [], .kk_seed = [], .kk = []}; }
+
+pub Bool has_pq_keys(PqKeys k) { return k.lk_seed.len() == 32 && k.kk_seed.len() == 32; }
+
+// The suite-2 keys a party derives from 32 bytes of its own key material:
+// seeds HKDF(material, nil, "symbolon v2 WHO lk" / "... kk", 32). A device
+// derives them from the device HPKE material both its profiles hold, the
+// cosigner from its root key, the kit from its seed, a witness from its
+// key; none is stored, and none changes (SPEC 6.3.6: a party's suite-2
+// keys change only by removing it and adding it again).
+@requires(declassify)
+pub PqKeys pq_from(List(Secret(UInt(8))) material, Str who) {
+    if (material.len() < 32) { return no_pq(); }
+    List(Secret(UInt(8))) ls = pq_hk(material, "symbolon v2 " + who + " lk", 32);
+    List(Secret(UInt(8))) ks = pq_hk(material, "symbolon v2 " + who + " kk", 32);
+    return PqKeys {.lk_seed = ls, .lk = hybrid_sig_keygen_internal(ls).pk, .kk_seed = ks, .kk = hybrid_kem_keygen_internal(ks).ek};
+}
+
+// The kit's (SPEC 6.3.2), from its seed.
+@requires(declassify)
+pub PqKeys kit_pq(List(Int) seed) { return pq_from(secret_bytes(seed), "kit"); }
+
+// The device HPKE key material (both profiles hold it) and the device's
+// suite-2 keys from it.
+pub List(Secret(UInt(8))) device_material(List(Secret(UInt(8))) dek) { return pq_hk(dek, "symbolon v1 device hpke", 32); }
+
+@requires(declassify)
+pub PqKeys device_pq_of(List(Secret(UInt(8))) material) { return pq_from(material, "device"); }
+
+// The composite signature of a suite-2 log event (SPEC 6.3.5), or [] without keys.
+@requires(declassify)
+pub List(Int) sign_event2(PqKeys k, List(Int) enc) { return if (k.lk_seed.len() == 32) { hybrid_sign(k.lk_seed, enc, log_ctx2()) } else { [] }; }
+

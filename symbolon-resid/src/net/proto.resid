@@ -16,7 +16,12 @@ pub type KeygenInvite = { List(Int) session_id; List(PartyKeys) parties; Int thr
 // A party's public keys, sent with its first message to a peer it has not
 // met: authentication key (DK) and HPKE key, SEC1 points.
 //@ serial
-pub type PartyKeys = { List(Int) party; List(Int) auth_key; List(Int) hpke_key; };
+// sig2_key, kem2_key: the party's suite-2 LK and KK (SPEC 6.3.2), given to
+// the device that enrolls it into a suite-2 log ([] otherwise).
+pub type PartyKeys = { List(Int) party; List(Int) auth_key; List(Int) hpke_key;
+    List(Int) sig2_key; //@ default, skip_encoding_if = "no_bytes"
+    List(Int) kem2_key; //@ default, skip_encoding_if = "no_bytes"
+};
 
 // A request to co-sign (SPEC 10.4 step 3): the signed request and the
 // signer set, then protocol messages under its session id.
@@ -156,7 +161,9 @@ pub type Packet =
   | WEndDuress(EndDuressReq)              // end a duress window early (SPEC 14.3)
   | WAlertKey(List(Int))                  // the sender's alert key (household alerts, SPEC 14.4)
   | WAppGrant(AppGrantRequest)            // an application grant request (SPEC 12.5)
-  | WAppGranted(AppGrantAnswer);          // its grant; a refusal is WRefused(session id)
+  | WAppGranted(AppGrantAnswer)           // its grant; a refusal is WRefused(session id)
+  | WMigrateAsk(List(Int))                // a migrate to suite 2 asks a party for its suite-2 keys (log id, SPEC 6.3.6)
+  | WMigrateKeys(PartyKeys);              // and is answered with them
 
 // What the relay carries: sender and recipient party ids, and the HPKE
 // mode_auth encapsulation and ciphertext of one Packet value.

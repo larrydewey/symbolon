@@ -27,6 +27,8 @@ import "../net/services.resid";
 import "state.resid";
 import "common.resid";
 import "session.resid";
+import "offline2.resid";
+import "pqkeys.resid";
 import "aesgcmg.resid";
 import "cggmp_secret_scalar.resid";
 import "word.resid";
@@ -165,11 +167,20 @@ Result(KvOut, Str) combine_at(Int me, List(KvGot) deals, List(List(Int)) old_com
 
 pub Str kitv_blob(List(Int) log_id) { return "kitv-" + hex_encode(log_id) + "-a"; }
 
-// a_v wrapped to the kit's HPKE key for epoch `epoch`.
+// a_v wrapped to the kit for epoch `epoch`: to its HPKE key, or in a
+// suite-2 log (the kit has a KK) in a suite-2 envelope from `from`.
 @requires(network, declassify, clock(readonly))
-pub Bool kv_put_kit_half(Endpoint relay, Party kit, List(Int) log_id, UInt(32) epoch, KvDealing d, Int kit_id) {
-    Option(Wrapped) w = offline_wrap(kit.hpke_key, log_id, epoch, kit.id, part_bytes(d, kit_id), random_bytes(32));
+pub Bool kv_put_kit_half(Endpoint relay, Party kit, List(Int) log_id, UInt(32) epoch, KvDealing d, Int kit_id, List(Int) from, PqKeys mine) {
+    Option(Wrapped) w = if (kit.kem2_key.len() > 0) { offline_wrap2(log_id, from, mine, kit, epoch, part_bytes(d, kit_id)) }
+                        else { offline_wrap(kit.hpke_key, log_id, epoch, kit.id, part_bytes(d, kit_id), random_bytes(32)) };
     return match w { None => false, Some(x) => blob_put(relay, kitv_blob(log_id), cbor_of_blob(WrappedBlob {.enc = x.enc, .ct = x.ct})) };
+}
+
+// The kit's own half, at either suite (offline2.resid).
+@requires(declassify)
+pub List(Int) kit_open(Wrapped w, List(Int) log_id, List(Int) kit_hpke_priv, UInt(32) epoch, Party kitp, PqKeys kitpq, List(Party) senders) {
+    Option(List(Int)) o = if (is_wrap2(w)) { offline_unwrap2(w, log_id, kitp, kitpq, epoch, senders) } else { offline_unwrap(kit_hpke_priv, log_id, epoch, kitp.id, w) };
+    return o else { [] };
 }
 
 // The cosigner's b_v for a recovered device (WKvHalf), read from `cur` on.
@@ -193,10 +204,10 @@ Option(WrappedBlob) half_in(List(Got) gs, Int i) {
 // plus b_v (the cosigner's, released to `me` after the recovery), checked
 // against the commitments the recovered quorum carries.
 @requires(network, declassify, clock)
-pub Result(KvScalar, Str) kv_kit_share(Endpoint relay, List(Int) log_id, List(Int) kit_hpke_priv, UInt(32) kit_epoch, List(Int) kit_party,
+pub Result(KvScalar, Str) kv_kit_share(Endpoint relay, List(Int) log_id, List(Int) kit_hpke_priv, UInt(32) kit_epoch, Party kitp, PqKeys kitpq, List(Party) senders,
                                        List(Int) my_hpke_priv, UInt(32) my_epoch, List(Int) me, Option(WrappedBlob) bw, List(List(Int)) commits, Int kit) {
     Option(WrappedBlob) aw = blob_of_cbor(blob_get(relay, kitv_blob(log_id)) else { [] });
-    List(Int) a = match aw { None => [], Some(b) => offline_unwrap(kit_hpke_priv, log_id, kit_epoch, kit_party, Wrapped {.enc = b.enc, .ct = b.ct}) else { [] } };
+    List(Int) a = match aw { None => [], Some(b) => kit_open(Wrapped {.enc = b.enc, .ct = b.ct}, log_id, kit_hpke_priv, kit_epoch, kitp, kitpq, senders) };
     List(Int) b = match bw { None => [], Some(x) => offline_unwrap(my_hpke_priv, log_id, my_epoch, me, Wrapped {.enc = x.enc, .ct = x.ct}) else { [] } };
     if (a.len() != 32) { return Err("the kit's half of the vault OPRF key is not at the relay"); }
     if (b.len() != 32) { return Err("the cosigner did not release its half of the vault OPRF key"); }

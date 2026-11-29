@@ -113,6 +113,11 @@
 //   symbolon device recover DIR KIT_SEED LOG_ID    a new device starts a kit recovery (SPEC 13.2)
 //   symbolon device veto DIR                   PIN on stdin; vetoes the latest pending event
 //   symbolon device recover-release DIR        PIN on stdin; asks the cosigner for its kit half
+//   symbolon device migrate DIR KIT_SEED        PIN on stdin; moves the log to suite 2 (SPEC 6.3.6): every
+//                                              party binds its suite-2 keys; other devices run migrate-join
+//   symbolon device migrate-join DIR            PIN on stdin; this device's part of another's migrate
+//   symbolon device rotate-keys DIR [PRIMES]    PIN on stdin; a new vault key and a refresh of the shares
+//                                              (after a migrate, SPEC 6.3.6)
 //   symbolon device recover-finish DIR KIT_SEED [PRIMES]  PIN on stdin; after the delay: release, re-share
 //
 // Services listen on 127.0.0.1 only; put a TLS terminator in front of them
@@ -150,6 +155,7 @@ import "agent/home.resid";
 import "agent/appd.resid";
 import "httpserv.resid";
 import "ecdsa.resid";
+import "agent/migrate.resid";
 import "crypto.resid";
 import "cose.resid";
 import "wire.resid";
@@ -499,6 +505,9 @@ Int main() {
     if (a1 == "device" && a2 == "join" && (n == 5 || n == 6)) { return device_join(args.get(3), args.get(4), if (n == 6) { args.get(5) } else { "" }); }
     if (a1 == "device" && a2 == "recover" && n == 6) { return device_recover(args.get(3), args.get(4), args.get(5)); }
     if (a1 == "device" && a2 == "veto" && n == 4) { return device_veto(args.get(3)); }
+    if (a1 == "device" && a2 == "migrate" && n == 5) { return device_migrate(args.get(3), args.get(4)); }
+    if (a1 == "device" && a2 == "migrate-join" && n == 4) { return device_migrate_join(args.get(3)); }
+    if (a1 == "device" && a2 == "rotate-keys" && (n == 4 || n == 5)) { return device_rotate_keys(args.get(3), if (n == 5) { args.get(4) } else { "" }); }
     if (a1 == "device" && a2 == "recover-release" && n == 4) { return device_recover_release(args.get(3)); }
     if (a1 == "device" && a2 == "recover-finish" && (n == 5 || n == 6)) { return device_recover_finish(args.get(3), args.get(4), if (n == 6) { args.get(5) } else { "" }); }
     if (a1 == "relay" && a2 == "serve" && positional(3) == 5) { return relay_serve(args.get(3), str_parse_int(args.get(4)), bind_or(flag_arg("--bind", 1, 5)), flag_arg("--tls", 1, 5), flag_arg("--tls", 2, 5), flag_arg("--ca", 1, 5), flag_arg("--store", 1, 5), flag_arg("--store-ca", 1, 5), flag_arg("--console-origin", 1, 5), args.get(0)); }

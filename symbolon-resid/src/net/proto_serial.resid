@@ -46,51 +46,59 @@ Result(Parsed(KeygenInvite, F), SerialError) derive_keygen_invite_done(F s, Opti
 }
 Decode(KeygenInvite, F) = derive_keygen_invite_decode;
 
-// ── PartyKeys (line 19)
+// ── PartyKeys (line 21)
 /// The serialized field names of `PartyKeys`, in declaration order.
-pub List(Str) derive_party_keys_names() { return ["party", "auth_key", "hpke_key"]; }
+pub List(Str) derive_party_keys_names() { return ["party", "auth_key", "hpke_key", "sig2_key", "kem2_key"]; }
 /// Encodes a `PartyKeys` through the encoder `s`.
 @needs(Encoder(F))
 pub Result(F, SerialError) derive_party_keys_encode(PartyKeys v, F s) {
-    Int n = 3;
+    Int n = 3 + (if (no_bytes(v.sig2_key)) { 0 } else { 1 }) + (if (no_bytes(v.kem2_key)) { 0 } else { 1 });
     F s0 = write_struct_begin(s, "PartyKeys", n)?;
     F s1 = write_named(s0, "party", v.party)?;
     F s2 = write_named(s1, "auth_key", v.auth_key)?;
     F s3 = write_named(s2, "hpke_key", v.hpke_key)?;
-    return write_struct_end(s3);
+    F s4 = write_named_if(s3, !no_bytes(v.sig2_key), "sig2_key", v.sig2_key)?;
+    F s5 = write_named_if(s4, !no_bytes(v.kem2_key), "kem2_key", v.kem2_key)?;
+    return write_struct_end(s5);
 }
 Encode(PartyKeys, F) = derive_party_keys_encode;
 /// Decodes a `PartyKeys` from the decoder `s`, with the input left over.
 @needs(Decoder(F))
 pub Result(Parsed(PartyKeys, F), SerialError) derive_party_keys_decode(F s) {
     F s0 = read_struct_begin(s, "PartyKeys", derive_party_keys_names())?;
-    return derive_party_keys_fields(s0, None, None, None);
+    return derive_party_keys_fields(s0, None, None, None, None, None);
 }
 @needs(Decoder(F))
-Result(Parsed(PartyKeys, F), SerialError) derive_party_keys_fields(F s, Option(List(Int)) f_party, Option(List(Int)) f_auth_key, Option(List(Int)) f_hpke_key) {
+Result(Parsed(PartyKeys, F), SerialError) derive_party_keys_fields(F s, Option(List(Int)) f_party, Option(List(Int)) f_auth_key, Option(List(Int)) f_hpke_key, Option(List(Int)) f_sig2_key, Option(List(Int)) f_kem2_key) {
     Parsed(FieldKey, F) k = read_field(s, derive_party_keys_names())?;
     FieldKey key = k.value;
     return match key {
-        KnownField(i) => derive_party_keys_field(k.rest, i, f_party, f_auth_key, f_hpke_key),
-        UnknownField(name) => derive_party_keys_fields(skip_unknown(k.rest, name, derive_party_keys_names(), false)?, f_party, f_auth_key, f_hpke_key),
-        EndOfFields => derive_party_keys_done(k.rest, f_party, f_auth_key, f_hpke_key)
+        KnownField(i) => derive_party_keys_field(k.rest, i, f_party, f_auth_key, f_hpke_key, f_sig2_key, f_kem2_key),
+        UnknownField(name) => derive_party_keys_fields(skip_unknown(k.rest, name, derive_party_keys_names(), false)?, f_party, f_auth_key, f_hpke_key, f_sig2_key, f_kem2_key),
+        EndOfFields => derive_party_keys_done(k.rest, f_party, f_auth_key, f_hpke_key, f_sig2_key, f_kem2_key)
     };
 }
 @needs(Decoder(F))
-Result(Parsed(PartyKeys, F), SerialError) derive_party_keys_field(F s, Int i, Option(List(Int)) f_party, Option(List(Int)) f_auth_key, Option(List(Int)) f_hpke_key) {
-    if (i == 0) { Parsed(Option(List(Int)), F) p = read_slot(s, f_party, "party")?; return derive_party_keys_fields(p.rest, p.value, f_auth_key, f_hpke_key); }
-    if (i == 1) { Parsed(Option(List(Int)), F) p = read_slot(s, f_auth_key, "auth_key")?; return derive_party_keys_fields(p.rest, f_party, p.value, f_hpke_key); }
-    Parsed(Option(List(Int)), F) p = read_slot(s, f_hpke_key, "hpke_key")?; return derive_party_keys_fields(p.rest, f_party, f_auth_key, p.value);
+Result(Parsed(PartyKeys, F), SerialError) derive_party_keys_field(F s, Int i, Option(List(Int)) f_party, Option(List(Int)) f_auth_key, Option(List(Int)) f_hpke_key, Option(List(Int)) f_sig2_key, Option(List(Int)) f_kem2_key) {
+    if (i == 0) { Parsed(Option(List(Int)), F) p = read_slot(s, f_party, "party")?; return derive_party_keys_fields(p.rest, p.value, f_auth_key, f_hpke_key, f_sig2_key, f_kem2_key); }
+    if (i == 1) { Parsed(Option(List(Int)), F) p = read_slot(s, f_auth_key, "auth_key")?; return derive_party_keys_fields(p.rest, f_party, p.value, f_hpke_key, f_sig2_key, f_kem2_key); }
+    if (i == 2) { Parsed(Option(List(Int)), F) p = read_slot(s, f_hpke_key, "hpke_key")?; return derive_party_keys_fields(p.rest, f_party, f_auth_key, p.value, f_sig2_key, f_kem2_key); }
+    if (i == 3) { Parsed(Option(List(Int)), F) p = read_slot(s, f_sig2_key, "sig2_key")?; return derive_party_keys_fields(p.rest, f_party, f_auth_key, f_hpke_key, p.value, f_kem2_key); }
+    Parsed(Option(List(Int)), F) p = read_slot(s, f_kem2_key, "kem2_key")?; return derive_party_keys_fields(p.rest, f_party, f_auth_key, f_hpke_key, f_sig2_key, p.value);
 }
-Result(Parsed(PartyKeys, F), SerialError) derive_party_keys_done(F s, Option(List(Int)) f_party, Option(List(Int)) f_auth_key, Option(List(Int)) f_hpke_key) {
+Result(Parsed(PartyKeys, F), SerialError) derive_party_keys_done(F s, Option(List(Int)) f_party, Option(List(Int)) f_auth_key, Option(List(Int)) f_hpke_key, Option(List(Int)) f_sig2_key, Option(List(Int)) f_kem2_key) {
     List(Int) d_party = require(f_party, "party")?;
     List(Int) d_auth_key = require(f_auth_key, "auth_key")?;
     List(Int) d_hpke_key = require(f_hpke_key, "hpke_key")?;
-    return parsed(PartyKeys {.party = d_party, .auth_key = d_auth_key, .hpke_key = d_hpke_key}, s);
+    List(Int) d_sig2_key_absent = [];
+    List(Int) d_sig2_key = or_default(f_sig2_key, d_sig2_key_absent);
+    List(Int) d_kem2_key_absent = [];
+    List(Int) d_kem2_key = or_default(f_kem2_key, d_kem2_key_absent);
+    return parsed(PartyKeys {.party = d_party, .auth_key = d_auth_key, .hpke_key = d_hpke_key, .sig2_key = d_sig2_key, .kem2_key = d_kem2_key}, s);
 }
 Decode(PartyKeys, F) = derive_party_keys_decode;
 
-// ── SignInvite (line 24)
+// ── SignInvite (line 29)
 /// The serialized field names of `SignInvite`, in declaration order.
 pub List(Str) derive_sign_invite_names() { return ["session_id", "message", "epoch", "requester", "kind", "sig", "signers"]; }
 /// Encodes a `SignInvite` through the encoder `s`.
@@ -146,7 +154,7 @@ Result(Parsed(SignInvite, F), SerialError) derive_sign_invite_done(F s, Option(L
 }
 Decode(SignInvite, F) = derive_sign_invite_decode;
 
-// ── SessionMsg (line 34)
+// ── SessionMsg (line 40)
 /// The serialized field names of `SessionMsg`, in declaration order.
 pub List(Str) derive_session_msg_names() { return ["session_id", "round", "msgs"]; }
 /// Encodes a `SessionMsg` through the encoder `s`.
@@ -190,7 +198,7 @@ Result(Parsed(SessionMsg, F), SerialError) derive_session_msg_done(F s, Option(L
 }
 Decode(SessionMsg, F) = derive_session_msg_decode;
 
-// ── WrappedBlob (line 39)
+// ── WrappedBlob (line 45)
 /// The serialized field names of `WrappedBlob`, in declaration order.
 pub List(Str) derive_wrapped_blob_names() { return ["enc", "ct"]; }
 /// Encodes a `WrappedBlob` through the encoder `s`.
@@ -231,7 +239,7 @@ Result(Parsed(WrappedBlob, F), SerialError) derive_wrapped_blob_done(F s, Option
 }
 Decode(WrappedBlob, F) = derive_wrapped_blob_decode;
 
-// ── ReshareInvite (line 47)
+// ── ReshareInvite (line 53)
 /// The serialized field names of `ReshareInvite`, in declaration order.
 pub List(Str) derive_reshare_invite_names() { return ["session_id", "log_id", "new_parties", "dealers", "receivers", "offline", "degree", "epoch", "requester", "sig"]; }
 /// Encodes a `ReshareInvite` through the encoder `s`.
@@ -296,7 +304,7 @@ Result(Parsed(ReshareInvite, F), SerialError) derive_reshare_invite_done(F s, Op
 }
 Decode(ReshareInvite, F) = derive_reshare_invite_decode;
 
-// ── EnrollSecrets (line 56)
+// ── EnrollSecrets (line 62)
 /// The serialized field names of `EnrollSecrets`, in declaration order.
 pub List(Str) derive_enroll_secrets_names() { return ["cc", "vault_key"]; }
 /// Encodes a `EnrollSecrets` through the encoder `s`.
@@ -337,7 +345,7 @@ Result(Parsed(EnrollSecrets, F), SerialError) derive_enroll_secrets_done(F s, Op
 }
 Decode(EnrollSecrets, F) = derive_enroll_secrets_decode;
 
-// ── KvDealMsg (line 63)
+// ── KvDealMsg (line 69)
 /// The serialized field names of `KvDealMsg`, in declaration order.
 pub List(Str) derive_kv_deal_msg_names() { return ["session_id", "dealer", "commits", "part"]; }
 /// Encodes a `KvDealMsg` through the encoder `s`.
@@ -384,7 +392,7 @@ Result(Parsed(KvDealMsg, F), SerialError) derive_kv_deal_msg_done(F s, Option(Li
 }
 Decode(KvDealMsg, F) = derive_kv_deal_msg_decode;
 
-// ── EvalRequest (line 71)
+// ── EvalRequest (line 77)
 /// The serialized field names of `EvalRequest`, in declaration order.
 pub List(Str) derive_eval_request_names() { return ["session_id", "log_id", "epoch", "purpose", "blinded", "event_seq", "requester", "sig"]; }
 /// Encodes a `EvalRequest` through the encoder `s`.
@@ -443,7 +451,7 @@ Result(Parsed(EvalRequest, F), SerialError) derive_eval_request_done(F s, Option
 }
 Decode(EvalRequest, F) = derive_eval_request_decode;
 
-// ── EvalAnswer (line 76)
+// ── EvalAnswer (line 82)
 /// The serialized field names of `EvalAnswer`, in declaration order.
 pub List(Str) derive_eval_answer_names() { return ["session_id", "elements", "proof"]; }
 /// Encodes a `EvalAnswer` through the encoder `s`.
@@ -487,7 +495,7 @@ Result(Parsed(EvalAnswer, F), SerialError) derive_eval_answer_done(F s, Option(L
 }
 Decode(EvalAnswer, F) = derive_eval_answer_decode;
 
-// ── EvalLogRequest (line 83)
+// ── EvalLogRequest (line 89)
 /// The serialized field names of `EvalLogRequest`, in declaration order.
 pub List(Str) derive_eval_log_request_names() { return ["session_id", "log_id", "epoch", "requester", "sig"]; }
 /// Encodes a `EvalLogRequest` through the encoder `s`.
@@ -537,7 +545,7 @@ Result(Parsed(EvalLogRequest, F), SerialError) derive_eval_log_request_done(F s,
 }
 Decode(EvalLogRequest, F) = derive_eval_log_request_decode;
 
-// ── EvalLogEntry (line 86)
+// ── EvalLogEntry (line 92)
 /// The serialized field names of `EvalLogEntry`, in declaration order.
 pub List(Str) derive_eval_log_entry_names() { return ["time", "device", "count"]; }
 /// Encodes a `EvalLogEntry` through the encoder `s`.
@@ -581,7 +589,7 @@ Result(Parsed(EvalLogEntry, F), SerialError) derive_eval_log_entry_done(F s, Opt
 }
 Decode(EvalLogEntry, F) = derive_eval_log_entry_decode;
 
-// ── EvalLogAnswer (line 89)
+// ── EvalLogAnswer (line 95)
 /// The serialized field names of `EvalLogAnswer`, in declaration order.
 pub List(Str) derive_eval_log_answer_names() { return ["session_id", "now", "limit", "entries"]; }
 /// Encodes a `EvalLogAnswer` through the encoder `s`.
@@ -628,7 +636,7 @@ Result(Parsed(EvalLogAnswer, F), SerialError) derive_eval_log_answer_done(F s, O
 }
 Decode(EvalLogAnswer, F) = derive_eval_log_answer_decode;
 
-// ── Beacon (line 99)
+// ── Beacon (line 105)
 /// The serialized field names of `Beacon`, in declaration order.
 pub List(Str) derive_beacon_names() { return ["session_id", "log_id", "epoch", "time", "location", "requester", "sig"]; }
 /// Encodes a `Beacon` through the encoder `s`.
@@ -684,7 +692,7 @@ Result(Parsed(Beacon, F), SerialError) derive_beacon_done(F s, Option(List(Int))
 }
 Decode(Beacon, F) = derive_beacon_decode;
 
-// ── AlertContact (line 103)
+// ── AlertContact (line 109)
 /// The serialized field names of `AlertContact`, in declaration order.
 pub List(Str) derive_alert_contact_names() { return ["name", "ntfy", "email", "phone", "household", "threnody"]; }
 /// Encodes a `AlertContact` through the encoder `s`.
@@ -737,7 +745,7 @@ Result(Parsed(AlertContact, F), SerialError) derive_alert_contact_done(F s, Opti
 }
 Decode(AlertContact, F) = derive_alert_contact_decode;
 
-// ── AlertConfig (line 108)
+// ── AlertConfig (line 114)
 /// The serialized field names of `AlertConfig`, in declaration order.
 pub List(Str) derive_alert_config_names() { return ["session_id", "log_id", "epoch", "set", "person", "contacts", "requester", "sig"]; }
 /// Encodes a `AlertConfig` through the encoder `s`.
@@ -796,7 +804,7 @@ Result(Parsed(AlertConfig, F), SerialError) derive_alert_config_done(F s, Option
 }
 Decode(AlertConfig, F) = derive_alert_config_decode;
 
-// ── AlertState (line 113)
+// ── AlertState (line 119)
 /// The serialized field names of `AlertState`, in declaration order.
 pub List(Str) derive_alert_state_names() { return ["session_id", "person", "contacts", "topics", "duress", "started_at", "party"]; }
 /// Encodes a `AlertState` through the encoder `s`.
@@ -852,7 +860,7 @@ Result(Parsed(AlertState, F), SerialError) derive_alert_state_done(F s, Option(L
 }
 Decode(AlertState, F) = derive_alert_state_decode;
 
-// ── EndDuressReq (line 118)
+// ── EndDuressReq (line 124)
 /// The serialized field names of `EndDuressReq`, in declaration order.
 pub List(Str) derive_end_duress_req_names() { return ["log_id", "started_at", "signers", "sigs"]; }
 /// Encodes a `EndDuressReq` through the encoder `s`.
@@ -899,7 +907,7 @@ Result(Parsed(EndDuressReq, F), SerialError) derive_end_duress_req_done(F s, Opt
 }
 Decode(EndDuressReq, F) = derive_end_duress_req_decode;
 
-// ── AppGrantRequest (line 124)
+// ── AppGrantRequest (line 130)
 /// The serialized field names of `AppGrantRequest`, in declaration order.
 pub List(Str) derive_app_grant_request_names() { return ["session_id", "log_id", "epoch", "purpose", "digest", "requester", "sig"]; }
 /// Encodes a `AppGrantRequest` through the encoder `s`.
@@ -955,7 +963,7 @@ Result(Parsed(AppGrantRequest, F), SerialError) derive_app_grant_request_done(F 
 }
 Decode(AppGrantRequest, F) = derive_app_grant_request_decode;
 
-// ── AppGrantAnswer (line 130)
+// ── AppGrantAnswer (line 136)
 /// The serialized field names of `AppGrantAnswer`, in declaration order.
 pub List(Str) derive_app_grant_answer_names() { return ["session_id", "restricted", "time", "sig", "sig2"]; }
 /// Encodes a `AppGrantAnswer` through the encoder `s`.
@@ -1005,9 +1013,9 @@ Result(Parsed(AppGrantAnswer, F), SerialError) derive_app_grant_answer_done(F s,
 }
 Decode(AppGrantAnswer, F) = derive_app_grant_answer_decode;
 
-// ── Packet (line 133)
+// ── Packet (line 139)
 /// The serialized variant names of `Packet`, in declaration order.
-pub List(Str) derive_packet_variants() { return ["WKeygen", "WSign", "WSession", "WRefused", "WKitHalf", "WSignEvent", "WEventSig", "WReshare", "WEnrollSecrets", "WKitKey", "WKitRelease", "WDuressKey", "WKvDeal", "WKvHalf", "WEval", "WEvalAnswer", "WEvalLog", "WEvalLogAnswer", "WBeacon", "WAlertConfig", "WAlertState", "WEndDuress", "WAlertKey", "WAppGrant", "WAppGranted"]; }
+pub List(Str) derive_packet_variants() { return ["WKeygen", "WSign", "WSession", "WRefused", "WKitHalf", "WSignEvent", "WEventSig", "WReshare", "WEnrollSecrets", "WKitKey", "WKitRelease", "WDuressKey", "WKvDeal", "WKvHalf", "WEval", "WEvalAnswer", "WEvalLog", "WEvalLogAnswer", "WBeacon", "WAlertConfig", "WAlertState", "WEndDuress", "WAlertKey", "WAppGrant", "WAppGranted", "WMigrateAsk", "WMigrateKeys"]; }
 /// Encodes a `Packet` through the encoder `s`.
 @needs(Encoder(F))
 pub Result(F, SerialError) derive_packet_encode(Packet v, F s) {
@@ -1036,7 +1044,9 @@ pub Result(F, SerialError) derive_packet_encode(Packet v, F s) {
         WEndDuress(x) => write_newtype_variant(s, "Packet", 21, "WEndDuress", x),
         WAlertKey(x) => write_newtype_variant(s, "Packet", 22, "WAlertKey", x),
         WAppGrant(x) => write_newtype_variant(s, "Packet", 23, "WAppGrant", x),
-        WAppGranted(x) => write_newtype_variant(s, "Packet", 24, "WAppGranted", x)
+        WAppGranted(x) => write_newtype_variant(s, "Packet", 24, "WAppGranted", x),
+        WMigrateAsk(x) => write_newtype_variant(s, "Packet", 25, "WMigrateAsk", x),
+        WMigrateKeys(x) => write_newtype_variant(s, "Packet", 26, "WMigrateKeys", x)
     };
 }
 Encode(Packet, F) = derive_packet_encode;
@@ -1070,11 +1080,13 @@ pub Result(Parsed(Packet, F), SerialError) derive_packet_decode(F s) {
     if (i == 22) { Parsed(List(Int), F) p22 = read_newtype_payload(t.rest, "WAlertKey")?; Packet u22 = WAlertKey(p22.value); return parsed(u22, p22.rest); }
     if (i == 23) { Parsed(AppGrantRequest, F) p23 = read_newtype_payload(t.rest, "WAppGrant")?; Packet u23 = WAppGrant(p23.value); return parsed(u23, p23.rest); }
     if (i == 24) { Parsed(AppGrantAnswer, F) p24 = read_newtype_payload(t.rest, "WAppGranted")?; Packet u24 = WAppGranted(p24.value); return parsed(u24, p24.rest); }
+    if (i == 25) { Parsed(List(Int), F) p25 = read_newtype_payload(t.rest, "WMigrateAsk")?; Packet u25 = WMigrateAsk(p25.value); return parsed(u25, p25.rest); }
+    if (i == 26) { Parsed(PartyKeys, F) p26 = read_newtype_payload(t.rest, "WMigrateKeys")?; Packet u26 = WMigrateKeys(p26.value); return parsed(u26, p26.rest); }
     return Err(custom_error(f"variant index {i} out of range"));
 }
 Decode(Packet, F) = derive_packet_decode;
 
-// ── Envelope (line 163)
+// ── Envelope (line 171)
 /// The serialized field names of `Envelope`, in declaration order.
 pub List(Str) derive_envelope_names() { return ["from", "to", "enc", "ct"]; }
 /// Encodes a `Envelope` through the encoder `s`.

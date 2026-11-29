@@ -941,6 +941,19 @@ List(PendingInfo) pending_infos(List(Pending) ps, Int i, ListBuf(PendingInfo) ac
     return pending_infos(ps, i + 1, acc.push(PendingInfo {.seq = ps[i].seq, .tag = body_tag(ps[i].body), .ready_at = ps[i].ready_at}));
 }
 
+// What a party checks before it signs a migrate (SPEC 6.3.6): the payload
+// is the migrate of `vh`'s log at its next sequence, from suite 1, and binds
+// exactly `lk` and `kk` for `party`.
+pub Bool migrate_binds(EventPayload p, VerifiedHead vh, List(Int) party, List(Int) lk, List(Int) kk) {
+    EventBody b = p.body;
+    Bool at_head = p.sequence == vh.head.sequence + 1 && opt_bytes_is(p.predecessor_digest, vh.head.digest) && opt_bytes_is(p.log_id, vh.head.log_id)
+                   && p.suite == 1 && vh.suite < 2;
+    return at_head && match b {
+        MigrateBody(s, pb, _) => s == 2 && match binding_of(pb, party, 0) { None => false, Some(x) => bytes_eq(x.lk, lk) && bytes_eq(x.kk, kk) },
+        _ => false
+    };
+}
+
 // The witness time of a log's last event, by the verifier's rules; 0 when
 // the log does not verify.
 pub Int il_last_time(List(Int) l, List(SignedEvent) events) {
