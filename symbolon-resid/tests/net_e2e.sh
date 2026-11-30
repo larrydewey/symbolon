@@ -4,7 +4,8 @@
 # them, and stops them.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-RC="${RESIDC:-$HOME/git/larry/resid/build/boot/residc}"
+# The installed Resid, as tests/run.sh uses; RESIDC overrides.
+RC="${RESIDC:-$(command -v residc || echo "$HOME/.resid/bin/residc")}"
 BIN="${BIN:-target/symbolon}"
 [ -x "$BIN" ] || { tools/depmap.sh > /dev/null; "$RC" src/main.resid -o "$BIN" --profile debug --verify-lib-dev -depmap target/deps.map > /dev/null; }
 W="$(mktemp -d)"

@@ -22,6 +22,8 @@ BIN="${BIN:-$PWD/target/symbolon}"
 # The witnesses outside the box listen on this machine's own address (not
 # loopback, which `home init` takes for the box itself).
 XIP=$(hostname -I 2>/dev/null | awk '{print $1}')
+# Arch's hostname has no -I: fall back to the address of the default route.
+[ -n "$XIP" ] || XIP=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 [ -n "$XIP" ] || { echo "SKIP home_e2e: no address but loopback"; exit 0; }
 W="$(mktemp -d)"
 cleanup() { pkill -f -- "$W/" 2>/dev/null; [ -n "${RUN:-}" ] && rm -rf "$RUN"; [ -n "${KEEP:-}" ] && echo "kept $W" || rm -rf "$W"; }
