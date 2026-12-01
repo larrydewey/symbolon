@@ -28,9 +28,12 @@ Party dev_party(Int n) {
     return Party {.id = id32(n), .kind = party_kind_device(), .auth_key = pubk(n), .hpke_key = pubk(n), .label = "d", .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
 }
 
+// Witness URLs in the one canonical spelling (core/log.resid
+// witness_url_ok): from the release cutover on, an E0 naming any other is
+// refused, and the witness checks with its own clock.
 Policy policy_with(List(Int) wpub) {
     return Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
-                   .witnesses = [WitnessRef {.url = "w1", .key = wpub, .key2 = []}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3", .key = pubk(11), .key2 = []}],
+                   .witnesses = [WitnessRef {.url = "w1:443", .key = wpub, .key2 = []}, WitnessRef {.url = "w2:443", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3:443", .key = pubk(11), .key2 = []}],
                    .duress_window_sec = 3600, .sequencer = [], .cosigner_policy = NoCosignerPolicy};
 }
 
@@ -255,7 +258,7 @@ WitnessRef relay_ref() { return WitnessRef {.url = "relay:1", .key = pubk(30), .
 EventPayload e0_seq() {
     Quorum q = Quorum {.parties = [dev_party(2), dev_party(3)], .t = 2, .root_pubkey = pubk(9), .epoch = 0, .transcript_digest = id32(99), .kv_commits = []};
     Policy p = Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
-                       .witnesses = [WitnessRef {.url = "w1", .key = pubk(7), .key2 = []}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3", .key = pubk(11), .key2 = []}],
+                       .witnesses = [WitnessRef {.url = "w1:443", .key = pubk(7), .key2 = []}, WitnessRef {.url = "w2:443", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3:443", .key = pubk(11), .key2 = []}],
                        .duress_window_sec = 3600, .sequencer = [relay_ref()], .cosigner_policy = NoCosignerPolicy};
     return EventPayload {.log_id = None, .sequence = 0, .predecessor_digest = None, .suite = 1, .body = InceptionBody(q, p),
                          .next_recovery_key_digests = [sha256_bytes(pubk(20))], .advisory_time = 0};
@@ -366,7 +369,7 @@ test "a key holder cannot split a sequenced log's next sequence among the witnes
 
 Policy policy_seq(List(WitnessRef) sq) {
     return Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0,
-                   .witnesses = [WitnessRef {.url = "w1", .key = pubk(7), .key2 = []}, WitnessRef {.url = "w2", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3", .key = pubk(11), .key2 = []}],
+                   .witnesses = [WitnessRef {.url = "w1:443", .key = pubk(7), .key2 = []}, WitnessRef {.url = "w2:443", .key = pubk(8), .key2 = []}, WitnessRef {.url = "w3:443", .key = pubk(11), .key2 = []}],
                    .duress_window_sec = 3600, .sequencer = sq, .cosigner_policy = NoCosignerPolicy};
 }
 
