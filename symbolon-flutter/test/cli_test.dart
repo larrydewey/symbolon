@@ -147,6 +147,15 @@ void main() {
     expect(bad.problem, 'wrong PIN');
   });
 
+  test("the problem is the agent's error line, not a reminder printed after it; a signal is named", () {
+    const reminder = 'Finish the security update: run `symbolon device security-update /d` (it asks for the PIN, then the duress PIN).';
+    expect(const CliResult(1, '', 'device: this device has a duress PIN: give it second\n$reminder\n').problem, 'this device has a duress PIN: give it second');
+    expect(const CliResult(1, '', 'cosigner: refused\n').problem, 'refused');
+    expect(const CliResult(1, '', 'something odd\n').problem, 'something odd');
+    expect(const CliResult(-11, '', '$reminder\n').problem, 'the agent stopped (signal 11)');
+    expect(const CliResult(3, '', '').problem, 'failed (exit 3)');
+  });
+
   test('optional flags are passed only when set', () async {
     await cli.deviceNew('/d', 'relay.example', 443, '2468', '', unprotected: true, ca: '/etc/ca.pem');
     await cli.deviceNew('/e', 'relay.example', 443, '2468', '');

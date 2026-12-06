@@ -496,7 +496,9 @@ Int org_command(Int n) {
 Int main() {
     _ = settle();
     Int rc = main_cmd();
-    _ = remind();
+    // The reminders follow a command that succeeded only: a failed one's
+    // own error stays its last line, which is what the app shows.
+    _ = rc == 0 && remind();
     return rc;
 }
 

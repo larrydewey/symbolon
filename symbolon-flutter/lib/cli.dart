@@ -51,15 +51,20 @@ class CliResult {
   }
 
   /// What went wrong, for a message to the user: the agent's last error
-  /// line without its "device: " prefix.
+  /// line without its "device: " prefix. Reminders the agent prints after a
+  /// command (the security update is due, say) come after that line, so the
+  /// last line with a prefix is taken, not the last line. A run killed by a
+  /// signal (a negative exit code) says so.
   String get problem {
-    final ls = err.split('\n').where((l) => l.trim().isNotEmpty).toList();
-    if (ls.isEmpty) return code == 124 ? 'timed out' : 'failed (exit $code)';
-    final last = ls.last.trim();
-    for (final p in ['device: ', 'cosigner: ', 'relay: ', 'witness: ']) {
-      if (last.startsWith(p)) return last.substring(p.length);
+    final ls = err.split('\n').map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
+    for (final l in ls.reversed) {
+      for (final p in ['device: ', 'cosigner: ', 'relay: ', 'witness: ']) {
+        if (l.startsWith(p)) return l.substring(p.length);
+      }
     }
-    return last;
+    if (code < 0) return 'the agent stopped (signal ${-code})';
+    if (ls.isEmpty) return code == 124 ? 'timed out' : 'failed (exit $code)';
+    return ls.last;
   }
 }
 
