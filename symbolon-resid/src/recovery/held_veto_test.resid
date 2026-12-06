@@ -63,7 +63,7 @@ SignedEvent bare(SignedEvent e) { return SignedEvent {.payload = e.payload, .enc
 
 VerifiedHead head_at(List(Int) l, List(SignedEvent) es, Int now) {
     Result(VerifiedHead, SymbolonError) rv = il_verify(l, es, now, lambda(x) { false });
-    return match rv { Ok(x) => x, Err(_) => VerifiedHead {.head = LogHead {.log_id = [], .sequence = 0, .digest = [], .quorum = e0q(), .policy = e0pol()}, .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = []} };
+    return match rv { Ok(x) => x, Err(_) => VerifiedHead {.head = LogHead {.log_id = [], .sequence = 0, .digest = [], .quorum = e0q(), .policy = e0pol()}, .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = [], .applied = [] } };
 }
 
 RecoverBodyInner kit_rb() {

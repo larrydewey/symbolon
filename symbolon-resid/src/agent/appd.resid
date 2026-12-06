@@ -52,7 +52,7 @@ Unlocked no_unlock() {
 VerifiedHead no_head() {
     return VerifiedHead {.head = LogHead {.log_id = [], .sequence = 0, .digest = [], .quorum = Quorum {.parties = [], .t = 0, .root_pubkey = [], .epoch = 0, .transcript_digest = [], .kv_commits = []},
                                           .policy = policy_of_e0([])},
-                         .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = []};
+                         .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = [], .applied = [] };
 }
 
 AppD with_head(AppD d, Bool have, VerifiedHead vh, Int at, Int tried, Int poll, List(Sub) subs) {

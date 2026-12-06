@@ -4240,7 +4240,7 @@ pending-info = {
 recovery-event = {
   1 => uint,                                 ; sequence of the delayed event
   2 => uint,                                 ; its body tag
-  3 => "pending" / "vetoed" / "effective",
+  3 => "pending" / "vetoed" / "effective" / "ended",
   4 => uint,                                 ; witness time at which it takes effect
   5 => bool,                                 ; contested
 }
@@ -4269,7 +4269,12 @@ recovery-event = {
   re-share, or a recovery taking effect), and a `recovery` event
   (`recovery-event`) whenever a `recover` or delayed authority event
   appears, is vetoed, or takes effect, each from a verified head only; one
-  filed and vetoed between two checks is reported pending, then vetoed.
+  filed and vetoed between two checks is reported pending, then vetoed,
+  and one filed and taken effect between two checks (a confirm right after
+  it) pending, then effective. The verified head keeps each delayed event
+  that took effect, as it was pending, for this. An event a recovery ended
+  when it took effect (Section 13.4) is reported `ended`: it never took
+  effect.
   On subscribing, each event pending at the head is reported pending. The
   agent never forwards what the sync service claims.
 - **`duress_state`** says whether the current unlock is the duress profile

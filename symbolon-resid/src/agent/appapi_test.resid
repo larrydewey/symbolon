@@ -19,7 +19,13 @@ VerifiedHead head(UInt(64) seq, UInt(32) epoch, List(PendingInfo) pend, List(Pen
     Policy p = Policy {.device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0, .witnesses = [], .duress_window_sec = 600,
                        .sequencer = [], .cosigner_policy = NoCosignerPolicy};
     return VerifiedHead {.head = LogHead {.log_id = sha256_bytes([1]), .sequence = seq, .digest = sha256_bytes([(Int)seq]), .quorum = q, .policy = p},
-                         .witness_cosigs = [], .pending = [], .suite = if (pq) { 2 } else { 1 }, .time = 5000 + (Int)seq, .pending_info = pend, .vetoes = vetoes, .vetoed = vetoed};
+                         .witness_cosigs = [], .pending = [], .suite = if (pq) { 2 } else { 1 }, .time = 5000 + (Int)seq, .pending_info = pend, .vetoes = vetoes, .vetoed = vetoed, .applied = []};
+}
+
+// `h` with `ap` as the delayed events that took effect.
+VerifiedHead applied(VerifiedHead h, List(PendingInfo) ap) {
+    return VerifiedHead {.head = h.head, .witness_cosigs = h.witness_cosigs, .pending = h.pending, .suite = h.suite, .time = h.time,
+                         .pending_info = h.pending_info, .vetoes = h.vetoes, .vetoed = h.vetoed, .applied = ap};
 }
 
 PendingInfo pi(UInt(64) seq, Int tag, Int at) { return PendingInfo {.seq = seq, .tag = tag, .ready_at = at}; }
@@ -125,7 +131,7 @@ test "recovery events: a recovery appears, is vetoed, is filed again and takes e
     VerifiedHead h4 = head(8, 1, [pi(8, 6, 400000)], [pi(4, 6, 90000), pi(6, 6, 200000)], 2, true);
     expect(states(recovery_events(h3, h4), 0, "")).toEqual("8:6:pending! 6:6:vetoed!");
     // It takes effect: gone without a veto, and the epoch moves.
-    VerifiedHead h5 = head(8, 2, [], [pi(4, 6, 90000), pi(6, 6, 200000)], 2, true);
+    VerifiedHead h5 = applied(head(8, 2, [], [pi(4, 6, 90000), pi(6, 6, 200000)], 2, true), [pi(8, 6, 400000)]);
     expect(states(recovery_events(h4, h5), 0, "")).toEqual("8:6:effective!");
     expect(epoch_changed(h4, h5)).toBeTrue();
     expect(epoch_changed(h3, h4)).toBeFalse();
@@ -133,6 +139,26 @@ test "recovery events: a recovery appears, is vetoed, is filed again and takes e
     // Filed and vetoed between two checks: reported pending, then vetoed.
     VerifiedHead h6 = head(10, 2, [], [pi(4, 6, 90000), pi(6, 6, 200000), pi(9, 6, 500000)], 3, true);
     expect(states(recovery_events(h5, h6), 0, "")).toEqual("9:6:pending! 9:6:vetoed!");
+    // An authority event filed and confirmed between two checks: reported
+    // pending, then effective.
+    List(PendingInfo) vs = [pi(4, 6, 90000), pi(6, 6, 200000), pi(9, 6, 500000)];
+    VerifiedHead h7 = applied(head(12, 2, [], vs, 3, true), [pi(8, 6, 400000), pi(11, 5, 600000)]);
+    expect(states(recovery_events(h6, h7), 0, "")).toEqual("11:5:pending! 11:5:effective!");
+    expect(head_moved(h6, h7)).toBeTrue();
+    // One seen pending and then applied is reported effective once.
+    VerifiedHead h8 = head(13, 2, [pi(13, 4, 700000)], vs, 3, true);
+    List(PendingInfo) ap7 = [pi(8, 6, 400000), pi(11, 5, 600000)];
+    expect(states(recovery_events(h7, applied(h8, ap7)), 0, "")).toEqual("13:4:pending!");
+    VerifiedHead h9 = applied(head(14, 2, [], vs, 3, true), ap7.concat([pi(13, 4, 700000)]));
+    expect(states(recovery_events(applied(h8, ap7), h9), 0, "")).toEqual("13:4:effective!");
+    // A head that kept no record of what took effect before it (an older
+    // build) reports nothing at or before its own sequence.
+    expect(states(recovery_events(h8, h9), 0, "")).toEqual("13:4:effective!");
+    // A recovery taking effect ends the other pending event: it is ended,
+    // not effective (SPEC 13.4).
+    VerifiedHead h10 = head(16, 2, [pi(15, 5, 800000), pi(16, 6, 900000)], vs, 3, true);
+    VerifiedHead h11 = applied(head(16, 3, [], vs, 3, true), ap7.concat([pi(13, 4, 700000), pi(16, 6, 900000)]));
+    expect(states(recovery_events(h10, h11), 0, "")).toEqual("15:5:ended! 16:6:effective!");
 }
 
 @requires(declassify)

@@ -505,14 +505,14 @@ printf '\n' | run 600 "$BIN" device recover "$W/dev3" "$PLAIN" "$LOG" > "$W/reco
 # A protected kit with the wrong passphrase: refused before anything is sent.
 printf 'lantern orchard pebbles\n\n' | run 600 "$BIN" device recover "$W/dev3" "$KIT" "$LOG" > "$W/recover-bad.log" 2>&1 && fail "recovered with a wrong passphrase"
 grep -q 'wrong passphrase' "$W/recover-bad.log" || fail "recover (wrong passphrase): $(cat "$W/recover-bad.log")"
-run 120 "$BIN" device status "$W/dev" | grep -q 'pending 0' || fail "a refused recovery left a pending event"
+run 120 "$BIN" device status "$W/dev" > "$W/st-refused.log" 2>&1; grep -q 'pending 0' "$W/st-refused.log" || fail "a refused recovery left a pending event: $(cat "$W/st-refused.log")"
 # Kit recovery (SPEC 13.2, 13.4) up to the delay: a new device reveals the
 # kit; the cosigner refuses to release its half before the delay; a device
 # vetoes; the release is still refused.
 printf '%s\n\n' "$KP" | run 600 "$BIN" device recover "$W/dev3" "$KIT" "$LOG" > "$W/recover.log" 2>&1 || fail "recover: $(cat "$W/recover.log")"
 grep -q 'recovery pending: 1' "$W/recover.log" || fail "recover: $(cat "$W/recover.log")"
 grep -q 'NEW RECOVERY KIT' "$W/recover.log" || fail "no new kit"
-run 120 "$BIN" device status "$W/dev" | grep -q 'pending 1' || fail "status does not show the pending recovery"
+run 120 "$BIN" device status "$W/dev" > "$W/st-recover.log" 2>&1; grep -q 'pending 1' "$W/st-recover.log" || fail "status does not show the pending recovery: $(cat "$W/st-recover.log")"
 printf '33333333\n' | run 300 "$BIN" device recover-release "$W/dev3" > "$W/rel1.log" 2>&1 && fail "the kit half was released before the delay"
 # Since S-5 (the cosigner's peers come only from the quorum) the cosigner
 # does not answer a party whose recovery is pending: the release fails
@@ -527,6 +527,10 @@ wait $SUBP || fail "the subscription: $(cat "$W/asub.log")"
 grep -q "^event epoch.5 2$" "$W/asub.log" && grep -q "^event epoch.8 \[4\]$" "$W/asub.log" || fail "no epoch event: $(cat "$W/asub.log")"
 grep -q "^event recovery.3 pending$" "$W/asub.log" && grep -q "^event recovery.3 vetoed$" "$W/asub.log" && grep -q "^event recovery.2 6$" "$W/asub.log" \
   || fail "no recovery events: $(cat "$W/asub.log")"
+# The kit replacement, filed and confirmed within a second (between two of
+# the agent's checks): reported pending, then effective.
+grep -q "^event recovery.2 5$" "$W/asub.log" && grep -q "^event recovery.3 effective$" "$W/asub.log" \
+  || fail "no event for the confirmed kit replacement: $(cat "$W/asub.log")"
 echo "app socket: a subscriber followed the enrollment's epoch 2, the kit replacement (pending, then in force) and the recovery, pending then vetoed"
 # The recovery again, past the delay: the witnesses restart with clocks
 # moved forward (the witness majority is trusted for time); the recovered

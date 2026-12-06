@@ -239,9 +239,10 @@ pub Bool epoch_changed(VerifiedHead old, VerifiedHead new) {
 }
 
 // Whether anything an application follows changed: the head, the pending
-// set or the vetoes.
+// set, the vetoes or the delayed events that took effect.
 pub Bool head_moved(VerifiedHead old, VerifiedHead new) {
-    return !bytes_eq(old.head.digest, new.head.digest) || old.pending_info.len() != new.pending_info.len() || old.vetoed.len() != new.vetoed.len();
+    return !bytes_eq(old.head.digest, new.head.digest) || old.pending_info.len() != new.pending_info.len() || old.vetoed.len() != new.vetoed.len()
+        || old.applied.len() != new.applied.len();
 }
 
 pub type RecEvent = { UInt(64) seq; Int tag; Str state; Int ready_at; Bool contested; };
@@ -262,12 +263,15 @@ List(RecEvent) appeared(List(PendingInfo) news, List(PendingInfo) olds, Bool con
     return appeared(news, olds, contested, i + 1, if (known_at(olds, p.seq)) { acc } else { acc.push(rec(p, "pending", contested)) });
 }
 
-// Delayed events that took effect: pending before, not now, and not vetoed.
+// Delayed events pending before and not now: each that took effect is
+// effective; one that left without a veto and without taking effect was
+// ended by a recovery taking effect (SPEC 13.4) and is ended.
 List(RecEvent) effective(List(PendingInfo) olds, VerifiedHead new, Bool contested, Int i, ListBuf(RecEvent) acc) {
     if (i >= olds.len()) { return acc.finish(); }
     PendingInfo p = olds[i];
-    Bool took = !known_at(new.pending_info, p.seq) && !known_at(new.vetoed, p.seq);
-    return effective(olds, new, contested, i + 1, if (took) { acc.push(rec(p, "effective", contested)) } else { acc });
+    Bool left = !known_at(new.pending_info, p.seq) && !known_at(new.vetoed, p.seq);
+    Str state = if (known_at(new.applied, p.seq)) { "effective" } else { "ended" };
+    return effective(olds, new, contested, i + 1, if (left) { acc.push(rec(p, state, contested)) } else { acc });
 }
 
 // Vetoes since `old`. One filed and vetoed between two checks was never
@@ -281,6 +285,18 @@ List(RecEvent) vetoed_since(List(PendingInfo) vs, VerifiedHead old, Bool contest
     return vetoed_since(vs, old, contested, i + 1, a2.push(rec(p, "vetoed", contested)));
 }
 
+// Delayed events filed and taken effect between two checks (a confirm
+// right after the event, cli_e2e's kit replacement), so never seen pending:
+// reported pending, then effective, as a veto between two checks is. Only
+// events filed after `old`'s head count, so a head that kept no record of
+// what took effect before it reports nothing old.
+List(RecEvent) applied_since(List(PendingInfo) ap, VerifiedHead old, Bool contested, Int i, ListBuf(RecEvent) acc) {
+    if (i >= ap.len()) { return acc.finish(); }
+    PendingInfo p = ap[i];
+    Bool unseen = p.seq > old.head.sequence && !known_at(old.applied, p.seq) && !known_at(old.pending_info, p.seq);
+    return applied_since(ap, old, contested, i + 1, if (unseen) { acc.push(rec(p, "pending", contested)).push(rec(p, "effective", contested)) } else { acc });
+}
+
 // What happened to delayed events between two verified heads of one log:
 // each that appeared is pending; each a veto cancelled is vetoed; each that
 // left otherwise took effect.
@@ -288,7 +304,8 @@ pub List(RecEvent) recovery_events(VerifiedHead old, VerifiedHead new) {
     Bool contested = new.vetoes >= 2;
     return appeared(new.pending_info, old.pending_info, contested, 0, ListBuf())
         .concat(vetoed_since(new.vetoed, old, contested, 0, ListBuf()))
-        .concat(effective(old.pending_info, new, contested, 0, ListBuf()));
+        .concat(effective(old.pending_info, new, contested, 0, ListBuf()))
+        .concat(applied_since(new.applied, old, contested, 0, ListBuf()));
 }
 
 // The events of a log first seen: every pending one.

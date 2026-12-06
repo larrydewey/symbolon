@@ -25,7 +25,7 @@ LogHead head_at(UInt(64) seq, List(Int) dig) {
     return LogHead { .log_id = [135, 71, 155, 199, 225, 162, 132, 38, 86, 76, 73, 242, 72, 218, 232, 92, 88, 235, 68, 182, 199, 249, 102, 246, 172, 6, 255, 190, 96, 69, 247, 157], .sequence = seq, .digest = dig, .quorum = q, .policy = p };
 }
 
-VerifiedHead vh(UInt(64) seq, List(Int) dig) { return VerifiedHead { .head = head_at(seq, dig), .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = [] }; }
+VerifiedHead vh(UInt(64) seq, List(Int) dig) { return VerifiedHead { .head = head_at(seq, dig), .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = [], .applied = [] }; }
 
 CosignerState fresh() {
     return cosigner_new(vh(9, [82, 106, 48, 236, 254, 177, 68, 36, 148, 86, 33, 50, 9, 26, 178, 92, 121, 37, 189, 211, 212, 152, 26, 152, 204, 50, 33, 49, 206, 83, 150, 82]), [DuressKey { .party = [17, 227, 196, 101, 122, 109, 164, 176, 152, 188, 57, 110, 33, 127, 245, 255, 231, 142, 92, 213, 17, 34, 247, 78, 152, 242, 2, 0, 141, 194, 139, 145], .subkey = [4, 57, 55, 81, 81, 219, 165, 186, 135, 156, 28, 217, 135, 74, 96, 182, 226, 83, 79, 125, 44, 190, 195, 204, 101, 233, 93, 39, 3, 83, 138, 52, 77, 148, 173, 5, 243, 233, 105, 21, 84, 131, 53, 192, 180, 213, 187, 70, 183, 162, 11, 189, 237, 78, 15, 6, 193, 138, 205, 144, 19, 46, 105, 81, 6] }]);
@@ -209,7 +209,7 @@ CosignerState fresh_grants() {
         .device_sigs_for_authority = 2, .recovery_delay_sec = 86400, .guardians = [], .guardian_threshold = 0, .witnesses = [], .duress_window_sec = 600,
         .sequencer = [], .cosigner_policy = CosignerLimits(Limits { .sign = 3, .eval = 60, .purposes = [PurposeLimit { .purpose = "hythe sealed", .per_hour = 0 }, PurposeLimit { .purpose = "hythe unlock", .per_hour = 2 }] }) };
     LogHead h2 = LogHead { .log_id = h.log_id, .sequence = h.sequence, .digest = h.digest, .quorum = h.quorum, .policy = p };
-    return cosigner_new(VerifiedHead { .head = h2, .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = [] },
+    return cosigner_new(VerifiedHead { .head = h2, .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = [], .applied = [] },
                         [DuressKey { .party = [17, 227, 196, 101, 122, 109, 164, 176, 152, 188, 57, 110, 33, 127, 245, 255, 231, 142, 92, 213, 17, 34, 247, 78, 152, 242, 2, 0, 141, 194, 139, 145], .subkey = [4, 57, 55, 81, 81, 219, 165, 186, 135, 156, 28, 217, 135, 74, 96, 182, 226, 83, 79, 125, 44, 190, 195, 204, 101, 233, 93, 39, 3, 83, 138, 52, 77, 148, 173, 5, 243, 233, 105, 21, 84, 131, 53, 192, 180, 213, 187, 70, 183, 162, 11, 189, 237, 78, 15, 6, 193, 138, 205, 144, 19, 46, 105, 81, 6] }]);
 }
 

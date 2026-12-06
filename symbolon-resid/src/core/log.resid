@@ -91,6 +91,7 @@ pub type LogState = {
     List(Slot) slots;
     UInt(8) suite;                       // 1, or 2 from a migrate on (SPEC 6.3.6)
     List(PendingInfo) vetoed;            // the delayed events vetoes cancelled
+    List(PendingInfo) applied;           // the delayed events that took effect (SPEC 22.4)
     Bool timed;                          // an event's time was signed: every later one's must be (B-01)
     Bool time_signed;                    // last_time was signed
 };
@@ -951,31 +952,31 @@ LogState apply_effect(LogState s, EventBody body, List(Int) event_digest, List(L
             .proposed = s.proposed.concat([party]), .removed = s.removed, .pending = s.pending,
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed },
         RemovePartyBody(id) => LogState {
             .quorum = s.quorum, .policy = s.policy, .recovery_digests = s.recovery_digests,
             .proposed = s.proposed, .removed = s.removed.concat([id]), .pending = s.pending,
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed },
         ReshareBody(nq) => LogState {
             .quorum = nq, .policy = s.policy, .recovery_digests = s.recovery_digests,
             .proposed = [], .removed = [], .pending = s.pending,
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed },
         SetPolicyBody(np) => LogState {
             .quorum = s.quorum, .policy = np, .recovery_digests = s.recovery_digests,
             .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed },
         RotateRecoveryBody => LogState {
             .quorum = s.quorum, .policy = s.policy, .recovery_digests = next_digests,
             .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = next_digests,
-            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed },
         RecoverBody(r) => LogState {
             .quorum = Quorum {
                 .parties = r.new_parties, .t = s.quorum.t, .root_pubkey = s.quorum.root_pubkey,
@@ -984,7 +985,7 @@ LogState apply_effect(LogState s, EventBody body, List(Int) event_digest, List(L
             .proposed = [], .removed = [], .pending = s.pending,
             .vetoes = 0, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = [],
-            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed },
         PartyKeyBody(id, k) => LogState {
             .quorum = Quorum {
                 .parties = with_hpke(s.quorum.parties, id, k, 0, ListBuf()), .t = s.quorum.t, .root_pubkey = s.quorum.root_pubkey,
@@ -993,7 +994,7 @@ LogState apply_effect(LogState s, EventBody body, List(Int) event_digest, List(L
             .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed },
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed },
         _ => s
     };
 }
@@ -1004,7 +1005,7 @@ LogState with_pending(LogState s, List(Pending) pending) {
         .proposed = s.proposed, .removed = s.removed, .pending = pending,
         .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
         .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed };
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed };
 }
 
 LogState with_vetoes(LogState s, Int vetoes) {
@@ -1013,7 +1014,7 @@ LogState with_vetoes(LogState s, Int vetoes) {
         .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
         .vetoes = vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
         .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed };
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed };
 }
 
 LogState with_vetoed(LogState s, Pending p) {
@@ -1023,7 +1024,20 @@ LogState with_vetoed(LogState s, Pending p) {
         .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
         .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
         .key_times = s.key_times, .slots = s.slots,
-        .suite = s.suite, .vetoed = s.vetoed.concat([PendingInfo {.seq = p.seq, .tag = body_tag(p.body), .ready_at = p.ready_at}]), .timed = s.timed, .time_signed = s.time_signed };
+        .suite = s.suite, .vetoed = s.vetoed.concat([PendingInfo {.seq = p.seq, .tag = body_tag(p.body), .ready_at = p.ready_at}]), .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed };
+}
+
+// `s` with pending `p` recorded as taken effect (its delay ran out, or a
+// confirm): the application API reports one filed and applied between two
+// of its checks pending, then effective (SPEC 22.4).
+LogState with_applied(LogState s, Pending p) {
+    return LogState {
+        .quorum = s.quorum, .policy = s.policy, .recovery_digests = s.recovery_digests,
+        .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
+        .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
+        .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
+        .key_times = s.key_times, .slots = s.slots,
+        .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied.concat([PendingInfo {.seq = p.seq, .tag = body_tag(p.body), .ready_at = p.ready_at}]), .timed = s.timed, .time_signed = s.time_signed };
 }
 
 // The state at suite 2 after a migrate: the bound keys in the quorum and
@@ -1035,7 +1049,7 @@ LogState migrated(LogState s, Quorum q, Policy p) {
         .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
         .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
         .key_times = s.key_times, .slots = s.slots,
-        .suite = 2, .vetoed = s.vetoed, .timed = true, .time_signed = s.time_signed };
+        .suite = 2, .vetoed = s.vetoed, .applied = s.applied, .timed = true, .time_signed = s.time_signed };
 }
 
 LogState with_time(LogState s, Int time, Bool signed) {
@@ -1045,7 +1059,7 @@ LogState with_time(LogState s, Int time, Bool signed) {
         .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
         .last_time = time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
         .key_times = s.key_times, .slots = s.slots,
-        .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed || signed, .time_signed = signed };
+        .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed || signed, .time_signed = signed };
 }
 
 LogState advance(LogState s, List(Int) digest, Int time, List(WitnessCosignature) cosigs) {
@@ -1054,7 +1068,7 @@ LogState advance(LogState s, List(Int) digest, Int time, List(WitnessCosignature
         .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
         .vetoes = s.vetoes, .prev_digest = digest, .next_seq = s.next_seq + 1,
         .last_time = time, .last_cosigs = cosigs, .rotated_to = s.rotated_to,
-            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed };
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed };
 }
 
 LogState with_key_time(LogState s, List(Int) id, Int time) {
@@ -1064,7 +1078,7 @@ LogState with_key_time(LogState s, List(Int) id, Int time) {
         .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
         .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
         .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-        .key_times = kept.concat([PartyTime {.id = id, .time = time}]), .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed };
+        .key_times = kept.concat([PartyTime {.id = id, .time = time}]), .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed };
 }
 
 LogState with_slots(LogState s, List(Slot) slots) {
@@ -1073,7 +1087,7 @@ LogState with_slots(LogState s, List(Slot) slots) {
         .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
         .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
         .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
-        .key_times = s.key_times, .slots = slots, .suite = s.suite, .vetoed = s.vetoed, .timed = s.timed, .time_signed = s.time_signed };
+        .key_times = s.key_times, .slots = slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed };
 }
 
 // The entries of `ts` for parties of `ps` other than `id`: what a party
@@ -1137,10 +1151,10 @@ LogState settle_one(LogState s, Int now, Bool now_signed, Pending p) {
         // events, and the vetoed ones still held against their signers'
         // cap (slots, delayed_cap), so a device of that quorum the
         // recovery keeps starts afresh and one it drops holds nothing.
-        LogState ended = with_slots(with_pending(s, []), []);
+        LogState ended = with_applied(with_slots(with_pending(s, []), []), p);
         return apply_effect(ended, p.body, p.event_digest, p.next_digests);
     }
-    LogState rest = with_pending(s, pending_without(s.pending, p.seq, 0, ListBuf()));
+    LogState rest = with_applied(with_pending(s, pending_without(s.pending, p.seq, 0, ListBuf())), p);
     LogState applied = apply_effect(rest, p.body, p.event_digest, p.next_digests);
     return settle_by_time(applied, now, now_signed);
 }
@@ -1159,7 +1173,7 @@ LogState settle_from(LogState s, Int now, Bool now_signed, Int i, ListBuf(Pendin
     if (i >= s.pending.len()) { return with_pending(s, kept.finish()); }
     Pending p = s.pending[i];
     if (ripe(p, now, now_signed)) {
-        LogState applied = apply_effect(s, p.body, p.event_digest, p.next_digests);
+        LogState applied = apply_effect(with_applied(s, p), p.body, p.event_digest, p.next_digests);
         return settle_from(applied, now, now_signed, i + 1, kept);
     }
     return settle_from(s, now, now_signed, i + 1, kept.push(p));
@@ -1638,7 +1652,7 @@ Result(LogState, SymbolonError) do_confirm_found(LogState s, SignedEvent e, UInt
     if (fresh < 1) { return refuse("confirm without a device that did not sign the pending event"); }
     Int need = authority_sigs(s.policy, live, s.last_time);
     if (orig.len() + fresh < need) { return refuse("confirm: fewer devices than an authority event needs"); }
-    LogState rest = with_pending(s, pending_without(s.pending, target, 0, ListBuf()));
+    LogState rest = with_applied(with_pending(s, pending_without(s.pending, target, 0, ListBuf())), p);
     return Ok(apply_effect(rest, p.body, p.event_digest, p.next_digests));
 }
 
@@ -1828,7 +1842,7 @@ Result(LogState, SymbolonError) start_inception(SignedEvent e0, List(Int) l, Lis
         .quorum = q, .policy = pol, .recovery_digests = ep.next_recovery_key_digests,
         .proposed = [], .removed = [], .pending = [], .vetoes = 0,
         .prev_digest = dig, .next_seq = 1, .last_time = t, .last_cosigs = e0.cosigs, .rotated_to = [],
-        .key_times = [], .slots = [], .suite = ep.suite, .vetoed = [], .timed = ti.signed, .time_signed = ti.signed });
+        .key_times = [], .slots = [], .suite = ep.suite, .vetoed = [], .applied = [], .timed = ti.signed, .time_signed = ti.signed });
 }
 
 Result(LogState, SymbolonError) run(LogState s, List(SignedEvent) events, List(Int) l, Bool closure(EventPayload) approvals_ok, Int i) {
@@ -1858,7 +1872,7 @@ pub Result(VerifiedHead, SymbolonError) il_verify(List(Int) l, List(SignedEvent)
         .witness_cosigs = fin.last_cosigs,
         .pending = pending_seqs(fin.pending, 0, ListBuf()),
         .suite = fin.suite, .time = fin.last_time, .pending_info = pending_infos(fin.pending, 0, ListBuf()),
-        .vetoes = fin.vetoes, .vetoed = fin.vetoed });
+        .vetoes = fin.vetoes, .vetoed = fin.vetoed, .applied = fin.applied });
 }
 
 Int body_tag(EventBody b) {

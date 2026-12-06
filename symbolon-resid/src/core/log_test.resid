@@ -130,6 +130,9 @@ test "set-policy with one signature is delayed, then applies" {
     Result(VerifiedHead, SymbolonError) late = il_verify(l, [e0([2, 3]), ev], 2000 + 86400, lambda(x) { false });
     expect(pending_n(late)).toEqual(0);
     expect(delay_of(late)).toEqual(172800);
+    // Recorded as taken effect once its delay ran out, and not before.
+    expect(match early { Ok(v) => v.applied.len() == 0, Err(_) => false }).toBeTrue();
+    expect(match late { Ok(v) => v.applied.len() == 1 && v.applied[0].seq == 1 && v.applied[0].tag == 4, Err(_) => false }).toBeTrue();
 }
 
 test "a weakening set-policy is delayed even with two signatures" {
@@ -1157,6 +1160,8 @@ test "a confirm by the other device makes a pending authority event take effect 
     expect(why(r)).toEqual("");
     expect(pending_n(r)).toEqual(0);
     expect(rotated_of(il_membership(l, es.concat([rot, conf]), now_after(2100), lambda(x) { false })).len()).toEqual(1);
+    // The head records it as taken effect, for the application API (SPEC 22.4).
+    expect(match r { Ok(v) => v.applied.len() == 1 && v.applied[0].seq == 3 && v.applied[0].tag == 5 && v.vetoed.len() == 0, Err(_) => false }).toBeTrue();
     // Without the confirm it is still pending then.
     expect(rotated_of(il_membership(l, es.concat([rot]), now_after(2100), lambda(x) { false })).len()).toEqual(0);
     // A proposal likewise.
@@ -1401,6 +1406,23 @@ test "a kept state reads back whole, and extending it reaches the state of the w
     List(Int) b = match whole { Ok(s) => logstate_cbor(s), Err(_) => [] };
     expect(match logstate_of(b[0..b.len() - 1]) { Some(_) => "state", None => "none" }).toEqual("none");
     expect(match logstate_of([128]) { Some(_) => "state", None => "none" }).toEqual("none");
+}
+
+test "a kept state keeps the delayed events that took effect; one written without them reads with none" {
+    List(SignedEvent) es = enrolled();
+    SignedEvent rot = next(3, 3, enc(2), RotateRecoveryBody, [3], after(2000));
+    SignedEvent conf = confirm_of(4, 4, enc(3), 3, 3, [2], after(2100));
+    Result(LogState, SymbolonError) whole = il_state(log_id(), es.concat([rot, conf]));
+    expect(match whole { Ok(s) => s.applied.len() == 1 && s.applied[0].seq == 3, Err(_) => false }).toBeTrue();
+    List(Int) b = match whole { Ok(s) => logstate_cbor(s), Err(_) => [] };
+    Option(LogState) back = logstate_of(b);
+    expect(match back { Some(s) => hex_encode(logstate_cbor(s)), None => "none" }).toEqual(hex_encode(b));
+    expect(match back { Some(s) => s.applied.len() == 1 && s.applied[0].seq == 3 && s.applied[0].tag == 5, None => false }).toBeTrue();
+    // A state an older witness wrote: its 18 fields, without the record.
+    List(List(Int)) xs = bstrs_of(b) else { [] };
+    expect(xs.len()).toEqual(19);
+    Option(LogState) old = logstate_of(bstrs_cbor(xs[0..18]));
+    expect(match old { Some(s) => s.applied.len() == 0 && s.next_seq == 5, None => false }).toBeTrue();
 }
 
 // ─── R5-2: a kit recovery ends what the replaced quorum left pending ───

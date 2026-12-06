@@ -48,7 +48,7 @@ Policy no_policy() {
 
 LogView view_at(Int seq, Int d) {
     VerifiedHead vh = VerifiedHead {.head = LogHead {.log_id = rep(7, 32), .sequence = (UInt(64))seq, .digest = rep(d, 32), .quorum = quorum_at(1), .policy = no_policy()},
-                                    .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = []};
+                                    .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = [], .applied = [] };
     return LogView {.vh = vh, .events = []};
 }
 

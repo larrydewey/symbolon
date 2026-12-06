@@ -11,7 +11,9 @@
 // CBOR [bstr, ...]: a version tag, then each field. Version 2 adds the
 // suite, the vetoed delayed events, whether the log's times are signed
 // (B-01) and its last one is, each pending event's signed flag and each
-// co-signature's timed signature; a version-1 state reads as none. The quorum, policy,
+// co-signature's timed signature; a version-1 state reads as none. A
+// 19th field holds the delayed events that took effect (applied); a state
+// written without it reads with none. The quorum, policy,
 // parties and pending bodies ride as event payloads (core/event.resid
 // payload_cbor, read back by payload_decode, which re-encodes and
 // compares), so they are written and read exactly as the log's own events
@@ -42,14 +44,15 @@ pub List(Int) logstate_cbor(LogState s) {
     List(Int) b = bstrs_cbor([state_tag(), q, p, f6, bstrs_cbor(props), rm, bstrs_cbor(pend), cbe_uint(s.vetoes, []), s.prev_digest,
                               cbe_uint((Int)s.next_seq, []), cbe_uint(s.last_time, []), bstrs_cbor(cosigs_bytes(s.last_cosigs, 0, [])), rt,
                               bstrs_cbor(times_bytes(s.key_times, 0, [])), bstrs_cbor(slots_bytes(s.slots, 0, [])),
-                              cbe_uint((Int)s.suite, []), bstrs_cbor(vetoed_bytes(s.vetoed, 0, [])), [if (s.timed) { 1 } else { 0 }, if (s.time_signed) { 1 } else { 0 }]]);
+                              cbe_uint((Int)s.suite, []), bstrs_cbor(vetoed_bytes(s.vetoed, 0, [])), [if (s.timed) { 1 } else { 0 }, if (s.time_signed) { 1 } else { 0 }],
+                              bstrs_cbor(vetoed_bytes(s.applied, 0, []))]);
     return b;
 }
 
 // The state `logstate_cbor` wrote, or None.
 pub Option(LogState) logstate_of(List(Int) b) {
     List(List(Int)) xs = bstrs_of(b) else { [] };
-    if (xs.len() != 18 || !bytes_eq(xs[0], state_tag())) { return None; }
+    if ((xs.len() != 18 && xs.len() != 19) || !bytes_eq(xs[0], state_tag())) { return None; }
     Option(Quorum) q = quorum_in(xs[1]);
     Option(Policy) p = policy_in(xs[2]);
     Option(List(List(Int))) f6 = digests_in(xs[3]);
@@ -66,9 +69,13 @@ pub Option(LogState) logstate_of(List(Int) b) {
     Int suite = uint_in(xs[15]);
     Option(List(PendingInfo)) vd = vetoed_in(bstrs_of(xs[16]) else { [[0]] }, 0, []);
     List(Int) fl = xs[17];
+    List(PendingInfo) none_applied = [];
+    Option(List(PendingInfo)) ap = if (xs.len() == 19) { vetoed_in(bstrs_of(xs[18]) else { [[0]] }, 0, []) } else { Some(none_applied) };
     if (vetoes < 0 || next < 1 || last < 0 || xs[8].len() != 32 || suite < 1 || suite > 2 || fl.len() != 2 || fl[0] > 1 || fl[1] > 1) { return None; }
     List(PendingInfo) vdv = vd else { [] };
     if (match vd { None => true, Some(_) => false }) { return None; }
+    List(PendingInfo) apv = ap else { [] };
+    if (match ap { None => true, Some(_) => false }) { return None; }
     return match q { None => None, Some(qv) => match p { None => None, Some(pv) => match f6 { None => None, Some(f6v) =>
            match props { None => None, Some(propsv) => match rm { None => None, Some(rmv) => match pend { None => None, Some(pendv) =>
            match cs { None => None, Some(csv) => match rt { None => None, Some(rtv) => match kt { None => None, Some(ktv) =>
@@ -76,7 +83,7 @@ pub Option(LogState) logstate_of(List(Int) b) {
                .quorum = qv, .policy = pv, .recovery_digests = f6v, .proposed = propsv, .removed = rmv, .pending = pendv,
                .vetoes = vetoes, .prev_digest = xs[8], .next_seq = (UInt(64))next, .last_time = last, .last_cosigs = csv,
                .rotated_to = rtv, .key_times = ktv, .slots = slv,
-               .suite = (UInt(8))suite, .vetoed = vdv, .timed = fl[0] == 1, .time_signed = fl[1] == 1 }) } } } } } } } } } };
+               .suite = (UInt(8))suite, .vetoed = vdv, .applied = apv, .timed = fl[0] == 1, .time_signed = fl[1] == 1 }) } } } } } } } } } };
 }
 
 // ─── CBOR [bstr, ...] ─────────────────────────────────────────────

@@ -466,7 +466,7 @@ LogState no_state() {
     Policy p = Policy {.device_sigs_for_authority = 0, .recovery_delay_sec = 0, .guardians = [], .guardian_threshold = 0, .witnesses = [],
                        .duress_window_sec = 0, .sequencer = [], .cosigner_policy = NoCosignerPolicy};
     return LogState {.quorum = q, .policy = p, .recovery_digests = [], .proposed = [], .removed = [], .pending = [], .vetoes = 0,
-                     .prev_digest = [], .next_seq = 0, .last_time = 0, .last_cosigs = [], .rotated_to = [], .key_times = [], .slots = [], .suite = 1, .vetoed = [], .timed = false, .time_signed = false};
+                     .prev_digest = [], .next_seq = 0, .last_time = 0, .last_cosigs = [], .rotated_to = [], .key_times = [], .slots = [], .suite = 1, .vetoed = [], .applied = [], .timed = false, .time_signed = false};
 }
 
 // Only the event the log's relay claimed at this sequence (SPEC 20.3,

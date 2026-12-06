@@ -204,7 +204,8 @@ pub Bool no_pending_info(List(PendingInfo) xs) { return xs.len() == 0; }
 // record kept before suite 2: read it as 1); time: the witness time of the
 // last event; pending_info: the pending events in full; vetoes: consecutive
 // vetoes of recoveries (2 or more: contested); vetoed: every delayed event
-// a veto cancelled, as it was pending.
+// a veto cancelled, as it was pending; applied: every delayed event that
+// took effect (its delay ran out, or a confirm), as it was pending.
 //@ serial
 type VerifiedHead = { LogHead head; List(WitnessCosignature) witness_cosigs; List(UInt(64)) pending;
     UInt(8) suite; //@ default, skip_encoding_if = "suite_one"
@@ -212,6 +213,7 @@ type VerifiedHead = { LogHead head; List(WitnessCosignature) witness_cosigs; Lis
     List(PendingInfo) pending_info; //@ default, skip_encoding_if = "no_pending_info"
     Int vetoes; //@ default, skip_encoding_if = "int_zero"
     List(PendingInfo) vetoed; //@ default, skip_encoding_if = "no_pending_info"
+    List(PendingInfo) applied; //@ default, skip_encoding_if = "no_pending_info"
 };
 
 // ============================================================================

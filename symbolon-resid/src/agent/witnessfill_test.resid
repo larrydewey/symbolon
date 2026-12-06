@@ -150,7 +150,7 @@ Int head_n(Result(LogView, SymbolonError) r) { return match r { Ok(v) => (Int)v.
 
 LogView relay_view(List(Int) l, List(SignedEvent) es) {
     Result(VerifiedHead, SymbolonError) r = il_verify(l, es, 1000, lambda(x) { false });
-    VerifiedHead vh = match r { Ok(x) => x, Err(_) => VerifiedHead {.head = LogHead {.log_id = [], .sequence = 0, .digest = [], .quorum = Quorum {.parties = [], .t = 1, .root_pubkey = [], .epoch = 0, .transcript_digest = [], .kv_commits = []}, .policy = e0_policy()}, .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = []} };
+    VerifiedHead vh = match r { Ok(x) => x, Err(_) => VerifiedHead {.head = LogHead {.log_id = [], .sequence = 0, .digest = [], .quorum = Quorum {.parties = [], .t = 1, .root_pubkey = [], .epoch = 0, .transcript_digest = [], .kv_commits = []}, .policy = e0_policy()}, .witness_cosigs = [], .pending = [], .suite = 1, .time = 0, .pending_info = [], .vetoes = 0, .vetoed = [], .applied = [] } };
     return LogView {.vh = vh, .events = es};
 }
 
