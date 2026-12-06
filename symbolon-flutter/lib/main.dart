@@ -71,12 +71,18 @@ class _SymbolonAppState extends State<SymbolonApp> {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Symbolon',
-      debugShowCheckedModeBanner: false,
-      theme: Brand.theme(Brightness.light),
-      darkTheme: Brand.theme(Brightness.dark),
-      home: Shell(app: app),
+    // Rebuilt when a setting changes, so that a new theme shows at once.
+    return ListenableBuilder(
+      listenable: widget.settings,
+      builder: (context, home) => MaterialApp(
+        title: 'Symbolon',
+        debugShowCheckedModeBanner: false,
+        theme: Brand.theme(Brightness.light),
+        darkTheme: Brand.dark(widget.settings.darkStyle),
+        themeMode: Brand.mode(widget.settings.themeMode),
+        home: home,
+      ),
+      child: Shell(app: app),
     );
   }
 }

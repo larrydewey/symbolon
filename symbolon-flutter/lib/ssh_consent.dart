@@ -220,7 +220,8 @@ class SshConsentApp extends StatelessWidget {
       title: 'Symbolon: SSH signature',
       debugShowCheckedModeBanner: false,
       theme: Brand.theme(Brightness.light),
-      darkTheme: Brand.theme(Brightness.dark),
+      darkTheme: Brand.dark(settings.darkStyle),
+      themeMode: Brand.mode(settings.themeMode),
       home: SshConsentPage(app: this),
     );
   }

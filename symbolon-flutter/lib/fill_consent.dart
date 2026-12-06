@@ -198,7 +198,8 @@ class FillConsentApp extends StatelessWidget {
       title: 'Symbolon: fill request',
       debugShowCheckedModeBanner: false,
       theme: Brand.theme(Brightness.light),
-      darkTheme: Brand.theme(Brightness.dark),
+      darkTheme: Brand.dark(settings.darkStyle),
+      themeMode: Brand.mode(settings.themeMode),
       home: FillConsentPage(settings: settings, request: request, link: link, done: done),
     );
   }

@@ -1,6 +1,6 @@
 // A screenshot tour of the app, for reviewing how it looks and reads: every
-// main screen and flow, against the fake agent, in light, dark and large
-// text. Off unless asked for:
+// main screen and flow, against the fake agent, in light, dark, black and
+// large text. Off unless asked for:
 //
 //   flutter test test/ux --dart-define=UX_OUT=/some/dir
 //
@@ -58,7 +58,8 @@ Future<void> _fonts() async {
   if (File(mono).existsSync()) await (FontLoader('monospace')..addFont(f(mono))).load();
 }
 
-enum Variant { light, dark, large }
+// black: dark, in the true-black style for OLED screens.
+enum Variant { light, dark, black, large }
 
 typedef Snap = Future<void> Function(String step);
 
@@ -126,7 +127,7 @@ void scenario(String name, Future<void> Function(Tour u) body, {bool setUp = tru
       debugDisableShadows = false;
       t.view.devicePixelRatio = 2;
       t.view.physicalSize = size * 2;
-      t.platformDispatcher.platformBrightnessTestValue = v == Variant.dark ? Brightness.dark : Brightness.light;
+      t.platformDispatcher.platformBrightnessTestValue = v == Variant.dark || v == Variant.black ? Brightness.dark : Brightness.light;
       if (v == Variant.large) t.platformDispatcher.textScaleFactorTestValue = 1.6;
       addTearDown(() {
         t.view.reset();
@@ -135,6 +136,7 @@ void scenario(String name, Future<void> Function(Tour u) body, {bool setUp = tru
       final a = agent!;
       final s = settings?.call(a) ??
           (Settings(File('${a.dir.path}/settings.json'), binary: setUp ? a.path : '/nonexistent', deviceDir: '${a.dir.path}/dev', tutorialSeen: true)..siteIcons = false);
+      if (v == Variant.black) s.darkStyle = 'black';
       t.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (c) async => null);
       await t.pumpWidget(root?.call(s) ?? SymbolonApp(settings: s));
       final u = Tour(t, a, name, v);
@@ -222,6 +224,11 @@ void main() {
       await u.settle(8);
       if (find.byKey(const Key('secret-field')).evaluate().isNotEmpty) await u.pin();
       await u.snap(n);
+      if (n == 'settings') {
+        await u.t.ensureVisible(find.byKey(const Key('dark-black-mono')));
+        await u.settle(4);
+        await u.snap('appearance');
+      }
       await u.back();
       await u.settle(4);
     }

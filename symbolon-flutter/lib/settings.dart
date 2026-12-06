@@ -69,6 +69,8 @@ class Settings extends ChangeNotifier {
   String demoUrl;                        // the demo helper last used (tools/demo.sh --lan)
   bool tutorialSeen;                     // the first-start tutorial was shown (or skipped)
   bool siteIcons;                        // fetch logins' icons from their sites
+  String themeMode;                      // 'system', 'light' or 'dark'
+  String darkStyle;                      // the dark theme: Brand.darkStyles' ids, 'dim' the standard grey
   List<Credential> credentials;
   // The last breach check (SPEC 26.1) of each vault ("" the own vault, else
   // a shared folder's id): when it ran, the breached logins by name with the
@@ -85,7 +87,7 @@ class Settings extends ChangeNotifier {
   bool authBound = false;   // new Keystore keys will need a recent check (a screen lock, Android 11+)
 
   Settings(this.file,
-      {this.binary = 'symbolon', this.deviceDir = '', this.chromium = 'chromium', this.keepUnlockedMinutes = 5, this.demoUrl = '', this.tutorialSeen = false, this.siteIcons = true, List<Credential>? credentials})
+      {this.binary = 'symbolon', this.deviceDir = '', this.chromium = 'chromium', this.keepUnlockedMinutes = 5, this.demoUrl = '', this.tutorialSeen = false, this.siteIcons = true, this.themeMode = 'system', this.darkStyle = 'dim', List<Credential>? credentials})
       : credentials = credentials ?? [];
 
   static File defaultFile() {
@@ -108,6 +110,8 @@ class Settings extends ChangeNotifier {
       s.demoUrl = (j['demoUrl'] as String?) ?? s.demoUrl;
       s.tutorialSeen = (j['tutorialSeen'] as bool?) ?? s.tutorialSeen;
       s.siteIcons = (j['siteIcons'] as bool?) ?? s.siteIcons;
+      s.themeMode = (j['themeMode'] as String?) ?? s.themeMode;
+      s.darkStyle = (j['darkStyle'] as String?) ?? s.darkStyle;
       s.credentials = ((j['credentials'] as List?) ?? []).map((e) => Credential.fromJson(e as Map<String, dynamic>)).toList();
       s.breach = BreachFindings.allFromJson(j['breach']);
     } on FormatException {
@@ -126,13 +130,15 @@ class Settings extends ChangeNotifier {
       'demoUrl': demoUrl,
       'tutorialSeen': tutorialSeen,
       'siteIcons': siteIcons,
+      'themeMode': themeMode,
+      'darkStyle': darkStyle,
       'credentials': credentials.map((c) => c.toJson()).toList(),
       if (breach.isNotEmpty) 'breach': {for (final e in breach.entries) e.key: e.value.toJson()},
     }));
     notifyListeners();
   }
 
-  Future<void> update({String? binary, String? deviceDir, String? chromium, int? keepUnlockedMinutes, String? demoUrl, bool? tutorialSeen, bool? siteIcons}) async {
+  Future<void> update({String? binary, String? deviceDir, String? chromium, int? keepUnlockedMinutes, String? demoUrl, bool? tutorialSeen, bool? siteIcons, String? themeMode, String? darkStyle}) async {
     await reloadCredentials();   // what the other windows wrote is kept
     this.binary = binary ?? this.binary;
     this.deviceDir = deviceDir ?? this.deviceDir;
@@ -141,6 +147,8 @@ class Settings extends ChangeNotifier {
     this.demoUrl = demoUrl ?? this.demoUrl;
     this.tutorialSeen = tutorialSeen ?? this.tutorialSeen;
     this.siteIcons = siteIcons ?? this.siteIcons;
+    this.themeMode = themeMode ?? this.themeMode;
+    this.darkStyle = darkStyle ?? this.darkStyle;
     await save();
   }
 

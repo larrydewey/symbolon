@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import '../app.dart';
 import '../biometric.dart';
+import '../brand.dart';
 import '../validate.dart' as v;
 import '../widgets.dart';
 import 'autofill_card.dart';
@@ -111,6 +112,46 @@ class _SettingsPageState extends State<SettingsPage> {
             },
           ),
         ]),
+        Section('Appearance', children: [
+          SegmentedButton<String>(
+            key: const Key('theme-mode'),
+            segments: const [
+              ButtonSegment(value: 'system', label: Text('System'), icon: Icon(Icons.brightness_auto_outlined)),
+              ButtonSegment(value: 'light', label: Text('Light'), icon: Icon(Icons.light_mode_outlined)),
+              ButtonSegment(value: 'dark', label: Text('Dark'), icon: Icon(Icons.dark_mode_outlined)),
+            ],
+            selected: {widget.app.settings.themeMode},
+            onSelectionChanged: (x) async {
+              await widget.app.settings.update(themeMode: x.single);
+              if (mounted) setState(() {});
+            },
+          ),
+          const SizedBox(height: 16),
+          Text('Dark style', style: Theme.of(context).textTheme.titleSmall),
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text('Used whenever the app is dark. On an OLED screen the black styles leave the background\'s pixels off: '
+                'darker in a dark room, and easier on the battery.', style: Theme.of(context).textTheme.bodySmall),
+          ),
+          RadioGroup<String>(
+            groupValue: widget.app.settings.darkStyle,
+            onChanged: (x) async {
+              if (x == null) return;
+              await widget.app.settings.update(darkStyle: x);
+              if (mounted) setState(() {});
+            },
+            child: Column(children: [
+              for (final d in Brand.darkStyles)
+                RadioListTile(
+                  key: Key('dark-${d.id}'),
+                  value: d.id,
+                  title: Text(d.name),
+                  secondary: _Swatch(Brand.dark(d.id).colorScheme),
+                  contentPadding: EdgeInsets.zero,
+                ),
+            ]),
+          ),
+        ]),
         // On Android the agent is the app's own library, set at every start:
         // nothing here to change.
         if (!Platform.isAndroid)
@@ -187,4 +228,23 @@ class _SystemPasskeyTest extends StatelessWidget {
           }, 'selftest-get')),
     ]);
   }
+}
+
+/// A dark style in small: its background, outlined, with its accent.
+class _Swatch extends StatelessWidget {
+  final ColorScheme scheme;
+  const _Swatch(this.scheme);
+
+  @override
+  Widget build(BuildContext context) => Container(
+        width: 40,
+        height: 40,
+        decoration: BoxDecoration(
+          color: scheme.surface,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
+        ),
+        alignment: Alignment.center,
+        child: Container(width: 16, height: 16, decoration: BoxDecoration(color: scheme.primary, shape: BoxShape.circle)),
+      );
 }

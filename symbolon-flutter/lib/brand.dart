@@ -10,9 +10,75 @@ class Brand {
   static const gold = Color(0xFFFFC857);
   static const paper = Color(0xFFFFFFFF);
 
-  static ThemeData theme(Brightness b) {
-    final scheme = ColorScheme.fromSeed(seedColor: indigo, brightness: b, tertiary: b == Brightness.light ? const Color(0xFF7A5900) : gold);
-    final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(16));
+  static ThemeData theme(Brightness b) =>
+      _theme(ColorScheme.fromSeed(seedColor: indigo, brightness: b, tertiary: b == Brightness.light ? const Color(0xFF7A5900) : gold));
+
+  /// The app's theme mode from the setting: 'light', 'dark', or else the system's.
+  static ThemeMode mode(String setting) => switch (setting) {
+        'light' => ThemeMode.light,
+        'dark' => ThemeMode.dark,
+        _ => ThemeMode.system,
+      };
+
+  /// The dark styles, by setting: the standard dark grey, then the true-black
+  /// ones for OLED screens, where a black pixel is off.
+  static const darkStyles = [
+    (id: 'dim', name: 'Dark grey'),
+    (id: 'black', name: 'Black and indigo'),
+    (id: 'black-gold', name: 'Black and gold'),
+    (id: 'black-green', name: 'Black and green'),
+    (id: 'black-red', name: 'Black and red'),
+    (id: 'black-mono', name: 'Black and white'),
+  ];
+
+  /// The dark theme for a dark style; an unknown style is the standard one.
+  static ThemeData dark(String style) => _dark.putIfAbsent(style, () => _makeDark(style));
+  static final _dark = <String, ThemeData>{};
+
+  static ThemeData _makeDark(String style) => switch (style) {
+        'black' => _black(ColorScheme.fromSeed(seedColor: indigo, brightness: Brightness.dark, tertiary: gold)),
+        'black-gold' => _black(ColorScheme.fromSeed(seedColor: gold, brightness: Brightness.dark, primary: gold, onPrimary: const Color(0xFF3F2E00), tertiary: const Color(0xFFBAC3FF))),
+        'black-green' => _black(ColorScheme.fromSeed(seedColor: const Color(0xFF1B8A5A), brightness: Brightness.dark, primary: const Color(0xFF5EDBA4), tertiary: gold)),
+        'black-red' => _black(ColorScheme.fromSeed(seedColor: const Color(0xFFC62828), brightness: Brightness.dark, primary: const Color(0xFFFF8A80), tertiary: gold)),
+        'black-mono' => _black(ColorScheme.fromSeed(seedColor: indigo, brightness: Brightness.dark, dynamicSchemeVariant: DynamicSchemeVariant.monochrome, tertiary: gold)),
+        _ => theme(Brightness.dark),
+      };
+
+  // True black: the background and bars are #000000, and the raised
+  // surfaces neutral greys just above it, outlined so that they stand apart.
+  static ThemeData _black(ColorScheme accent) {
+    const black = Color(0xFF000000);
+    final scheme = accent.copyWith(
+      surface: black,
+      surfaceDim: black,
+      surfaceBright: const Color(0xFF262626),
+      surfaceContainerLowest: black,
+      surfaceContainerLow: const Color(0xFF0A0A0A),
+      surfaceContainer: const Color(0xFF101010),
+      surfaceContainerHigh: const Color(0xFF181818),
+      surfaceContainerHighest: const Color(0xFF222222),
+      onSurface: const Color(0xFFEDEDED),
+      onSurfaceVariant: const Color(0xFFBDBDBD),
+      outline: const Color(0xFF6B6B6B),
+      outlineVariant: const Color(0xFF2C2C2C),
+      surfaceTint: Colors.transparent,
+      shadow: black,
+    );
+    final base = _theme(scheme, cardSide: BorderSide(color: scheme.outlineVariant));
+    return base.copyWith(
+      scaffoldBackgroundColor: black,
+      canvasColor: black,
+      appBarTheme: const AppBarTheme(backgroundColor: black, surfaceTintColor: Colors.transparent),
+      navigationBarTheme: base.navigationBarTheme.copyWith(backgroundColor: black, surfaceTintColor: Colors.transparent),
+      bottomSheetTheme: base.bottomSheetTheme.copyWith(backgroundColor: scheme.surfaceContainerLow, surfaceTintColor: Colors.transparent),
+      dialogTheme: DialogThemeData(backgroundColor: scheme.surfaceContainerHigh, surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28), side: BorderSide(color: scheme.outlineVariant))),
+      dividerTheme: DividerThemeData(color: scheme.outlineVariant),
+    );
+  }
+
+  static ThemeData _theme(ColorScheme scheme, {BorderSide cardSide = BorderSide.none}) {
+    final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(16), side: cardSide);
     return ThemeData(
       colorScheme: scheme,
       useMaterial3: true,

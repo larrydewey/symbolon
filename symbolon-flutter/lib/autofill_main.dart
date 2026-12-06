@@ -102,7 +102,8 @@ class AutofillApp extends StatelessWidget {
   Widget build(BuildContext context) => MaterialApp(
         debugShowCheckedModeBanner: false,
         theme: Brand.theme(Brightness.light),
-        darkTheme: Brand.theme(Brightness.dark),
+        darkTheme: Brand.dark(settings.darkStyle),
+        themeMode: Brand.mode(settings.themeMode),
         home: AutofillPage(settings: settings, request: request, channel: channel, links: links),
       );
 }

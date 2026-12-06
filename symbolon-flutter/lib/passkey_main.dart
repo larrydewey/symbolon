@@ -39,7 +39,8 @@ class PasskeyApp extends StatelessWidget {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       theme: Brand.theme(Brightness.light),
-      darkTheme: Brand.theme(Brightness.dark),
+      darkTheme: Brand.dark(settings.darkStyle),
+      themeMode: Brand.mode(settings.themeMode),
       home: PasskeyPage(settings: settings, request: request, channel: channel),
     );
   }
