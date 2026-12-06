@@ -840,5 +840,5 @@ class PendingEvent {
   }
 
   static List<PendingEvent> parseAll(String out) =>
-      [for (final l in out.split('\n')) if (parse(l) case final p?) p];
+      [for (final l in out.split('\n')) ?parse(l)];
 }

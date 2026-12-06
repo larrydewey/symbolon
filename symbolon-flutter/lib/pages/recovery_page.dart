@@ -334,8 +334,8 @@ class _RecoveryPageState extends State<RecoveryPage> {
       appBar: AppBar(title: const Text('Recovery')),
       body: PageBody(children: [
         if (offer != null && pending == 0) offer,
-        ...(setUp || pending > 0 ? [stop, if (waiting != null) waiting, recover] : [recover, stop]),
-        if (replace != null) replace,
+        ...(setUp || pending > 0 ? [stop, ?waiting, recover] : [recover, stop]),
+        ?replace,
       ]),
     );
   }
