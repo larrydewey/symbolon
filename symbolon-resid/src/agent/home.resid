@@ -967,6 +967,20 @@ Str relay_names_of(List(Str) hosts, Int port, Int i, ListBuf(Str) acc) {
     return relay_names_of(hosts, port, i + 1, acc.push(str_to_lower(hosts[i]) + f":{port}"));
 }
 
+// The names the box's relay answers to: the box's own names, then the
+// address its cosigners reach it at (local_of: loopback unless the box
+// binds one address). A cosigner signs its mail session for the name it
+// connects by (SPEC 20.2), so without that name the relay refuses its
+// session and every message it posts: no signature, no refresh, no alert
+// gets out. Only the box's own cosigners connect by it.
+pub Str home_relay_names(List(Str) hosts, Str bind, Int port) {
+    Str local = local_of(bind);
+    Bool listed = str_contains_item(hosts, str_to_lower(local), 0);
+    return relay_names_of(if (listed) { hosts } else { hosts.concat([local]) }, port, 0, ListBuf());
+}
+
+Bool str_contains_item(List(Str) xs, Str x, Int i) { return i < xs.len() && (str_to_lower(xs[i]) == x || str_contains_item(xs, x, i + 1)); }
+
 // Where the keys a sealed box serves with live while it runs: a new
 // directory under `base` (default /dev/shm), which must be in memory.
 // The one before it (run.path) is wiped first.
@@ -1061,7 +1075,7 @@ pub Int home_serve(Str dir, Str self, Str pass_flag, Str run_base) {
     Str tls = " --tls " + dir + "/tls/server.pem " + sk.server_key + " --bind " + c.bind;
     List(Str) cmds = [
         self + " home pair-serve " + dir + " " + sk.server_key,
-        self + " relay serve " + dir + f"/relay {c.base + 1}" + tls + " --ca " + trust_file(dir) + " --console-origin https://" + c.hosts[0] + f":{c.base + 1}" + " --name " + relay_names_of(c.hosts, c.base + 1, 0, ListBuf())
+        self + " relay serve " + dir + f"/relay {c.base + 1}" + tls + " --ca " + trust_file(dir) + " --console-origin https://" + c.hosts[0] + f":{c.base + 1}" + " --name " + home_relay_names(c.hosts, c.bind, c.base + 1)
             + " --allow-witness " + str_join(home_witness_allow(dir, c), ",")
     ].concat(witness_cmds(dir, self, c, sk, tls, 1, []));
     println("home serving at " + c.hosts[0] + f" ports {c.base}-{c.base + 4}" + if (sealed) { ", keys unsealed in memory only" } else { "" });

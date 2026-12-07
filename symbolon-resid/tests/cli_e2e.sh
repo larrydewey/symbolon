@@ -71,11 +71,11 @@ if [ -n "${SEAL:-}" ]; then
 fi
 COS=$(run 60 "$BIN" cosigner new "$W/cos" 127.0.0.1 "$RP" "${CA[@]}" "${COSSEAL[@]}" 2> "$W/cosnew.err") || fail "cosigner new: $(cat "$W/cosnew.err")"
 if [ -n "${SEAL:-}" ]; then
-  run 30 "$BIN" cosigner status "$W/cos" | grep -q '"sealed": true, "seal": "passphrase"' || fail "cosigner status: not sealed"
+  run 30 "$BIN" cosigner status "$W/cos" | grep '"sealed": true, "seal": "passphrase"' > /dev/null || fail "cosigner status: not sealed"
   head -c 8 "$W/cos/root" | grep -q SYMBSEA2 || fail "the cosigner's root key is not sealed"
 elif [ ! -w /dev/tpmrm0 ]; then
   grep -q 'in the clear' "$W/cosnew.err" || fail "no warning for a cosigner in the clear"
-  run 30 "$BIN" cosigner status "$W/cos" | grep -q '"sealed": false' || fail "cosigner status: sealed?"
+  run 30 "$BIN" cosigner status "$W/cos" | grep '"sealed": false' > /dev/null || fail "cosigner status: sealed?"
 fi
 # The tests' Argon2id parameters and short PINs are refused (D-7).
 printf '24682468\n\n' | env -u SYMBOLON_TEST_FAST_KDF "$BIN" device new "$W/devfast" 127.0.0.1 "$RP" --unprotected --fast-kdf > "$W/fast.log" 2>&1 && fail "--fast-kdf was taken without SYMBOLON_TEST_FAST_KDF=1"
@@ -255,11 +255,11 @@ printf '24682468\n' | SYMBOLON_FILL='fill login https://ex.example https://ex.ex
 grep -q "^current $(hx pw-1)$" "$W/fillshow.log" && grep -q "^username $(hx alice)$" "$W/fillshow.log" || fail "fill show: $(cat "$W/fillshow.log")"
 grep -q '^otp \(3[0-9]\)\{6\}$' "$W/fillshow.log" || fail "fill show gave no code: $(cat "$W/fillshow.log")"
 grep -q '^totp ' "$W/fillshow.log" && fail "fill show gave the one-time code key"
-printf '24682468\n' | run 300 "$BIN" device vault show "$W/dev" ex | grep -q '^totp ' || fail "plain show lost the key (the editor needs it)"
+printf '24682468\n' | run 300 "$BIN" device vault show "$W/dev" ex | grep '^totp ' > /dev/null || fail "plain show lost the key (the editor needs it)"
 # A login's linked apps (SPEC 22.6 item 8) are a fifth column of list --long,
 # and a fill's show does not give them.
 printf '24682468\norigin %s\nusername %s\ncurrent %s\napps %s\n' "$(hx https://ex.example)" "$(hx alice)" "$(hx pw-1)" "$(hx "com.example.app abab")" | run 300 "$BIN" device vault set "$W/dev" ex login > /dev/null 2>&1 || fail "vault set with apps"
-printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" --long | grep -q "^login $(hx ex) $(hx https://ex.example) - $(hx "com.example.app abab")$" || fail "list --long without the apps column"
+printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" --long | grep "^login $(hx ex) $(hx https://ex.example) - $(hx "com.example.app abab")$" > /dev/null || fail "list --long without the apps column"
 printf '24682468\n' | run 300 "$BIN" device vault list "$W/dev" --long | awk -v ex="$(hx ex)" 'NF != 4 && $2 != ex {bad = 1} END {exit bad}' || fail "an item with no apps grew a column"
 printf '24682468\n' | run 300 "$BIN" device vault delete "$W/dev" ex > "$W/otpdel.log" 2>&1 || fail "vault delete ex: $(cat "$W/otpdel.log")"
 echo "one-time code: $GOT, as computed apart; a card has none"
@@ -337,7 +337,7 @@ printf '24682468\n' | run 300 "$BIN" device webauthn register "$W/dev" github.co
 NCID=$(awk '/^credential-id/ {print $2}' "$W/srep.log")
 [ ${#NCID} -eq 64 ] && grep -qx "replaces-recorded $NCID" "$W/srep.log" || fail "register --replaces: $(cat "$W/srep.log")"
 [ "$(field "$SPK" replaced_by)" = "$NCID" ] && [ "$(field "$SPK" migrate)" = registered ] || fail "replacement not recorded"
-printf '24682468\n' | run 300 "$BIN" device webauthn synced "$W/dev" 2>&1 | grep -q "^passkey $SCID .* $NCID$" || fail "synced list does not show the replacement"
+printf '24682468\n' | run 300 "$BIN" device webauthn synced "$W/dev" 2>&1 | grep "^passkey $SCID .* $NCID$" > /dev/null || fail "synced list does not show the replacement"
 printf '24682468\n' | run 300 "$BIN" device webauthn assert "$W/dev" github.com $SCID "$SCDH" > "$W/sget2.log" 2>&1 || fail "the replaced passkey no longer signs: $(cat "$W/sget2.log")"
 grep -qx "replaced-by $NCID" "$W/sget2.log" || fail "assert does not say what replaced it: $(cat "$W/sget2.log")"
 printf '24682468\n' | run 600 "$BIN" device webauthn assert "$W/dev" github.com $NCID "$SCDH" --uv > "$W/nget.log" 2>&1 || fail "the new passkey does not sign: $(tail -2 "$W/nget.log")"
@@ -474,7 +474,7 @@ printf '24682468\n%s\n%s\n' "$KP" "$KP" | run 1800 "$BIN" device kit renew "$W/d
 KIT=$(sed -n 's/^NEW RECOVERY KIT (write it down; it is shown once): //p' "$W/renew.log")
 [ "${#KIT}" = 136 ] && [ "${KIT:0:2}" = 01 ] || fail "the new kit is not a protected sheet: $KIT"
 grep -q '^kit replacement pending' "$W/renew.log" || fail "one device of two replaced the kit at once: $(cat "$W/renew.log")"
-run 120 "$BIN" device status "$W/dev2" | grep -q 'epoch 2 parties 4 threshold 2 pending 1' || fail "status with the replacement pending"
+run 120 "$BIN" device status "$W/dev2" | grep 'epoch 2 parties 4 threshold 2 pending 1' > /dev/null || fail "status with the replacement pending"
 run 120 "$BIN" device pending "$W/dev2" > "$W/pending.log" 2>&1 || fail "device pending: $(cat "$W/pending.log")"
 KID=$(sed -n 's/^new kit id \([0-9a-f]\{16\}\) .*/\1/p' "$W/renew.log")
 [ "${#KID}" = 16 ] || fail "kit renew did not print the new kit's id: $(cat "$W/renew.log")"
@@ -483,10 +483,10 @@ RSEQ=$(awk 'NR == 1 {print $1}' "$W/pending.log")
 printf '24682468\ny\n' | run 600 "$BIN" device confirm "$W/dev" "$RSEQ" > "$W/confirm-self.log" 2>&1 && fail "the device that signed the kit replacement confirmed it itself"
 grep -q 'another device of the household must confirm it' "$W/confirm-self.log" || fail "self-confirm: $(cat "$W/confirm-self.log")"
 printf '11111111\nn\n' | run 600 "$BIN" device confirm "$W/dev2" "$RSEQ" > "$W/confirm-no.log" 2>&1 && fail "confirmed without a yes"
-run 120 "$BIN" device status "$W/dev2" | grep -q 'pending 1' || fail "a confirm without a yes changed the log"
+run 120 "$BIN" device status "$W/dev2" | grep 'pending 1' > /dev/null || fail "a confirm without a yes changed the log"
 printf '11111111\ny\n' | run 600 "$BIN" device confirm "$W/dev2" "$RSEQ" > "$W/confirm.log" 2>&1 || fail "device confirm: $(cat "$W/confirm.log")"
 grep -q "confirmed event $RSEQ: in force now; pending now 0" "$W/confirm.log" || fail "device confirm: $(cat "$W/confirm.log")"
-run 120 "$BIN" device status "$W/dev" | grep -q 'epoch 2 parties 4 threshold 2 pending 0' || fail "status after the confirm"
+run 120 "$BIN" device status "$W/dev" | grep 'epoch 2 parties 4 threshold 2 pending 0' > /dev/null || fail "status after the confirm"
 [ "$(run 120 "$BIN" device pending "$W/dev")" = "nothing is pending" ] || fail "device pending after the confirm"
 echo "kit replacement: pending, confirmed by the second device, in force at once (no delay)"
 printf '11111111\n' | run 1800 "$BIN" device join "$W/dev2" "$DEV" "$W/dev2.primes" > "$W/kjoin.log" 2>&1 & KJ=$!
@@ -495,7 +495,7 @@ printf '24682468\n' | run 1800 "$BIN" device kit renew "$W/dev" "$W/devrs.primes
 wait $KJ || fail "the second device in the kit's re-share: $(tail -3 "$W/kjoin.log")"
 grep -q '^kit replaced' "$W/renew2.log" || fail "kit renew: $(cat "$W/renew2.log")"
 [ "$(run 60 "$BIN" device kit status "$W/dev" | head -1)" = "kit: protected by a passphrase" ] || fail "kit status (protected)"
-run 120 "$BIN" device status "$W/dev2" | grep -q 'epoch 3 parties 4 threshold 2 pending 0' || fail "status after the kit replacement"
+run 120 "$BIN" device status "$W/dev2" | grep 'epoch 3 parties 4 threshold 2 pending 0' > /dev/null || fail "status after the kit replacement"
 MSGK=$(python3 -c 'import hashlib; print(hashlib.sha256(b"after the kit replacement").hexdigest())')
 printf '11111111\n' | run 600 "$BIN" device sign "$W/dev2" login.example.com "$CID" "$MSGK" > "$W/signk.log" 2>&1 || fail "sign at epoch 3: $(tail -2 "$W/signk.log")"
 echo "kit: replaced by a new one under a passphrase (epoch 3, both devices re-shared)"

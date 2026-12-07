@@ -582,3 +582,14 @@ test "R5-3: a witness key named twice is asked and counted once" {
     expect(at[1].url).toEqual("c.lan:1");
     expect(witnesses_at(ws, "127.0.0.1").len()).toEqual(3);
 }
+
+test "the box's relay answers to the address its cosigners reach it at, not only to the box's names" {
+    // The box on the NAS: named by its NetBird and LAN addresses, bound to
+    // all of them; its cosigners connect by loopback and sign for that name.
+    expect(home_relay_names(["100.85.252.129", "192.168.100.100"], "0.0.0.0", 47101)).toEqual("100.85.252.129:47101,192.168.100.100:47101,127.0.0.1:47101");
+    expect(local_of("0.0.0.0")).toEqual("127.0.0.1");
+    // Already one of its names: not twice.
+    expect(home_relay_names(["127.0.0.1", "home.test"], "127.0.0.1", 47101)).toEqual("127.0.0.1:47101,home.test:47101");
+    // A box bound to one address: its cosigners reach it there.
+    expect(home_relay_names(["Box.Example"], "10.0.0.5", 47201)).toEqual("box.example:47201,10.0.0.5:47201");
+}
