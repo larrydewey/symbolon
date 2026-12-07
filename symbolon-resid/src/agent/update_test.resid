@@ -1,0 +1,10 @@
+import "update.resid";
+
+test "a response header is found by name in any case; a header whose name only starts the same is not" {
+    Str h = "HTTP/1.1 302 Found\r\nContent-Type: text/html\r\nLocation: https://objects.example/x?y=1\r\nLocation-Hint: no\r\n\r\n";
+    expect(header_of(h, "location")).toEqual("https://objects.example/x?y=1");
+    expect(header_of(h, "Content-Type")).toEqual("text/html");
+    expect(header_of(h, "location-hint")).toEqual("no");
+    expect(header_of(h, "etag")).toEqual("");
+    expect(header_of("HTTP/1.1 200 OK\r\n\r\n", "location")).toEqual("");
+}

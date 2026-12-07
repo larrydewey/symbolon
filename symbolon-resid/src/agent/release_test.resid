@@ -1,0 +1,44 @@
+import "release.resid";
+import "ed25519g.resid";
+import "cose.resid";
+
+Str sums_a() {
+    return "1111111111111111111111111111111111111111111111111111111111111111  symbolon-v0.15.0.apk\n"
+        + "2222222222222222222222222222222222222222222222222222222222222222  symbolon-v0.15.0-linux-x86_64\n"
+        + "3333333333333333333333333333333333333333333333333333333333333333 *symbolon-v0.15.0-linux-aarch64\n";
+}
+
+@requires(declassify)
+test "checksums signed by the key verify; altered ones, other keys and bad signatures do not" {
+    List(Secret(UInt(8))) sk = secret_bytes(sha256_bytes([42]));
+    List(Int) pk = ed25519g_pub(sk);
+    Str sig = hex_encode(ed25519g_sign(sk, bytes_of(sums_a())));
+    expect(sums_signed_by(sums_a(), sig, pk)).toBeTrue();
+    expect(sums_signed_by(sums_a() + "\n", sig, pk)).toBeFalse();
+    expect(sums_signed_by(str_replace(sums_a(), "2222", "2223"), sig, pk)).toBeFalse();
+    expect(sums_signed_by(sums_a(), sig, ed25519g_pub(secret_bytes(sha256_bytes([43]))))).toBeFalse();
+    expect(sums_signed_by(sums_a(), str_slice(sig, 0, 126), pk)).toBeFalse();
+    expect(sums_signed_by(sums_a(), str_slice(sig, 0, 126) + "zz", pk)).toBeFalse();
+    expect(sums_signed_by(sums_a(), "", pk)).toBeFalse();
+    // The pinned key is not the test key.
+    expect(sums_signed(sums_a(), sig)).toBeFalse();
+}
+
+test "each file's checksum is found by exact name; a name that is only a prefix is not" {
+    expect(sum_for(sums_a(), "symbolon-v0.15.0.apk")).toEqual("1111111111111111111111111111111111111111111111111111111111111111");
+    expect(sum_for(sums_a(), "symbolon-v0.15.0-linux-x86_64")).toEqual("2222222222222222222222222222222222222222222222222222222222222222");
+    expect(sum_for(sums_a(), "symbolon-v0.15.0-linux-aarch64")).toEqual("3333333333333333333333333333333333333333333333333333333333333333");
+    expect(sum_for(sums_a(), "symbolon-v0.15.0-linux")).toEqual("");
+    expect(sum_for(sums_a(), "SHA256SUMS")).toEqual("");
+    expect(sum_for("zz11111111111111111111111111111111111111111111111111111111111111  x\n", "x")).toEqual("");
+}
+
+test "the release's version is read from its file names" {
+    expect(sums_version(sums_a())).toEqual("0.15.0");
+    // The extension's name alone does not name the release.
+    expect(sums_version("aa  symbolon-extension-v1.2.3.zip\n")).toEqual("");
+    expect(sums_version("aa  symbolon-v1.2.3.apk\n")).toEqual("1.2.3");
+    expect(sums_version("nothing here")).toEqual("");
+    expect(linux_asset("0.15.0", "x86_64")).toEqual("symbolon-v0.15.0-linux-x86_64");
+    expect(apk_asset("0.15.0")).toEqual("symbolon-v0.15.0.apk");
+}

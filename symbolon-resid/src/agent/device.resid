@@ -49,6 +49,7 @@ import "crypto.resid";
 import "clock.resid";
 import "epochfiles.resid";
 import "unlockorder.resid";
+import "reportwire.resid";
 
 Int srk_handle() { return 0x81000110; }
 Int dk_handle() { return 0x81000111; }
@@ -120,7 +121,7 @@ pub Endpoint mail_relay(Str dir, DeviceConfig c) {
 
 // The token in a "TOKEN UNTIL" file while it has more than an hour left.
 @requires(filesystem, clock(readonly))
-Str live_token(Str f) {
+pub Str live_token(Str f) {
     List(Str) p = str_split(str_trim(filesystem.read_all(f)), " ");
     return if (p.len() == 2 && str_len(p[0]) == 64 && str_parse_int(p[1]) > clock_now_seconds() + 3600) { p[0] } else { "" };
 }
@@ -1376,6 +1377,15 @@ Int evict_all(List(Int) hs, Int i, Int n) {
     return evict_all(hs, i + 1, match r { Ok(_) => n + 1, Err(_) => n });
 }
 
+// The reports, under the session this device already has (no PIN needed;
+// `status` reads them this way). None without a live session.
+@requires(filesystem, network, clock(readonly), declassify)
+pub DeviceReports reports_kept(Str dir, DeviceConfig c) {
+    Str t = live_token(dir + "/relay.token");
+    if (str_len(t) == 0) { return no_reports(); }
+    return reports_at(Endpoint {.host = c.relay_host, .port = c.relay_port, .ca = c.ca, .token = t, .public_only = false});
+}
+
 // The log as this device verified it, held against the witnesses (R5-1,
 // SPEC 13.4 "Notification"): the head and pending count include what a
 // majority of the witnesses co-signed past the relay's log, and a line
@@ -1390,8 +1400,18 @@ Int status_of(Str dir, DeviceConfig c) {
     Result(WitnessedView, SymbolonError) v = log_seen(dir, relay_ep(c), c.log_id, "");
     return match v {
         Err(e) => dfail("log does not verify: " + err_text(e)),
-        Ok(s) => print_seen(s)
+        Ok(s) => print_seen(s) + print_devices(s.view.vh.head.quorum.parties, reports_kept(dir, c))
     };
+}
+
+// SPEC 30.2: each device of the quorum with what it last reported, and
+// the relay's build; nothing when the relay gave no reports (no session
+// yet, or a relay from before them).
+Int print_devices(List(Party) ps, DeviceReports r) {
+    if (!r.ok) { return 0; }
+    println("relay-version " + r.relay);
+    for (Str l in device_lines(ps, r.rs, 0, 0, [])) { println(l); }
+    return 0;
 }
 
 Int print_seen(WitnessedView s) {

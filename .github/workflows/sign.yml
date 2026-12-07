@@ -1,0 +1,74 @@
+# Signs a release's SHA256SUMS with the release key (SPEC 30.5), into
+# SHA256SUMS.sig: the Ed25519 signature over the file's exact bytes, in hex
+# on one line. Agents and the app pin the key's public half and refuse an
+# update whose checksums are not signed by it.
+#
+# Run it once every asset is attached (the APK from apk.yml, and the Linux
+# binaries, which are attached by hand):
+#
+#   gh workflow run sign.yml -f tag=vX.Y.Z
+#
+# It first checks every line of SHA256SUMS against the asset it names and
+# that every asset but the two checksum files has a line, so what it signs
+# is what the release holds.
+name: sign
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release to sign (vX.Y.Z)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the checksums against the assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rel" && cd "$RUNNER_TEMP/rel"
+          gh release download "$TAG" -R "$REPO"
+          [ -s SHA256SUMS ] || { echo "::error::$TAG has no SHA256SUMS"; exit 1; }
+          sha256sum -c --strict SHA256SUMS
+          for f in *; do
+            case "$f" in SHA256SUMS|SHA256SUMS.sig) continue ;; esac
+            grep -q "  $f\$" SHA256SUMS || { echo "::error::$f has no line in SHA256SUMS"; exit 1; }
+          done
+
+      - name: Sign
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          RELEASE_KEY: ${{ secrets.SYMBOLON_RELEASE_KEY }}
+          # The public half pinned in symbolon-resid/src/agent/release.resid.
+          RELEASE_PUB: 551b2965d1076ef2b57cf90c811c924ae02872ff77d664fdc1433149b914f33c
+        # Only the runner's own openssl touches the key: no package is
+        # installed into the job that holds the secret.
+        run: |
+          set -euo pipefail
+          [ -n "$RELEASE_KEY" ] || { echo "::error::the repository has no SYMBOLON_RELEASE_KEY secret"; exit 1; }
+          cd "$RUNNER_TEMP/rel"
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP"/k.*' EXIT
+          # The 32-byte seed as a PKCS#8 Ed25519 private key (RFC 8410).
+          { printf '%s' 302e020100300506032b657004220420; printf '%s' "$RELEASE_KEY" | tr -d ' \n'; } | xxd -r -p > "$RUNNER_TEMP/k.der"
+          openssl pkey -inform DER -in "$RUNNER_TEMP/k.der" -out "$RUNNER_TEMP/k.pem"
+          pub=$(openssl pkey -in "$RUNNER_TEMP/k.pem" -pubout -outform DER | tail -c 32 | xxd -p -c 64)
+          [ "$pub" = "$RELEASE_PUB" ] || { rm -f "$RUNNER_TEMP"/k.*; echo "::error::the secret is not the pinned release key"; exit 1; }
+          openssl pkeyutl -sign -inkey "$RUNNER_TEMP/k.pem" -rawin -in SHA256SUMS -out sig.bin
+          openssl pkey -in "$RUNNER_TEMP/k.pem" -pubout -out "$RUNNER_TEMP/pub.pem"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in SHA256SUMS -sigfile sig.bin
+          rm -f "$RUNNER_TEMP"/k.*
+          xxd -p -c 64 sig.bin > SHA256SUMS.sig
+          gh release upload "$TAG" SHA256SUMS.sig --clobber -R "$REPO"
+          rm -rf "$RUNNER_TEMP/rel"

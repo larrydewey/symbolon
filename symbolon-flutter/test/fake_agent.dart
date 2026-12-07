@@ -80,6 +80,12 @@ case "$1 $2" in
     # The advice (a household made after the fix unless told otherwise);
     # "$D/no-rotation": an agent that stopped before these lines.
     if [ ! -f "$D/no-rotation" ]; then echo "rotation $(cat "$D/rotation" 2>/dev/null || echo none)"; echo "rotation-rollover $(cat "$D/rollover" 2>/dev/null || echo ok)"; fi
+    # SPEC 30.2: the relay's build and each device's report.
+    [ -f "$D/devices" ] && cat "$D/devices"
+    exit 0 ;;
+  "update check")
+    # SPEC 30.6: "$D/offer" holds what the agent would print.
+    if [ -f "$D/offer" ]; then cat "$D/offer"; else echo "up-to-date 0.15.0"; fi
     exit 0 ;;
   "device security-advice")
     [ "$4" = "--report" ] && { echo "$5" > "$D/reported"; echo avoid > "$D/rollover"; echo "report kept: the advice below takes it into account"; }

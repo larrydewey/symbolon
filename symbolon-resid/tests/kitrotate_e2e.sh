@@ -131,7 +131,8 @@ echo "kit replaced: rotate-recovery in force, re-shared to epoch 3 with the new 
 DEV3=$(printf '33333333\n\n' | run 120 "$BIN" device new "$W/dev3" 127.0.0.1 "$RP" --unprotected --fast-kdf) || fail "device new (recovering)"
 printf '\n' | run 600 "$BIN" device recover "$W/dev3" "$OLD" "$LOG" > "$W/recover-old.log" 2>&1 && fail "the old kit started a recovery"
 grep -q 'recover' "$W/recover-old.log" || fail "old kit: $(cat "$W/recover-old.log")"
-run 120 "$BIN" device status "$W/dev" | grep -q 'head sequence 3 .*pending 0' || fail "the old kit's recover reached the log"
+run 120 "$BIN" device status "$W/dev" > "$W/status-kr.log" 2>&1
+grep -q 'head sequence 3 .*pending 0' "$W/status-kr.log" || fail "the old kit's recover reached the log"
 printf '33333333\n' | run 300 "$BIN" device recover-release "$W/dev3" > "$W/rel-old.log" 2>&1 && fail "the cosigner released its half to the old kit"
 echo "old sheet: its recover is refused and nothing is released"
 

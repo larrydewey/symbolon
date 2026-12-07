@@ -80,6 +80,7 @@ class MainActivity : FlutterFragmentActivity() {
         }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "symbolon/platform").setMethodCallHandler { call, result ->
             if (Biometric.handle(this, call, result)) return@setMethodCallHandler
+            if (Updater.handle(this, call, result)) return@setMethodCallHandler
             when (call.method) {
                 "paths" -> result.success(platformPaths(this))
                 "keystore" -> result.success(KeystoreServer.info(this))
@@ -235,4 +236,5 @@ fun dnsServers(a: android.content.Context): List<String> {
 fun platformPaths(a: android.content.Context) = mapOf(
     "nativeLibraryDir" to a.applicationInfo.nativeLibraryDir,
     "filesDir" to a.filesDir.absolutePath,
+    "cacheDir" to a.cacheDir.absolutePath,
 )

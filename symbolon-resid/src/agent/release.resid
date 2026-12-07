@@ -1,0 +1,58 @@
+// Signed releases (SPEC 30.5): a release's SHA256SUMS is signed with the
+// project's Ed25519 release key (SHA256SUMS.sig, the signature in hex on
+// one line). Its public key is pinned here; an update whose checksums are
+// unsigned, or signed by any other key, is refused, wherever it came from
+// (the box, GitHub, a file).
+
+import "../types.resid";
+import "ed25519.resid";
+import "cose.resid";
+import "version.resid";
+
+// The release key's public half (made 2026-12-06; the private half is the
+// repository secret SYMBOLON_RELEASE_KEY).
+pub List(Int) release_key() { return cose_hex_decode("551b2965d1076ef2b57cf90c811c924ae02872ff77d664fdc1433149b914f33c"); }
+
+// Whether `sig_hex` signs `sums` under `key`.
+pub Bool sums_signed_by(Str sums, Str sig_hex, List(Int) key) {
+    Str s = str_trim(sig_hex);
+    return str_len(s) == 128 && hex_strict(s, 0) && verify_sig(sums, cose_hex_decode(s), key);
+}
+
+pub Bool sums_signed(Str sums, Str sig_hex) { return sums_signed_by(sums, sig_hex, release_key()); }
+
+Bool hex_strict(Str s, Int i) {
+    return i >= str_len(s) || (str_contains("0123456789abcdef", str_slice(s, i, i + 1)) && hex_strict(s, i + 1));
+}
+
+// The checksum SHA256SUMS gives for `name` (lowercase hex), "" for none.
+// Lines are "HEX  NAME" (sha256sum's format; "HEX *NAME" too).
+pub Str sum_for(Str sums, Str name) { return sum_in(str_split(sums, "\n"), name, 0); }
+
+Str sum_in(List(Str) ls, Str name, Int i) {
+    if (i >= ls.len()) { return ""; }
+    Str l = str_trim(ls[i]);
+    Int sp = str_index_of(l, " ", 0);
+    Str h = if (sp == 64) { str_to_lower(str_slice(l, 0, 64)) } else { "" };
+    Str rest = if (sp == 64) { str_trim(str_slice(l, 64, str_len(l))) } else { "" };
+    Str n = if (str_starts_with(rest, "*")) { str_slice(rest, 1, str_len(rest)) } else { rest };
+    return if (str_len(h) == 64 && hex_strict(h, 0) && n == name) { h } else { sum_in(ls, name, i + 1) };
+}
+
+// The release SHA256SUMS is for: the version in its file names
+// ("symbolon-vX.Y.Z-..." or "symbolon-vX.Y.Z.apk"), "" when none.
+pub Str sums_version(Str sums) {
+    Int i = str_index_of(sums, "symbolon-v", 0);
+    if (i < 0) { return ""; }
+    Str t = str_slice(sums, i + 10, str_len(sums));
+    Int e = version_end(t, 0);
+    return str_slice(t, 0, e);
+}
+
+Int version_end(Str t, Int i) {
+    return if (i < str_len(t) && str_contains("0123456789.", str_slice(t, i, i + 1)) && !(str_slice(t, i, i + 1) == "." && (i + 1 >= str_len(t) || !str_contains("0123456789", str_slice(t, i + 1, i + 2))))) { version_end(t, i + 1) } else { i };
+}
+
+// The asset an agent on this machine updates from.
+pub Str linux_asset(Str version, Str arch) { return "symbolon-v" + version + "-linux-" + arch; }
+pub Str apk_asset(Str version) { return "symbolon-v" + version + ".apk"; }

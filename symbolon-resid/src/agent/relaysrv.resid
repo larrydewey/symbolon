@@ -71,6 +71,7 @@ import "cose.resid";
 import "cbor.resid";
 import "httpserv.resid";
 import "clock.resid";
+import "version.resid";
 
 // `ca`: the trust anchor for the witnesses the relay asks for the time;
 // `store`: where it keeps everything (net/store.resid).
@@ -1142,6 +1143,10 @@ HttpReply handle(RelayCfg g, Store root, HttpRequest r) {
     if (kind == "mbox-open" && r.method == "POST" && p.len() == 3) { return http_reply_status(mbox_open_take(root, p[2], http_body_text(r), clock_now_seconds())); }
     if (kind == "mbox" || kind == "log") { return plain(root, r, p); }
     if (r.path == "/claim-key" && r.method == "GET") { return claim_key_reply(root); }
+    // SPEC 30.1, 30.2: the relay's build, and the household's reports.
+    if (r.path == "/version" && r.method == "GET") { return http_reply_text(200, "text/plain", agent_version()); }
+    if (r.path == "/report" && r.method == "POST") { return report_reply(root, who_of(g, root, r), http_body_text(r), clock_now_seconds()); }
+    if (r.path == "/reports" && r.method == "GET") { return reports_reply(root, who_of(g, root, r)); }
     if (kind == "claim" && r.method == "POST" && p.len() == 4) { return claim_reply(g, root, p[2], p[3], r.body); }
     if (p.len() != 3 || (kind != "blob" && kind != "list") || !blob_ok(p[2], 0)) { return http_reply_status(404); }
     Who w = who_of(g, root, r);
@@ -2082,4 +2087,54 @@ Str console_js() {
          + "}\n"
          + "show();\n"
          + "\n";
+}
+
+
+// ─── Device reports (SPEC 30.2) ────────────────────────────────
+// A device signed in says which build it runs and how far the security
+// update has got: "VERSION UPDATE_DONE REFRESH_DONE" (0 or 1 each). The
+// relay keeps the latest per party at "report/LOG/PARTY", with its own
+// clock's time, and gives a log's reports to any device of that log
+// signed in. Reports decide only when an agent waits and what it says
+// (SPEC 30.2): they are as untrusted as the relay itself.
+@requires(filesystem, network, clock(readonly), declassify)
+pub HttpReply report_reply(Store root, Who w, Str body, Int now) {
+    if (!w.on) { return http_reply_status(401); }
+    Str line = report_line(body, now);
+    if (str_len(line) == 0) { return http_reply_status(400); }
+    return if (st_text(root, report_key(w.log, w.party), line)) { http_reply_status(204) } else { http_reply_status(503) };
+}
+
+pub Str report_key(List(Int) log, List(Int) party) { return "report/" + hex_encode(log) + "/" + hex_encode(party); }
+
+// The stored line for a report body ("VERSION U R" or "VERSION U R W"),
+// or "" when the body is not one: "VERSION U R W TIME". W: the device is
+// waiting to join a key refresh (SPEC 30.3).
+pub Str report_line(Str body, Int now) {
+    List(Str) p = str_split(str_trim(body), " ");
+    if ((p.len() != 3 && p.len() != 4) || version_parts(p[0]).len() != 3 || !flag01(p[1]) || !flag01(p[2])) { return ""; }
+    if (p.len() == 4 && !flag01(p[3])) { return ""; }
+    return p[0] + " " + p[1] + " " + p[2] + " " + (if (p.len() == 4) { p[3] } else { "0" }) + f" {now}";
+}
+
+Bool flag01(Str f) { return f == "0" || f == "1"; }
+
+// "relay VERSION NOW" (NOW: the relay's clock, which the report times are
+// on) then one line per party of the device's log that reported:
+// "PARTY VERSION U R W TIME".
+@requires(filesystem, network, clock(readonly), declassify)
+pub HttpReply reports_reply(Store root, Who w) {
+    if (!w.on) { return http_reply_status(401); }
+    Str pre = "report/" + hex_encode(w.log) + "/";
+    List(Str) ks = st_list(root, pre, "", 64);
+    return http_reply_text(200, "text/plain", "relay " + agent_version() + f" {clock_now_seconds()}\n" + report_lines(root, ks, str_len(pre), 0, StrBuf()));
+}
+
+@requires(filesystem, network, clock(readonly), declassify)
+Str report_lines(Store root, List(Str) ks, Int skip, Int i, StrBuf acc) {
+    if (i >= ks.len()) { return acc.finish(); }
+    Str party = str_slice(ks[i], skip, str_len(ks[i]));
+    Str line = str_trim(st_read_text(root, ks[i]));
+    Bool ok = hex_ok(party, 0) && str_len(line) > 0;
+    return report_lines(root, ks, skip, i + 1, if (ok) { acc.push(party + " " + line + "\n") } else { acc });
 }

@@ -56,6 +56,8 @@ jobs:
           test -s "release-notes/$tag.md" || { echo "::error::release-notes/$tag.md is missing: $tag needs its notes to be released"; exit 1; }
           ext=$(jq -r .version symbolon-extension/manifest.json)
           [ "$ext" = "$v" ] || { echo "::error::the extension is $ext, the app $v"; exit 1; }
+          agent=$(sed -n 's/^pub Str agent_version() { return "\(.*\)"; }$/\1/p' symbolon-resid/src/agent/version.resid)
+          [ "$agent" = "$v" ] || { echo "::error::the agent (symbolon-resid/src/agent/version.resid) is $agent, the app $v"; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Publish

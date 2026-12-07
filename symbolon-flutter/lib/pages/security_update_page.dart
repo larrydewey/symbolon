@@ -15,7 +15,11 @@ import '../widgets.dart';
 class SecurityUpdatePage extends StatefulWidget {
   final App app;
   final bool refreshOnly;
-  const SecurityUpdatePage({super.key, required this.app, this.refreshOnly = false});
+
+  /// The household's other devices whose update is not done yet, by name
+  /// (SPEC 30.2): the refresh waits for them (SPEC 30.3).
+  final List<String> waitsFor;
+  const SecurityUpdatePage({super.key, required this.app, this.refreshOnly = false, this.waitsFor = const []});
 
   @override
   State<SecurityUpdatePage> createState() => _SecurityUpdatePageState();
@@ -38,7 +42,9 @@ class _SecurityUpdatePageState extends State<SecurityUpdatePage> {
     if (!(form.currentState?.validate() ?? false)) return;
     final app = widget.app;
     final r = await runTask(context, 'Finishing the security update', () => app.cli.securityUpdate(app.dir, pin.text, hasDuress ? duressPin.text : ''),
-        usually: widget.refreshOnly ? 'a few minutes' : 'a few minutes (keep your other devices at hand)');
+        usually: widget.waitsFor.isNotEmpty
+            ? 'up to 30 minutes, while it waits for ${widget.waitsFor.join(', ')} to finish the update'
+            : (widget.refreshOnly ? 'a few minutes' : 'a few minutes (keep your other devices at hand)'));
     if (!mounted) return;
     if (r.ok) Navigator.of(context).pop(true);
   }
@@ -52,11 +58,16 @@ class _SecurityUpdatePageState extends State<SecurityUpdatePage> {
         child: PageBody(children: [
           if (widget.refreshOnly)
             const Text('A fix to the signing software needs your household\'s keys refreshed once, with your cosigner. It takes a few minutes. '
-                'If you have other devices, open Symbolon on each and finish the update there too, at the same time: they take part.')
+                'If you have other devices, finish the update on each of them too, in any order, within 30 minutes: they take part.')
           else
             const Text('Your duress PIN shows only what you chose for it. On devices set up before this update it also held a key that '
                 'opens your shared folders. The update gives the duress PIN a key of its own and gives this device a new one. '
                 'Then it refreshes your household\'s keys once, with your cosigner.'),
+          if (widget.waitsFor.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Text('The refresh waits for ${widget.waitsFor.join(', ')}: finish the update there too, now or within 30 minutes.',
+                key: const Key('su-waits-for'), style: const TextStyle(fontWeight: FontWeight.w600)),
+          ],
           const SizedBox(height: 16),
           Field(pin, 'PIN', obscure: true, numeric: true, fieldKey: const Key('su-pin'), check: (s) => s.isEmpty ? 'Your PIN' : null),
           if (!widget.refreshOnly)

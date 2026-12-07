@@ -1,0 +1,80 @@
+// SPEC 30.2: device reports, as the relay stores them and as a device
+// reads them back to say which devices are behind.
+
+import "../types.resid";
+import "reportwire.resid";
+import "relaysrv.resid";
+import "version.resid";
+
+Party dev(Int n, Str label) {
+    return Party {.id = [n, n, n, n, n, n, n, n], .kind = party_kind_device(), .auth_key = [], .hpke_key = [], .label = label,
+                  .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
+}
+
+Party kit(Int n) {
+    return Party {.id = [n, n, n, n, n, n, n, n], .kind = party_kind_kit(), .auth_key = [], .hpke_key = [], .label = "kit",
+                  .attestation = NoAttestation, .sig2_key = [], .kem2_key = []};
+}
+
+test "the relay keeps a well-formed report with its own time, and nothing else" {
+    expect(report_line("0.15.0 1 0", 1700)).toEqual("0.15.0 1 0 0 1700");
+    expect(report_line(" 0.15.0 0 1 \n", 5)).toEqual("0.15.0 0 1 0 5");
+    expect(report_line("0.15.0 1 0 1", 9)).toEqual("0.15.0 1 0 1 9");
+    expect(report_line("0.15 1 0", 1)).toEqual("");
+    expect(report_line("0.15.0 2 0", 1)).toEqual("");
+    expect(report_line("0.15.0 1 0 999", 1)).toEqual("");
+    expect(report_line("0.15.0 1 0 1 1", 1)).toEqual("");
+    expect(report_line("0.15.0 1 0; rm", 1)).toEqual("");
+}
+
+test "a device reads the reports back; lines that are not reports are skipped" {
+    DeviceReports r = parse_reports("relay 0.15.0 500\n0101010101010101 0.15.0 1 1 1 100\nzz 0.15.0 1 1 0 100\n0202020202020202 0.12 1 1 0 5\n0303030303030303 0.15.0 1 1 100\n");
+    expect(r.ok).toBeTrue();
+    expect(r.relay).toEqual("0.15.0");
+    expect(r.now).toEqual(500);
+    expect(r.rs.len()).toEqual(1);
+    expect(r.rs[0].update_done).toBeTrue();
+    expect(r.rs[0].waiting).toBeTrue();
+    expect(r.rs[0].time).toEqual(100);
+    expect(parse_reports("<html>").ok).toBeFalse();
+    expect(parse_reports("relay 0.15.0\n").ok).toBeFalse();
+}
+
+DeviceReport waits(Int n, Bool w, Int t) { return DeviceReport {.party = dev(n, "").id, .version = "0.15.0", .update_done = true, .refresh_done = false, .waiting = w, .time = t}; }
+
+test "the leader starts the refresh only when every other device has said, within 90 s, that it waits to join" {
+    List(Party) ps = [dev(1, "phone"), kit(2), dev(3, "laptop"), dev(4, "")];
+    DeviceReports r = DeviceReports {.ok = true, .old_relay = false, .relay = "0.15.0", .now = 1000, .rs = [waits(3, true, 950), waits(4, true, 900)]};
+    // Device 4 said so 100 s ago: too long.
+    expect(devices_not_ready(ps, dev(1, "").id, r, 0, []).len()).toEqual(1);
+    expect(devices_not_ready(ps, dev(1, "").id, r, 0, [])[0]).toEqual("the device 0404040404040404");
+    DeviceReports r2 = DeviceReports {.ok = true, .old_relay = false, .relay = "0.15.0", .now = 1000, .rs = [waits(3, true, 950), waits(4, true, 920)]};
+    expect(devices_not_ready(ps, dev(1, "").id, r2, 0, []).len()).toEqual(0);
+    // Not waiting, or no report: not ready.
+    DeviceReports r3 = DeviceReports {.ok = true, .old_relay = false, .relay = "0.15.0", .now = 1000, .rs = [waits(3, false, 999)]};
+    expect(devices_not_ready(ps, dev(1, "").id, r3, 0, [])).toEqual(["\"laptop\"", "the device 0404040404040404"]);
+    expect(leader_name(ps, 0)).toEqual("\"phone\"");
+    expect(leader_name([kit(2), dev(3, "laptop")], 0)).toEqual("\"laptop\"");
+}
+
+test "the devices behind are the other devices without a finished update, named, the kit and this device left out" {
+    List(Party) ps = [dev(1, "phone"), kit(2), dev(3, "laptop"), dev(4, "tablet")];
+    List(DeviceReport) rs = [DeviceReport {.party = dev(3, "").id, .version = "0.14.1", .update_done = false, .refresh_done = false, .waiting = false, .time = 1000},
+                       DeviceReport {.party = dev(1, "").id, .version = "0.15.0", .update_done = true, .refresh_done = false, .waiting = false, .time = 1000}];
+    List(Str) b = devices_behind(ps, dev(1, "").id, rs, 1000 + 3 * 86400, 0, []);
+    expect(b.len()).toEqual(2);
+    expect(b[0]).toEqual("\"laptop\" (last seen with 0.14.1, 3 days ago)");
+    expect(b[1]).toEqual("\"tablet\" (no report: it runs a build older than 0.15.0, or has not been used since)");
+    List(DeviceReport) all = rs.concat([DeviceReport {.party = dev(3, "").id, .version = "0.15.0", .update_done = true, .refresh_done = false, .waiting = false, .time = 1}]);
+    expect(devices_behind(ps, dev(1, "").id, [all[1], all[2], DeviceReport {.party = dev(4, "").id, .version = "0.15.0", .update_done = true, .refresh_done = true, .waiting = false, .time = 1}], 2, 0, []).len()).toEqual(0);
+}
+
+test "status lists every device of the quorum with what it reported" {
+    List(Party) ps = [dev(1, "phone"), kit(2), dev(3, "Larry's laptop"), dev(5, "")];
+    List(DeviceReport) rs = [DeviceReport {.party = dev(1, "").id, .version = "0.15.0", .update_done = true, .refresh_done = true, .waiting = false, .time = 77}];
+    List(Str) ls = device_lines(ps, rs, 100, 0, []);
+    expect(ls.len()).toEqual(3);
+    expect(ls[0]).toEqual("device " + hex_encode(dev(1, "").id[0..8]) + " 0.15.0 update-done 77 phone");
+    expect(ls[1]).toEqual("device " + hex_encode(dev(3, "").id[0..8]) + " unknown update-unknown - Larry's laptop");
+    expect(ls[2]).toEqual("device " + hex_encode(dev(5, "").id[0..8]) + " unknown update-unknown -");
+}

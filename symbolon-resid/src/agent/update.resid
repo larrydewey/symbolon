@@ -1,0 +1,181 @@
+// Updates (SPEC 30.6, 30.7): which release this device should move to,
+// and on Linux `symbolon update`, which installs it after a confirmation.
+//
+// The household's relay says which build it runs (GET /version). A device
+// is offered that release when it is newer than the device's own: the box
+// is updated first (each release's notes ask that), so a device never
+// moves past the services it talks to. Only when the relay does not say
+// (no device here, a relay from before 0.15.0, the relay away) is the
+// project's latest release offered. Either way the files and their
+// SHA256SUMS come from the project's releases on GitHub, and nothing is
+// installed unless SHA256SUMS is signed by the pinned release key and the
+// file's SHA-256 is the one it lists (release.resid).
+
+import "../types.resid";
+import "../net/services.resid";
+import "tlsclient.resid";
+import "x509.resid";
+import "state.resid";
+import "device.resid";
+import "version.resid";
+import "release.resid";
+
+// The project's releases; SYMBOLON_RELEASES names another copy of them (a
+// mirror, a test). Whatever it serves must still be signed by the release key.
+@requires(environment)
+pub Str releases_base() {
+    Str e = environment.get("SYMBOLON_RELEASES");
+    return if (str_starts_with(e, "https://")) { e } else { "https://github.com/larrydewey/symbolon/releases" };
+}
+
+// What a device is offered. `version` "" when nothing is newer than this
+// build; `err` says why there was no answer at all.
+pub type Offer = { Str version; Str sums; Str source; Str err; };
+
+Offer no_offer(Str err) { return Offer {.version = "", .sums = "", .source = "", .err = err}; }
+
+// The relay's build, "" when it does not say.
+@requires(network, clock(readonly), declassify)
+pub Str relay_version(Endpoint e) {
+    HttpOut o = http_call_ep(e, "GET", "/version", []);
+    Str v = str_trim(http_text(o.body, 0, o.body.len()));
+    return if (o.status == 200 && version_parts(v).len() == 3) { v } else { "" };
+}
+
+// The release to move to (`mine` is this build), from the relay's word or
+// the latest release. `dir` is a device directory, or "" for none.
+@requires(filesystem, network, clock(readonly), declassify, environment)
+pub Offer update_offer(Str dir, Str mine) {
+    Option(DeviceConfig) oc = if (str_len(dir) == 0) { None } else { load_config(dir) };
+    Str box = match oc { None => "", Some(c) => relay_version(relay_ep(c)) };
+    if (str_len(box) > 0 && !version_older(mine, box)) { return no_offer(""); }
+    Str tag = if (str_len(box) > 0) { "download/v" + box } else { "latest/download" };
+    Str source = if (str_len(box) > 0) { "your relay runs " + box } else { "the latest release" };
+    HttpsGet s = https_follow(releases_base() + "/" + tag + "/SHA256SUMS", 0);
+    HttpsGet g = https_follow(releases_base() + "/" + tag + "/SHA256SUMS.sig", 0);
+    if (s.status != 200) { return no_offer("cannot read the release's checksums (" + https_why(s) + ")"); }
+    Str sums = http_text(s.bytes, 0, s.bytes.len());
+    Str v = sums_version(sums);
+    if (version_parts(v).len() != 3) { return no_offer("the release's checksums name no version"); }
+    // Not newer: nothing to install, signed or not.
+    if (!version_older(mine, v)) { return no_offer(""); }
+    if (str_len(box) > 0 && v != box) { return no_offer("the checksums are for " + v + ", not " + box); }
+    if (g.status != 200) { return no_offer("release " + v + " has no signature (SHA256SUMS.sig): not installing it"); }
+    if (!sums_signed(sums, http_text(g.bytes, 0, g.bytes.len()))) { return no_offer("release " + v + "'s checksums are not signed by the Symbolon release key: not installing it"); }
+    return Offer {.version = v, .sums = sums, .source = source, .err = ""};
+}
+
+Str https_why(HttpsGet g) { return if (str_len(g.err) > 0) { g.err } else { f"HTTP {g.status}" }; }
+
+// A GET over HTTPS (the system's CA certificates), following up to five
+// redirects: GitHub sends a release's files from another host.
+@requires(filesystem, network, clock(readonly), declassify, environment)
+pub HttpsGet https_follow(Str url, Int hops) {
+    HttpsGet g = tls_https_request(url, "", trust_store_add_pem(trust_store_empty(), cas_pem(system_cas(), 0)), ["http/1.1"], 120000, "GET", "User-Agent: symbolon\r\n", []);
+    Str to = header_of(g.head, "location");
+    if (g.status >= 300 && g.status < 400 && str_starts_with(to, "https://") && hops < 5) { return https_follow(to, hops + 1); }
+    return g;
+}
+
+// The CA certificates for public HTTPS (the first of these files there
+// is): SYMBOLON_CA or SYMBOLON_BREACH_CA (the app sets the latter on
+// Android, which keeps its roots one per file), else the system bundle.
+@requires(environment)
+pub List(Str) system_cas() { return [environment.get("SYMBOLON_CA"), environment.get("SYMBOLON_BREACH_CA"), "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem", "/etc/pki/tls/certs/ca-bundle.crt"]; }
+
+@requires(filesystem)
+Str cas_pem(List(Str) ps, Int i) {
+    if (i >= ps.len()) { return ""; }
+    Str t = if (str_len(ps[i]) == 0) { "" } else { filesystem.read_all(ps[i]) };
+    return if (str_len(t) > 0) { t } else { cas_pem(ps, i + 1) };
+}
+
+// A header's value from a response head ("" for none); names match in any case.
+pub Str header_of(Str head, Str name) { return header_in(str_split(head, "\n"), str_to_lower(name) + ":", 0); }
+
+Str header_in(List(Str) ls, Str key, Int i) {
+    if (i >= ls.len()) { return ""; }
+    Str l = str_trim(ls[i]);
+    return if (str_starts_with(str_to_lower(l), key)) { str_trim(str_slice(l, str_len(key), str_len(l))) } else { header_in(ls, key, i + 1) };
+}
+
+// This machine's architecture as the release names it ("" when unknown).
+@requires(filesystem)
+pub Str machine_arch() {
+    Str a = str_trim(filesystem.read_all("/proc/sys/kernel/arch"));
+    return if (a == "x86_64" || a == "aarch64") { a } else { "" };
+}
+
+// `symbolon update check [DIR]`: "update VERSION (WHY)" or "up-to-date
+// VERSION", then for the app the files' lines: "apk NAME SHA256" and
+// "url URL". Exit 0 either way; 1 when no answer could be had.
+@requires(filesystem, network, clock(readonly), declassify, environment)
+pub Int update_check(Str dir) {
+    Offer o = update_offer(dir, agent_version());
+    if (str_len(o.err) > 0) { eprintln("update: " + o.err); return 1; }
+    if (str_len(o.version) == 0) { println("up-to-date " + agent_version()); return 0; }
+    println("update " + o.version + " (" + o.source + "; this device runs " + agent_version() + ")");
+    Str apk = apk_asset(o.version);
+    println("apk " + apk + " " + sum_for(o.sums, apk));
+    println("url " + releases_base() + "/download/v" + o.version + "/" + apk);
+    return 0;
+}
+
+// `symbolon update [DIR] [--yes] [--to PATH]`: the agent at PATH (this
+// program, found on PATH when run by name) replaced with the offered
+// release's, after "Install? [y/N]" unless --yes. The old one is kept as
+// PATH.prev. Linux only.
+@requires(filesystem, network, clock(readonly), declassify, environment)
+pub Int update_install(Str dir, Bool yes, Str self) {
+    Str arch = machine_arch();
+    if (str_len(arch) == 0) { eprintln("update: this machine's architecture has no Linux build (x86_64 and aarch64 do)"); return 1; }
+    Str to = self_path(self);
+    if (str_len(to) == 0 || !filesystem.exists(to)) { eprintln("update: cannot tell where this program is: give --to PATH"); return 1; }
+    Offer o = update_offer(dir, agent_version());
+    if (str_len(o.err) > 0) { eprintln("update: " + o.err); return 1; }
+    if (str_len(o.version) == 0) { println("up-to-date " + agent_version()); return 0; }
+    Str name = linux_asset(o.version, arch);
+    Str want = sum_for(o.sums, name);
+    if (str_len(want) == 0) { eprintln("update: release " + o.version + " has no " + name); return 1; }
+    println("Symbolon " + o.version + " is available (" + o.source + "); this is " + agent_version() + ".");
+    if (!yes) {
+        eprintln("Install it at " + to + "? [y/N]");
+        Str a = str_to_lower(str_trim(resid_read_line()));
+        if (a != "y" && a != "yes") { println("update: not installed"); return 0; }
+    }
+    HttpsGet g = https_follow(releases_base() + "/download/v" + o.version + "/" + name, 0);
+    if (g.status != 200) { eprintln("update: cannot download " + name + " (" + https_why(g) + ")"); return 1; }
+    // The bytes are checked as downloaded, before anything is written.
+    if (hex_encode(sha256_bytes(g.bytes)) != want) { eprintln("update: " + name + " does not match its signed checksum: not installed"); return 1; }
+    Str tmp = to + ".new";
+    _ = filesystem.remove(tmp);
+    // Made here, exclusively (no file, and no link, may be at the path), so
+    // the write below goes into this new file and nowhere else.
+    File f = filesystem.create_new(tmp, 493);
+    if (!filesystem.is_open(f)) { eprintln("update: cannot create " + tmp); return 1; }
+    Bool wrote = filesystem.write_handle(f, g.bytes);
+    Bool closed = filesystem.close(f);
+    if (!wrote || !closed || hex_encode(filesystem.sha256(tmp)) != want) { _ = filesystem.remove(tmp); eprintln("update: cannot write " + tmp); return 1; }
+    _ = filesystem.remove(to + ".prev");
+    if (!filesystem.rename(to, to + ".prev")) { _ = filesystem.remove(tmp); eprintln("update: cannot move " + to + " aside"); return 1; }
+    if (!filesystem.rename(tmp, to)) { _ = filesystem.rename(to + ".prev", to); eprintln("update: cannot put the new build in place; the old one is back"); return 1; }
+    // And once more where it now is: anything changed between the check and
+    // the rename puts the old build back.
+    if (hex_encode(filesystem.sha256(to)) != want) { _ = filesystem.remove(to); _ = filesystem.rename(to + ".prev", to); eprintln("update: " + to + " changed while it was put in place; the old build is back"); return 1; }
+    println("update: Symbolon " + o.version + " installed at " + to + " (checked against the signed checksums; the old build is " + to + ".prev)");
+    return 0;
+}
+
+// Where this program is: `self` when it is a path, else found on PATH.
+@requires(filesystem, environment)
+pub Str self_path(Str self) {
+    if (str_contains(self, "/")) { return self; }
+    return on_path(str_split(environment.get("PATH"), ":"), self, 0);
+}
+
+@requires(filesystem)
+Str on_path(List(Str) ds, Str name, Int i) {
+    if (i >= ds.len()) { return ""; }
+    Str p = ds[i] + "/" + name;
+    return if (str_len(ds[i]) > 0 && filesystem.exists(p)) { p } else { on_path(ds, name, i + 1) };
+}

@@ -96,7 +96,8 @@ printf '11111111\n' | run 1800 "$BIN" device join "$W/dev2" "$DEV" "$W/dev2.prim
 echo "enrollment (re-share with fresh Paillier keys; a minute or two)..."
 printf '24682468\n' | run 1800 "$BIN" device enroll "$W/dev" "$DEV2" "$W/devrs.primes" > "$W/enroll.log" 2>&1 || fail "enroll"
 wait $JP || fail "join"
-run 120 "$BIN" device status "$W/dev2" | grep -q "protected on $C0" || fail "the enrollment changed the vault OPRF key"
+run 120 "$BIN" device status "$W/dev2" > "$W/status2.log" 2>&1
+grep -q "protected on $C0" "$W/status2.log" || fail "the enrollment changed the vault OPRF key: $(grep -v '^device ' "$W/status2.log" | tail -6)"
 [ "$(current "$W/dev2" 11111111)" = "$(hx 'battery staple')" ] || fail "the enrolled device does not open the protected item: $(show "$W/dev2" 11111111)"
 [ "$(current "$W/dev" 24682468)" = "$(hx 'battery staple')" ] || fail "the first device at epoch 2: $(show "$W/dev" 24682468)"
 echo "protected: both devices open it after the enrollment (the same k_v)"

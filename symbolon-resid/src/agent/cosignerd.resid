@@ -221,13 +221,50 @@ List(Remote) without_party(List(Remote) rs, List(Int) p, Int i, List(Remote) acc
 // child_sec() and exits. Paths may not contain spaces (the command is split
 // on them; no shell runs). A child that cannot load the cosigner exits 2,
 // and the supervisor stops.
-@requires(filesystem, process, provision)
+@requires(filesystem, process, provision, clock)
 pub Int cosignerd_serve(Str dir, Str primes_file, Str self) {
     Option(Cosigner) oc = load(dir);
     return match oc {
         None => fail_msg("cosigner: not set up"),
-        Some(_) => supervise(self + " cosigner serve-for " + dir + " " + (if (str_len(primes_file) == 0) { "-" } else { primes_file }) + f" {child_sec()}")
+        Some(_) => serve_with_jobs(self, dir, if (str_len(primes_file) == 0) { "-" } else { primes_file })
     };
+}
+
+// The mailbox loop's children one after another, and beside them (SPEC
+// 30.4) the re-share jobs they leave, each in its own process. The marker
+// names this process, so a job is left only while it runs.
+@requires(filesystem, process, provision, clock)
+Int serve_with_jobs(Str self, Str dir, Str pf) {
+    _ = filesystem.write_all(dir + "/.reshare-runner", proc_self_id());
+    Result(Int, RegionError) r = spawn (process, clock, filesystem) { return reshare_jobs(self + " cosigner reshare-run " + dir + " " + pf, dir); };
+    return supervise(self + " cosigner serve-for " + dir + " " + pf + f" {child_sec()}");
+}
+
+@requires(process, clock, filesystem)
+Int reshare_jobs(Str cmd, Str dir) {
+    _ = if (str_len(str_trim(filesystem.read_all(dir + "/reshare-job"))) > 0) { process.run(cmd) } else { 0 };
+    _ = clock_sleep_ms(1000);
+    return reshare_jobs(cmd, dir);
+}
+
+// "PID STARTTIME" of the process whose /proc/PID/stat is `stat`, "" for none.
+pub Str proc_id_of(Str stat) {
+    List(Str) a = str_split(stat, ") ");
+    if (a.len() < 2) { return ""; }
+    List(Str) f = str_split(a[a.len() - 1], " ");
+    Str pid = str_trim(str_split(stat, " ")[0]);
+    return if (f.len() > 19 && str_len(pid) > 0) { pid + " " + f[19] } else { "" };
+}
+
+@requires(filesystem)
+pub Str proc_self_id() { return proc_id_of(filesystem.read_all("/proc/self/stat")); }
+
+// Whether the process `id` ("PID STARTTIME") still runs.
+@requires(filesystem)
+pub Bool proc_alive(Str id) {
+    List(Str) p = str_split(id, " ");
+    if (p.len() != 2 || !str_is_int(p[0])) { return false; }
+    return proc_id_of(filesystem.read_all("/proc/" + p[0] + "/stat")) == id;
 }
 
 pub Int child_sec() { return 60; }
@@ -350,6 +387,8 @@ Cosigner handle_all(Cosigner c, List(Got) gs, Int i, List(List(UInt(64))) primes
     // the alert requests the cosigner refuses. Never a duress-key
     // registration, a kit release, an event signature or a re-share.
     Bool dt = !peer_key(c, gs[i].from, gs[i].key);
+    // SPEC 30.4: a re-share running in its own process finishes first.
+    Bool settled = !after_reshare_msg(w) || reshare_settled(c.dir, clock_now_seconds() + 180);
     if (dt && !duress_packet(w)) { eprintln("cosigner: refused a request under a duress transport key"); return handle_all(c, gs, i + 1, primes, primes2); }
     Cosigner h = match w {
         WKeygen(inv) => on_keygen(c, gs[i].from, inv, rest, primes),
@@ -988,10 +1027,88 @@ Cosigner reshare_decide(Cosigner c, List(Int) from, ReshareInvite inv, VerifiedH
 @requires(network, filesystem, declassify, clock)
 Cosigner run_reshare(Cosigner c, ReshareInvite inv, Quorum q, CgConfig old, CosignerState s, List(Got) early, List(List(UInt(64))) primes) {
     _ = put_secret_file(c.dir + "/state.cbor", cbor_of_state(s));
+    // SPEC 30.4: under `cosigner serve`, the session runs in a process of
+    // its own (`cosigner reshare-run`), so signing goes on meanwhile. The
+    // job: the invitation, the share dealt from and the root key, then the
+    // marker naming the session, written last.
+    // One job waits at a time (beside the one running, if any); another
+    // invitation meanwhile is dropped, and its device asks again.
+    Bool runner = proc_alive(str_trim(filesystem.read_all(c.dir + "/.reshare-runner")));
+    if (runner && str_len(str_trim(filesystem.read_all(c.dir + "/reshare-job"))) > 0) {
+        return cos_fail(c, "re-share " + hex_encode(inv.session_id[0..8]) + " dropped: another is waiting to run");
+    }
+    if (runner) {
+        Bool ok = put_secret_file(c.dir + "/reshare-job.invite", match to_cbor(inv) { Ok(x) => x, Err(_) => [] })
+            && put_secret_file(c.dir + "/reshare-job.old", cg_cfg_encode(old))
+            && filesystem.write_bytes(c.dir + "/reshare-job.root", q.root_pubkey)
+            && filesystem.write_all(c.dir + "/reshare-job", hex_encode(inv.session_id));
+        if (ok) { println("cosigner: re-share " + hex_encode(inv.session_id[0..8]) + " handed to its own process"); return c; }
+    }
+    return run_reshare_session(c, inv, q.root_pubkey, old, early, primes);
+}
+
+// `symbolon cosigner reshare-run DIR PRIMES` (run by `serve` beside its
+// mailbox loop, SPEC 30.4): the job the loop left, if any. The marker is
+// emptied before the session starts, so a run that dies is not started again.
+@requires(network, filesystem, declassify, clock, provision)
+pub Int cosignerd_reshare_run(Str dir, Str primes_file) {
+    Option(Cosigner) oc = load(dir);
+    Str sid = str_trim(filesystem.read_all(dir + "/reshare-job"));
+    if (str_len(sid) == 0) { return 0; }
+    // All of the job is read before the marker is emptied: the loop writes
+    // a next job only into an empty marker, so it cannot change these
+    // files while they are read.
+    Option(ReshareInvite) oi = invite_of(get_file(dir + "/reshare-job.invite"));
+    Option(CgConfig) oo = cg_cfg_decode(get_file(dir + "/reshare-job.old"));
+    List(Int) root = filesystem.read_bytes(dir + "/reshare-job.root");
+    _ = filesystem.write_all(dir + "/reshare-job", "");
+    return match oc {
+        None => 2,
+        Some(c) => match oi {
+            None => fail_msg("cosigner: the re-share job's invitation does not decode"),
+            Some(inv) => match oo {
+                None => fail_msg("cosigner: the re-share job's share does not decode"),
+                Some(old) => if (hex_encode(inv.session_id) != sid) { fail_msg("cosigner: the re-share job is not the one its marker names") } else {
+                    // Signed in at the relay first, as each turn of the
+                    // mailbox loop is: a post without a mail session is refused.
+                    run_job(dir, cos_mail_ready(c), inv, root, old, primes_line(if (primes_file == "-") { "" } else { primes_file }, 1))
+                }
+            }
+        }
+    };
+}
+
+// The session, with reshare-job.running naming this process while it
+// runs: the mailbox loop waits for it before it takes what the devices
+// send after a re-share (its kit key, its vault OPRF dealing, its reshare
+// event), which needs the outcome this process keeps at its end.
+@requires(network, filesystem, declassify, clock)
+Int run_job(Str dir, Cosigner c, ReshareInvite inv, List(Int) root, CgConfig old, List(List(UInt(64))) primes) {
+    _ = filesystem.write_all(dir + "/reshare-job.running", proc_self_id());
+    Cosigner done = run_reshare_session(c, inv, root, old, [], primes);
+    _ = filesystem.remove(dir + "/reshare-job.running");
+    return 0;
+}
+
+// Whether no re-share session runs in its own process (one that died
+// counts as none), waiting for it up to `deadline` (seconds).
+@requires(filesystem, clock)
+pub Bool reshare_settled(Str dir, Int deadline) {
+    if (!proc_alive(str_trim(filesystem.read_all(dir + "/reshare-job.running")))) { return true; }
+    if (clock_now_seconds() > deadline) { return false; }
+    _ = clock_sleep_ms(500);
+    return reshare_settled(dir, deadline);
+}
+
+// The messages that come after a re-share and need its outcome.
+Bool after_reshare_msg(Packet w) { return match w { WKitKey(_) => true, WKvDeal(_) => true, WSignEvent(_) => true, _ => false }; }
+
+@requires(network, filesystem, declassify, clock)
+Cosigner run_reshare_session(Cosigner c, ReshareInvite inv, List(Int) root_pubkey, CgConfig old, List(Got) early, List(List(UInt(64))) primes) {
     Int new_id = pos1(inv.new_parties, c.cfg.party, 0);
     // The share dealt from (dealing_cfg), at its own x-coordinate.
     RsCtx rc = RsCtx {.self = if (has_int(inv.receivers, new_id, 0)) { new_id } else { 0 }, .old_self = if (has_int(inv.dealers, old.id, 0)) { old.id } else { 0 },
-        .dealers = inv.dealers, .receivers = inv.receivers, .offline = inv.offline, .degree = inv.degree, .old = [old], .root = q.root_pubkey,
+        .dealers = inv.dealers, .receivers = inv.receivers, .offline = inv.offline, .degree = inv.degree, .old = [old], .root = root_pubkey,
         .session_id = inv.session_id, .seed = random_bytes(32), .primes = primes};
     return match rs_start(rc) {
         Err(e) => cos_fail(c, "re-share start: " + e.why),

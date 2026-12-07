@@ -5658,6 +5658,186 @@ server holds no administrator key.
 administrator's own machine (127.0.0.1, behind a token) with everything
 verified by that device, each audit event marked verified or broken.
 
+## 30. Updates
+
+A household is as current as its oldest party. On 2026-12-06 a household
+moved its box and one phone to 0.14 while a laptop device still ran a
+build three releases old; nothing said so until the household's key
+refresh (Section 30.3) waited on the laptop and failed. This section makes
+every party say which build it runs, makes the box offer each release to
+the household's devices, and makes the steps that need every device wait
+for them by name.
+
+### 30.1 Versions
+
+The agent carries its release version (`agent_version()`, `X.Y.Z`), the
+same as the app's (`pubspec.yaml`) and the extension's; the release
+workflow refuses a release whose three differ. `symbolon version` prints
+it. Versions compare numerically, part by part.
+
+### 30.2 Device reports
+
+A device tells its relay which build it runs. After each `device` command
+that succeeded, while it holds a live relay session (no PIN, no sign-in
+for this), and at most once a day unless the report changed, it posts
+`POST /report` with the body
+
+    VERSION U R [W]
+
+(`W` 1 while the device waits to join a key refresh, 30.3; `U` 1 when the security update of 0.14 has run, so the device's
+transport key will not move again for it; `R` 1 when its share is past
+the fix's key refresh). A device that starts a key refresh reports first,
+signing in if it must (under the real PIN only). The relay keeps the
+latest report of each party of each log, with the time it arrived by the
+relay's clock, and gives a log's reports to a party of that log signed in
+(`GET /reports`): a first line `relay VERSION NOW` (the relay's own build
+and clock), then `PARTY VERSION U R W TIME` per report. A device that never reported is
+not listed.
+
+The relay is untrusted (Section 20.1) and so are the reports: a report
+only decides when the agent waits and what it tells the person, never what
+it signs or which keys it accepts. A relay that lies about them can delay
+a refresh or a notice, or start a refresh that then fails as it would
+have without the check; it can do neither for a party it cannot already
+withhold messages from.
+
+`device status` prints `relay-version VERSION`, then one line per device
+of the quorum, `device ID VERSION STATE TIME LABEL`: ID the party's first
+8 bytes in hex, STATE `update-done`, `update-due` or (with VERSION
+`unknown` and TIME `-`) `update-unknown` for a device that never
+reported, and the label last since it may hold spaces. The app lists the
+devices on an older build than the relay's, or with no report.
+
+### 30.3 The key refresh waits for every device
+
+A key refresh (re-share to the same parties, SPEC 11.3) needs every
+online party, and each must hold the others' current transport keys for
+its whole run. The security update of 0.14 moves a device's transport key
+(Section 14.2) and then runs the household's one refresh; a device that
+updated while another device's refresh was under way could not open that
+refresh's invitation, sealed to its old key, and the refresh failed.
+
+So a device whose own update is done reports it (30.2), then starts or
+joins the refresh only when the reports say every other device of the
+quorum has finished its update too. Until then it names the ones that have
+not (`waiting for "laptop" (last seen with 0.14.1, 3 days ago) to finish
+the security update: run it there now ...`), checks again every 20
+seconds, and after 30 minutes gives up with nothing changed, naming them
+again. A relay that keeps no reports (one from before them, which answers
+404) is not waited on: the refresh starts at once, as before. A relay that
+is away or failing is waited for like a device. The 30 minutes count from
+when the device first began waiting (kept in `refresh.wait-since`), so
+reading the log again, or reports that keep changing, do not start them
+over.
+
+A device that had to wait reads the log again before it goes on, since
+the devices it waited for moved their transport keys meanwhile: the
+invitation is then sealed to each device's current key.
+
+Then one device leads: the first device of the quorum (removed parties
+left out), always. The others only join, never lead, so two refreshes can
+no longer run at once, and the devices may be started in any order,
+minutes apart:
+
+- A joining device reads its mailbox from where it stands when it begins
+  to wait, so an invitation from an earlier refresh that was given up is
+  never taken, and says every 20 seconds that it waits (the report's
+  fourth field, W = 1). It joins the first invitation that comes, and gives
+  up after 30 minutes naming the leader (`waiting for "phone" to start the
+  refresh: finish the update there too`).
+- The leader invites only when every other device has said it waits
+  within the last 90 seconds (by the relay's clock, which `GET /reports`
+  gives in its first line), checking every 10 seconds and naming the ones
+  it waits for; it gives up after 30 minutes. Its invitation therefore
+  comes after each joiner began reading.
+
+Before this, every device waited 120 seconds for an invitation and then
+led its own refresh, and a device read its mailbox from a mark that each
+signature moved to the end of the mailbox: an invitation that came before
+the second device started, or before a signature on it, was never seen,
+and the two devices ran two refreshes that both failed (2026-12-06, twice).
+With a relay that keeps no reports the devices still do as before. The
+app allows the whole update 60 minutes.
+
+A device that moves its transport key while a refresh is under way still
+cannot open that refresh's messages; the refresh times out and runs again
+when the device's update is done.
+
+### 30.4 The cosigner keeps signing during a refresh
+
+The cosigner checks a re-share's invitation in its mailbox loop as before
+(the log, the plan, the requesting device's signature) and records its
+session there; the session itself, which waits up to 30 minutes for the
+other parties' rounds, runs in a process of its own beside that loop. A
+refresh that is slow or dead never holds up a signature again: before
+this, the loop ran the session itself, and every signing request waited
+behind it (2026-12-06: Pylon's logins failed for half an hour behind a
+refresh whose devices had given up). `cosigner serve` runs the jobs its
+loop leaves (`cosigner reshare-run DIR PRIMES`), one at a time: one job
+may wait while another runs, and an invitation that comes while one is
+waiting is dropped (its device asks again). Without `cosigner serve` (a
+loop run by itself), the loop runs the session itself, as before.
+
+What the devices send after a re-share and that needs its outcome (the
+kit key, the vault OPRF dealing, the reshare event to cosign) waits in the
+loop, up to 3 minutes, while a session runs in its own process
+(`reshare-job.running` names that process): taken earlier, before the
+session had kept its pending files, it was refused as "without a pending
+re-share" and the refresh failed.
+
+### 30.5 Signed releases
+
+Each release's `SHA256SUMS` is signed with the release key, an Ed25519
+key kept only as a secret of the repository's release workflow:
+`SHA256SUMS.sig` holds the 64-byte signature over the file's exact bytes,
+in hex. The agent and the app pin the public key; an update is installed
+only when `SHA256SUMS.sig` verifies under it and the file's SHA-256 is the
+one SHA256SUMS lists for its name. A checksum from the place the file came
+from proves nothing; the signature is what ties the file to this project.
+
+Replacing the release key needs a release, signed with the old key, whose
+agent pins the new one.
+
+### 30.6 Where updates come from
+
+The household's relay says which build it runs (`GET /version`, no
+session). A device is offered that release when it is newer than its own:
+the box is updated first (each release's notes ask for that), so a device
+never moves past the services it talks to, and updating the box is what
+offers the update to every device. Only when the relay does not say (a
+relay from before 0.15.0, the relay away, no device set up) is the
+project's latest release offered.
+
+The files and their `SHA256SUMS` and `SHA256SUMS.sig` come from the
+project's releases on GitHub (`releases/download/vX.Y.Z/NAME`; the latest
+through `releases/latest/download/NAME`). The box does not keep copies: it
+is a static program in an empty image, without the CA certificates to
+fetch them or a way to serve tens of megabytes without holding them in
+memory. Where the bytes come from does not matter to their checking: a
+device never installs a file it did not check itself as in 30.5. A release
+that is not newer than the device's own is not offered, signed or not.
+
+`symbolon update check [DIR]` prints `update X.Y.Z (WHY; this device runs
+A.B.C)`, then `apk NAME SHA256` and `url URL` for the app, or `up-to-date
+A.B.C`; it exits 1 only when it got no answer. The app runs it once a day
+and on every start.
+
+### 30.7 Installing
+
+Nothing installs unasked. The app shows `Symbolon X.Y.Z is available`
+on its home page, with the device's own version; one tap downloads the
+file, checks it (30.5) and hands it to Android's installer, which asks
+again. On Linux, `symbolon update [DIR] [--yes] [--to PATH]` asks `Install
+it at PATH? [y/N]` (unless `--yes`), downloads the agent for its machine
+(`/proc/sys/kernel/arch`: x86_64 or aarch64), checks it, keeps the old one
+as `PATH.prev` and puts the new one in its place. PATH is this program
+(found on `PATH` when it was run by name).
+
+The app also shows the household's devices that are behind (30.2): "Your
+laptop runs 0.12.1: update it", since an old device is the one that holds
+the others back.
+
+
 ---
 
 ## Appendix A. Red-team audit of draft 1

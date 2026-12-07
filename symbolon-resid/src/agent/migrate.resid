@@ -68,6 +68,8 @@ import "crypto.resid";
 import "clock.resid";
 import "cose.resid";
 import "../vault/vault.resid";
+import "reportwire.resid";
+import "version.resid";
 
 // ─── What the user reported (DIR/security-reports) ──────────────
 // `device security-advice DIR --report lost|cosigner`: a device of the
@@ -494,7 +496,32 @@ Int reshare_in_force(Str dir, DeviceConfig c, Unlocked u, CgConfig x, LogView v,
     if (mem.rotated_to.len() > 0) { return dfail("a recovery kit replacement is under way: finish it first (`symbolon device kit renew " + dir + "`); its re-share is the key refresh"); }
     List(Remote) others = other_devices(kept_parties(q.parties, mem.removed, 0, []), c.party, 0, []);
     if (others.len() == 0) { return lead(dir, c, u, x, v.vh, q, mem, pin, primes); }
+    // SPEC 30.3: not while another device has yet to move its transport
+    // key (its own security update): an invitation sealed to its old key
+    // would not open once it had. This device says it is ready first.
+    _ = report_now(dir, c, u, true);
+    Str held = wait_for_devices(dir, c, u, kept_parties(q.parties, mem.removed, 0, []), wait_since(dir), refresh_wait_s(), "");
+    // Having waited, the log is read again: the devices waited for moved
+    // their transport keys meanwhile, and the view above holds the old ones.
+    if (held == waited()) { return reshare_with_log(dir, c, pin, primes); }
+    if (str_len(held) > 0) { return dfail("security re-share: " + held); }
     Local me = Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
+    // SPEC 30.3: with a relay that keeps reports, one device leads (the
+    // first of the quorum) and the others only join, in whatever order
+    // they are started: each joiner says it waits (and from which point of
+    // its mailbox it reads), and the leader invites only once all have.
+    List(Party) np = kept_parties(q.parties, mem.removed, 0, []);
+    DeviceReports r0 = reports_at(relay_session(dir, c, u));
+    if (!r0.old_relay) {
+        if (first_device(np, c.party, 0)) {
+            Str nr = wait_ready(dir, c, u, np, clock_now_seconds(), "");
+            return if (str_len(nr) > 0) { dfail("security re-share: " + nr) } else { lead(dir, c, u, x, v.vh, q, mem, pin, primes) };
+        }
+        Endpoint mep = mail_ep(dir, c, u);
+        println("security re-share: waiting for " + leader_name(np, 0) + " to start the refresh: finish the update there too (\"Finish the update\" in the app, or `symbolon device security-update DIR`), now or within 30 minutes");
+        return join_when_invited(dir, c, u, mep, me, others, q, mem, pin, primes, Cursor {.party = c.party, .next = mailbox_end(mep, c.party, c.mbox_next)}, clock_now_seconds(), leader_name(np, 0));
+    }
+    // A relay from before reports: as before 0.15.0.
     Int wait = if (first_device(q.parties, c.party, 0)) { 0 } else { invite_wait_s() };
     if (wait > 0) { println(f"security re-share: waiting up to {wait} s for another of your devices to start it..."); }
     Waited w = wait_wire(mail_ep(dir, c, u), me, others, Cursor {.party = c.party, .next = c.mbox_next}, clock_now_seconds(), wait, 1);
@@ -503,6 +530,52 @@ Int reshare_in_force(Str dir, DeviceConfig c, Unlocked u, CgConfig x, LogView v,
         None => lead(dir, c, u, x, v.vh, q, mem, pin, primes),
         Some(p) => match p { WReshare(inv) => join_refresh(dir, c, u, inv, w, q, mem, pin, primes), _ => lead(dir, c, u, x, v.vh, q, mem, pin, primes) }
     };
+}
+
+// The leader's wait (SPEC 30.3): until every other device of `np` has
+// said, in the last 90 s, that it waits to join; "" then, else why it
+// gave up (after 30 minutes). Names the ones it waits for, again when that
+// changes.
+@requires(filesystem, network, device, declassify, clock, environment)
+Str wait_ready(Str dir, DeviceConfig c, Unlocked u, List(Party) np, Int since, Str said) {
+    DeviceReports r = reports_at(relay_session(dir, c, u));
+    if (r.old_relay) { return ""; }
+    List(Str) not_ready = if (r.ok) { devices_not_ready(np, c.party, r, 0, []) } else { ["the relay (it does not give your devices' reports)"] };
+    if (not_ready.len() == 0) { return ""; }
+    Str who = str_join(not_ready, ", ");
+    if (who != said) { println("security re-share: this device leads the refresh; waiting for " + who + " to join: finish the update there too (\"Finish the update\" in the app, or `symbolon device security-update DIR`)"); }
+    if (clock_now_seconds() - since > refresh_wait_s()) {
+        return "gave up after " + f"{refresh_wait_s() / 60}" + " minutes waiting for " + who + " to join; nothing changed. Finish the update there, and here again.";
+    }
+    _ = clock_sleep_ms(10000);
+    return wait_ready(dir, c, u, np, since, who);
+}
+
+// A joiner's wait (SPEC 30.3): it says every 20 s that it waits, and reads
+// its mailbox from where it stood when it began waiting, so the leader's
+// invitation, sent only after that, is never missed and an older one (from
+// a refresh given up) is never taken. Never leads.
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+Int join_when_invited(Str dir, DeviceConfig c, Unlocked u, Endpoint mep, Local me, List(Remote) others, Quorum q, Membership mem, Str pin, Str primes, Cursor cur, Int since, Str leader) {
+    _ = report_waiting(dir, c, u);
+    Waited w = wait_wire(mep, me, others, cur, clock_now_seconds(), 20, 1);
+    Option(Packet) ow = w.w;
+    return match ow {
+        Some(p) => match p { WReshare(inv) => join_refresh(dir, c, u, inv, w, q, mem, pin, primes), _ => dfail("security re-share: an unexpected message") },
+        None => if (clock_now_seconds() - since > refresh_wait_s()) {
+            dfail("security re-share: gave up after " + f"{refresh_wait_s() / 60}" + " minutes waiting for " + leader + " to start the refresh; nothing changed. Finish the update there, and here again.")
+        } else { join_when_invited(dir, c, u, mep, me, others, q, mem, pin, primes, w.cur, since, leader) }
+    };
+}
+
+// "Waiting to join a key refresh" (the report's fourth field), under the
+// device's relay session; report.sent is left as it was.
+@requires(filesystem, network, device, declassify, clock, environment)
+Bool report_waiting(Str dir, DeviceConfig c, Unlocked u) {
+    Endpoint e = relay_session(dir, c, u);
+    if (str_len(e.token) == 0) { return false; }
+    HttpOut o = http_call_ep(e, "POST", "/report", utf8(report_body(dir) + " 1"));
+    return o.status == 204;
 }
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
@@ -538,4 +611,97 @@ Int done_or(Str dir, Int r) {
 List(Int) cos_id_of(Result(VerifiedHead, SymbolonError) rv) {
     Party p = match rv { Ok(vh) => cosigner_of(vh.head.quorum.parties, 0) else { none_party() }, Err(_) => none_party() };
     return p.id;
+}
+
+// ─── Device reports (SPEC 30.2) ────────────────────────────────
+// What this device reports: "VERSION UPDATE_DONE REFRESH_DONE".
+@requires(filesystem)
+pub Str report_body(Str dir) {
+    Str u = if (security_update_due(dir)) { "0" } else { "1" };
+    Str r = if (reshare_due_here(dir)) { "0" } else { "1" };
+    return agent_version() + " " + u + " " + r;
+}
+
+// Posts this device's report under its relay session (signed in first
+// under the real PIN when it has none), at most once a day unless it
+// changed. False when it could not (no session, an older relay).
+@requires(filesystem, network, device, declassify, clock, environment)
+pub Bool report_now(Str dir, DeviceConfig c, Unlocked u, Bool force) {
+    if (u.kind != 1 || c.log_id.len() == 0) { return false; }
+    Str body = report_body(dir);
+    List(Str) last = str_split(str_trim(filesystem.read_all(dir + "/report.sent")), "|");
+    Bool same = last.len() == 2 && last[0] == body && str_parse_int(last[1]) + 86400 > clock_now_seconds();
+    if (same && !force) { return true; }
+    Endpoint e = relay_session(dir, c, u);
+    if (str_len(e.token) == 0) { return false; }
+    HttpOut o = http_call_ep(e, "POST", "/report", utf8(body));
+    return o.status == 204 && filesystem.write_all(dir + "/report.sent", body + f"|{clock_now_seconds()}");
+}
+
+
+// How long the key refresh waits for the other devices' updates (SPEC
+// 30.3): within the app's 60 minutes for the whole security update.
+pub Int refresh_wait_s() { return 1800; }
+
+// When this device began waiting for the others: kept in the device
+// directory, so the wait after reading the log again (or a relay whose
+// reports keep changing) does not start a new 30 minutes.
+@requires(filesystem, clock)
+Int wait_since(Str dir) {
+    Int now = clock_now_seconds();
+    Int kept = str_parse_int(str_trim(filesystem.read_all(dir + "/refresh.wait-since")));
+    if (kept > 0 && kept <= now && now - kept < refresh_wait_s() + 300) { return kept; }
+    _ = filesystem.write_all(dir + "/refresh.wait-since", f"{now}");
+    return now;
+}
+
+// What wait_for_devices returns when it had to wait and then every device
+// was ready.
+Str waited() { return "\x01waited"; }
+
+// Waits until every other device of `ps` has reported its security update
+// done; "" then (or at once when the relay keeps no reports: one from
+// before them), else why it gave up. Says who it waits for, again when
+// that changes.
+@requires(filesystem, network, device, declassify, clock, environment)
+Str wait_for_devices(Str dir, DeviceConfig c, Unlocked u, List(Party) ps, Int since, Int limit, Str said) {
+    DeviceReports r = reports_at(relay_session(dir, c, u));
+    if (r.old_relay) { return if (str_len(said) > 0) { waited() } else { "" }; }
+    // A relay that is away or failing is not taken to mean "everyone is
+    // ready": the device waits for it as for a device.
+    if (!r.ok) {
+        if (said != "-") { println("security re-share: cannot read your devices' reports from the relay; trying again every 20 seconds"); }
+        if (clock_now_seconds() - since > limit) { return "gave up after " + f"{limit / 60}" + " minutes: the relay did not give your devices' reports. Nothing changed; try again later."; }
+        _ = clock_sleep_ms(20000);
+        return wait_for_devices(dir, c, u, ps, since, limit, "-");
+    }
+    List(Str) behind = devices_behind(ps, c.party, r.rs, clock_now_seconds(), 0, []);
+    if (behind.len() == 0) { return if (str_len(said) > 0) { waited() } else { "" }; }
+    Str who = str_join(behind, ", ");
+    if (who != said) { println("security re-share: waiting for " + who + " to finish the security update: run it there now (`symbolon device security-update DIR`, or \"Finish the update\" in the app)"); }
+    if (clock_now_seconds() - since > limit) {
+        return "gave up after " + f"{limit / 60}" + " minutes waiting for " + who + " to finish the security update; nothing changed. Run the update there, then here again.";
+    }
+    _ = clock_sleep_ms(20000);
+    return wait_for_devices(dir, c, u, ps, since, limit, who);
+}
+
+// After any command that succeeded: the report under the session this
+// device already has (no PIN, no sign-in), when it changed or is a day
+// old. Quiet: a relay that is away or older only means no report.
+@requires(filesystem, network, clock, declassify)
+pub Bool report_quietly(Str dir) {
+    Option(DeviceConfig) oc = load_config(dir);
+    return match oc { None => false, Some(c) => c.log_id.len() > 0 && report_with_token(dir, c) };
+}
+
+@requires(filesystem, network, clock, declassify)
+Bool report_with_token(Str dir, DeviceConfig c) {
+    Str body = report_body(dir);
+    List(Str) last = str_split(str_trim(filesystem.read_all(dir + "/report.sent")), "|");
+    if (last.len() == 2 && last[0] == body && str_parse_int(last[1]) + 86400 > clock_now_seconds()) { return true; }
+    Str t = live_token(dir + "/relay.token");
+    if (str_len(t) == 0) { return false; }
+    HttpOut o = http_call_ep(Endpoint {.host = c.relay_host, .port = c.relay_port, .ca = c.ca, .token = t, .public_only = false}, "POST", "/report", utf8(body));
+    return o.status == 204 && filesystem.write_all(dir + "/report.sent", body + f"|{clock_now_seconds()}");
 }

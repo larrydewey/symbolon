@@ -44,5 +44,7 @@ echo "tests/bitwarden_e2e.sh: $(tests/bitwarden_e2e.sh 2>&1 | grep -E "PASS|FAIL
 echo "tests/lastpass_e2e.sh: $(tests/lastpass_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"
 echo "tests/duress_alert_e2e.sh: $(tests/duress_alert_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"
 echo "tests/upgrade_e2e.sh (OLD=an older release's binary): $(tests/upgrade_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"
+echo "tests/upgrade2_e2e.sh (OLD=an older release's binary): $(tests/upgrade2_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"
+echo "tests/upgrade2_e2e.sh, leader last (OLD=...): $(ORDER=reverse tests/upgrade2_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"
 echo "tests/fido_usb.sh (by hand, a key plugged in): $(tests/fido_usb.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"
 exit $fail

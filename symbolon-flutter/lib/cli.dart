@@ -250,6 +250,9 @@ class SymbolonCli {
 
   Future<CliResult> status(String dir) => run(['device', 'status', dir], timeout: const Duration(minutes: 2));
 
+  /// Whether a newer release is offered (SPEC 30.6): see [UpdateOffer].
+  Future<CliResult> updateCheck(String dir) => run(['update', 'check', dir], timeout: const Duration(minutes: 3));
+
   /// The security update (D-4): the PIN, then the duress PIN ("" when this
   /// device has none). The duress profile gets a transport key of its own
   /// and the device a new one, published in the log.
@@ -257,7 +260,7 @@ class SymbolonCli {
   /// fix: a re-share with the cosigner (and the other devices, which join
   /// when they run it), so it may take a while.
   Future<CliResult> securityUpdate(String dir, String pin, String duressPin) =>
-      run(['device', 'security-update', dir], input: [pin, duressPin], timeout: const Duration(minutes: 40));
+      run(['device', 'security-update', dir], input: [pin, duressPin], timeout: const Duration(minutes: 60));
 
   /// What to do after the Paillier nonce fix, in plain words, one line each.
   Future<CliResult> securityAdvice(String dir) => run(['device', 'security-advice', dir], timeout: const Duration(minutes: 2));
@@ -737,9 +740,18 @@ class DeviceStatus {
   /// verified log and its own files; the relay supplies none of it.
   final String? rotation;
   final String? rollover;
+
+  /// The relay's build and each device of the household with what it last
+  /// reported (SPEC 30.2); empty when the relay gave no reports.
+  final String? relayVersion;
+  final List<DeviceReport> devices;
   const DeviceStatus(
       {required this.party, required this.unprotected, this.keystore = false, this.log, this.sequence, this.epoch, this.parties, this.threshold, this.pending, this.protectedItems = false,
-      this.securityUpdate = false, this.securityReshare, this.rotation, this.rollover});
+      this.securityUpdate = false, this.securityReshare, this.rotation, this.rollover, this.relayVersion, this.devices = const []});
+
+  /// The household's devices, other than this one, that have not finished
+  /// the security update: the ones a key refresh waits for.
+  List<DeviceReport> get behind => devices.where((d) => !party.startsWith(d.id) && !d.updateDone).toList();
 
   /// The key refresh still has to run (or wait for an update elsewhere).
   bool get refreshDue => securityReshare != null && securityReshare != 'done' && securityReshare != 'unknown';
@@ -783,7 +795,62 @@ class DeviceStatus {
       securityReshare: r.field('security-reshare'),
       rotation: r.field('rotation'),
       rollover: r.field('rotation-rollover'),
+      relayVersion: r.field('relay-version'),
+      devices: r.lines.map(DeviceReport.parse).whereType<DeviceReport>().toList(),
     );
+  }
+}
+
+/// A line `device ID VERSION STATE TIME [LABEL]` of `device status`: ID is
+/// the party's first 8 bytes in hex, VERSION "unknown" and STATE
+/// update-unknown for a device that never reported (a build before 0.15.0,
+/// or one not used since), TIME the report's (Unix seconds, "-" for none).
+class DeviceReport {
+  final String id, version, label;
+  final bool updateDone, reported;
+  final int? time;
+  const DeviceReport(this.id, this.version, this.label, {required this.updateDone, required this.reported, this.time});
+
+  String get name => label.isEmpty ? 'Device $id' : label;
+
+  static DeviceReport? parse(String line) {
+    final m = RegExp(r'^device ([0-9a-f]{16}) (\S+) (update-done|update-due|update-unknown) (\d+|-)(?: (.*))?$').firstMatch(line.trim());
+    if (m == null) return null;
+    return DeviceReport(m.group(1)!, m.group(2)!, (m.group(5) ?? '').trim(),
+        updateDone: m.group(3) == 'update-done', reported: m.group(3) != 'update-unknown', time: int.tryParse(m.group(4)!));
+  }
+}
+
+/// Whether version [a] ("X.Y.Z") is older than [b]; false when either is
+/// not a version.
+bool versionOlder(String a, String b) {
+  List<int>? parts(String v) {
+    final p = v.split('.').map(int.tryParse).toList();
+    return p.length == 3 && p.every((x) => x != null) ? p.cast<int>() : null;
+  }
+
+  final x = parts(a), y = parts(b);
+  if (x == null || y == null) return false;
+  for (var i = 0; i < 3; i++) {
+    if (x[i] != y[i]) return x[i] < y[i];
+  }
+  return false;
+}
+
+/// What `symbolon update check` offers (SPEC 30.6): a newer release, with the
+/// APK's name, its SHA-256 from the signed checksums, and where to get it.
+class UpdateOffer {
+  final String version, why, apk, sha256, url;
+  const UpdateOffer(this.version, this.why, this.apk, this.sha256, this.url);
+
+  /// null when up to date, or when the agent's answer is not complete.
+  static UpdateOffer? parse(CliResult r) {
+    if (!r.ok) return null;
+    final u = RegExp(r'^(\S+) \((.*)\)$').firstMatch(r.field('update') ?? '');
+    final a = (r.field('apk') ?? '').split(' ');
+    final url = r.field('url') ?? '';
+    if (u == null || a.length != 2 || !RegExp(r'^[0-9a-f]{64}$').hasMatch(a[1]) || !url.startsWith('https://')) return null;
+    return UpdateOffer(u.group(1)!, u.group(2)!, a[0], a[1], url);
   }
 }
 

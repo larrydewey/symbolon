@@ -209,6 +209,9 @@ jobs:
           sha256sum "$APK_NAME.apk" >> sums.new
           sort -k2 sums.new > SHA256SUMS
           gh release upload "$TAG" SHA256SUMS --clobber -R "$REPO"
+          # A signature over the old checksums no longer holds: sign.yml
+          # signs the release again once every asset is attached.
+          gh release delete-asset "$TAG" SHA256SUMS.sig -y -R "$REPO" 2>/dev/null || true
 
       - name: Remove signing material
         if: always()

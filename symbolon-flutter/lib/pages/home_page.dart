@@ -1,8 +1,12 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
 import '../brand.dart';
+import '../breach.dart';
 import '../cli.dart';
+import '../updater.dart';
 import '../widgets.dart';
 import 'autofill_card.dart';
 import 'devices_page.dart';
@@ -28,6 +32,9 @@ class _HomePageState extends State<HomePage> {
   CliResult? result;
   bool loading = true;
   List<Openings> unusual = const [];
+  UpdateOffer? offer;
+  double? downloading;
+  String? updateProblem;
 
   @override
   void initState() {
@@ -44,6 +51,44 @@ class _HomePageState extends State<HomePage> {
       loading = false;
     });
     await _openings(r);
+    await _update();
+  }
+
+  // SPEC 30.6: whether a newer release is offered (asked once a day).
+  // On Android the agent needs the phone's roots and DNS servers to reach
+  // the releases (as for the breach check); offline, nothing is offered.
+  Future<void> _update({bool force = false}) async {
+    final app = widget.app;
+    final Map<String, String> env;
+    try {
+      env = await breachEnv(app.settings);
+    } on StateError {
+      return;
+    }
+    final o = await Updater.check(SymbolonCli(app.settings.binary, env: {...app.settings.agentEnv, ...env}), app.dir, force: force);
+    if (mounted) setState(() => offer = o);
+  }
+
+  // SPEC 30.7: one tap downloads and checks the APK, then Android's
+  // installer asks before installing it.
+  Future<void> _install(UpdateOffer o) async {
+    if (!await Updater.canInstall()) {
+      setState(() => updateProblem = 'Allow Symbolon to install updates in the setting that opens, then tap Update again.');
+      await Updater.openSettings();
+      return;
+    }
+    setState(() {
+      downloading = 0;
+      updateProblem = null;
+    });
+    final why = await Updater.install(o, progress: (f) {
+      if (mounted) setState(() => downloading = f);
+    });
+    if (!mounted) return;
+    setState(() {
+      downloading = null;
+      updateProblem = why;
+    });
   }
 
   // Protected openings well above a device's usual (SPEC 18.10.4): shown on
@@ -62,6 +107,50 @@ class _HomePageState extends State<HomePage> {
   Future<void> setup() async {
     await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SetupPage(app: widget.app)));
     refresh();
+  }
+
+  // The household's other devices on an older build than the relay's (or
+  // with no report at all): SPEC 30.2.
+  List<DeviceReport> _older(DeviceStatus s) {
+    final relay = s.relayVersion;
+    if (relay == null) return const [];
+    return s.devices.where((d) => !s.party.startsWith(d.id) && (!d.reported || versionOlder(d.version, relay))).toList();
+  }
+
+  Widget _updateCard(BuildContext context, UpdateOffer o) {
+    final t = Theme.of(context).textTheme;
+    return Card(
+      key: const Key('update-available'),
+      margin: const EdgeInsets.only(bottom: 16),
+      color: Color.alphaBlend(Colors.blue.withValues(alpha: 0.12), Theme.of(context).colorScheme.surfaceContainerLow),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(children: [
+            const Icon(Icons.system_update, color: Colors.blue),
+            const SizedBox(width: 12),
+            Expanded(child: Text('Symbolon ${o.version} is available', style: t.titleMedium)),
+          ]),
+          const SizedBox(height: 8),
+          Text('${o.why[0].toUpperCase()}${o.why.substring(1)}.', key: const Key('update-why')),
+          if (!Platform.isAndroid) ...[
+            const SizedBox(height: 8),
+            const Text('Install it with `symbolon update`.'),
+          ],
+          if (updateProblem != null) ...[
+            const SizedBox(height: 8),
+            Text(updateProblem!, key: const Key('update-problem'), style: const TextStyle(color: Colors.red)),
+          ],
+          if (Platform.isAndroid) ...[
+            const SizedBox(height: 12),
+            if (downloading != null)
+              LinearProgressIndicator(value: downloading == 0 ? null : downloading)
+            else
+              WideButton('Update', key: const Key('install-update'), tonal: true, onPressed: () => _install(o)),
+          ],
+        ]),
+      ),
+    );
   }
 
   @override
@@ -146,6 +235,28 @@ class _HomePageState extends State<HomePage> {
               ]),
             ),
           ),
+          if (offer != null) _updateCard(context, offer!),
+          if (_older(s).isNotEmpty)
+            Card(
+              key: const Key('devices-behind'),
+              margin: const EdgeInsets.only(bottom: 16),
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Row(children: [
+                    const Icon(Icons.devices_other, color: Colors.orange),
+                    const SizedBox(width: 12),
+                    Expanded(child: Text('Update your other devices', style: t.titleMedium)),
+                  ]),
+                  const SizedBox(height: 8),
+                  for (final d in _older(s))
+                    Text(d.reported ? '${d.name} runs Symbolon ${d.version}: update it.' : '${d.name} has not reported since it last ran: it runs a build before 0.15.0, or has not been used. Update it.',
+                        key: Key('behind-${d.id}')),
+                  const SizedBox(height: 4),
+                  const Text('An older device can hold the others back: a security update waits for every device.'),
+                ]),
+              ),
+            ),
           if (s.securityUpdate)
             Card(
               key: const Key('security-update'),
@@ -164,7 +275,7 @@ class _HomePageState extends State<HomePage> {
                       'and a minute.'),
                   const SizedBox(height: 12),
                   WideButton('Finish the update', key: const Key('start-security-update'), tonal: true, onPressed: () async {
-                    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SecurityUpdatePage(app: widget.app)));
+                    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SecurityUpdatePage(app: widget.app, waitsFor: s.behind.map((d) => d.name).toList())));
                     refresh();
                   }),
                 ]),
@@ -187,9 +298,13 @@ class _HomePageState extends State<HomePage> {
                   ]),
                   const SizedBox(height: 8),
                   Text(refreshSummary(s.securityReshare ?? 'due'), key: const Key('security-refresh-text')),
+                  if (s.behind.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text('It waits for: ${s.behind.map((d) => d.name).join(', ')}. Finish the update there too.', key: const Key('security-refresh-waits')),
+                  ],
                   const SizedBox(height: 12),
                   WideButton('Finish the update', key: const Key('start-security-refresh'), tonal: true, onPressed: () async {
-                    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SecurityUpdatePage(app: widget.app, refreshOnly: true)));
+                    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SecurityUpdatePage(app: widget.app, refreshOnly: true, waitsFor: s.behind.map((d) => d.name).toList())));
                     refresh();
                   }),
                 ]),

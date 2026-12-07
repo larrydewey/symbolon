@@ -1,5 +1,8 @@
 // symbolon: the Linux command-line agent and its services.
 //
+//   symbolon version                           the release this agent belongs to (SPEC 30.1)
+//   symbolon update check [DIR]                 whether a newer release is offered (SPEC 30.6)
+//   symbolon update [DIR] [--yes] [--to PATH]   install it on Linux, after a confirmation (SPEC 30.7)
 //   symbolon relay serve DIR PORT [--tls CERT KEY] [--bind ADDR] [--ca FILE] [--store SPEC] [--store-ca FILE]
 //       the sync service (SPEC 20.1, 29.4, 29.9); --console-origin https://HOST:PORT serves the console (29.10); --name HOST:PORT[,...]: the names devices reach the relay at, bound into their sign-in (29.4),
 //       required (or --console-origin) unless --insecure-any-name takes any name a device signs; --store: a directory (DIR by default),
@@ -181,6 +184,8 @@ import "net/services.resid";
 import "net/store.resid";
 import "agent/state.resid";
 import "agent/device.resid";
+import "agent/version.resid";
+import "agent/update.resid";
 import "agent/kitcli.resid";
 import "agent/cosignerd.resid";
 import "agent/vaultcli.resid";
@@ -499,6 +504,8 @@ Int main() {
     // The reminders follow a command that succeeded only: a failed one's
     // own error stays its last line, which is what the app shows.
     _ = rc == 0 && remind();
+    // SPEC 30.2: the device's report, when it changed or is a day old.
+    _ = rc == 0 && args.get(1) == "device" && str_len(device_dir_arg(3)) > 0 && report_quietly(device_dir_arg(3));
     return rc;
 }
 
@@ -553,6 +560,11 @@ Int main_cmd() {
     Str a1 = args.get(1);
     Str a2 = args.get(2);
     Int n = args.count();
+    // SPEC 30.1: the release this agent belongs to.
+    if (a1 == "version" && n == 2) { println(agent_version()); return 0; }
+    // SPEC 30.6, 30.7: whether a newer release is offered, and installing it.
+    if (a1 == "update" && a2 == "check" && n <= 4) { return update_check(if (n == 4) { args.get(3) } else { "" }); }
+    if (a1 == "update" && a2 != "check") { return update_install(if (positional(2) > 2) { args.get(2) } else { "" }, has_flag("--yes", 2), if (str_len(flag_arg("--to", 1, 2)) > 0) { flag_arg("--to", 1, 2) } else { args.get(0) }); }
     if (a1 == "home" && a2 == "init" && n >= 5) {
         Int hp = positional(4);
         return home_init(args.get(3), arg_list(4, hp, ListBuf()), if (str_len(flag_arg("--ports", 1, hp)) > 0) { str_parse_int(flag_arg("--ports", 1, hp)) } else { home_default_base() },
@@ -601,6 +613,7 @@ Int main_cmd() {
     if (a1 == "cosigner" && a2 == "secure" && positional(3) == 4 && has_flag("--fast-kdf", 4) && !fast_kdf_allowed()) { eprintln("cosigner: --fast-kdf is for tests only (it makes the passphrase easy to guess from a copy of the cosigner's files): it needs SYMBOLON_TEST_FAST_KDF=1"); return 1; }
     if (a1 == "cosigner" && a2 == "secure" && positional(3) == 4) { return cos_secure(args.get(3), seal_opts(4)); }
     if (a1 == "cosigner" && a2 == "status" && n == 4) { return cos_status(args.get(3)); }
+    if (a1 == "cosigner" && a2 == "reshare-run" && n == 5) { return cosignerd_reshare_run(args.get(3), args.get(4)); }
     if (a1 == "cosigner" && a2 == "serve-for" && n == 6) { return cosignerd_serve_for(args.get(3), args.get(4), str_parse_int(args.get(5))); }
     if (a1 == "device" && a2 == "new" && n >= 6) { return device_new(args.get(3), args.get(4), str_parse_int(args.get(5)), has_flag("--unprotected", 6), has_flag("--keystore", 6), has_flag("--fast-kdf", 6), ca_text()); }
     if (a1 == "device" && a2 == "init" && (n == 8 || n == 10)) {

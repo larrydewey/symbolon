@@ -14,6 +14,9 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- Updates (SPEC 30.7): one tap hands a checked APK to the installer,
+         which asks before installing. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <uses-feature android:name="android.hardware.location" android:required="false"/>
     <!-- Apps that may use the SSH agent service (SPEC 16.1.1): Symbolon's own
          signer, or one listed in res/values/ssh_agent_callers.xml. -->
@@ -132,6 +135,7 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <receiver android:name=".InstallReceiver" android:exported="false"/>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

@@ -696,7 +696,7 @@ List(Str) list_from(Endpoint e, Str prefix, Str after, List(Str) acc) {
     return if (more) { list_from(e, prefix, page[page.len() - 1], all) } else { all };
 }
 
-Str text_of_body(List(Int) b, Int i, StrBuf acc) {
+pub Str text_of_body(List(Int) b, Int i, StrBuf acc) {
     if (i >= b.len()) { return acc.finish(); }
     return text_of_body(b, i + 1, acc.push(str_from_code(b[i])));
 }

@@ -1,0 +1,37 @@
+// The release this agent belongs to (SPEC 30.1): the same as the app's
+// pubspec.yaml version and the extension's manifest, which the release
+// workflow checks. Raised with them for every release.
+pub Str agent_version() { return "0.15.0"; }
+
+// Whether version `a` is older than `b` ("X.Y.Z", compared part by part as
+// numbers). Anything not of that form counts as older than every version.
+pub Bool version_older(Str a, Str b) {
+    List(Int) x = version_parts(a);
+    List(Int) y = version_parts(b);
+    if (y.len() != 3) { return false; }
+    if (x.len() != 3) { return true; }
+    return parts_older(x, y, 0);
+}
+
+Bool parts_older(List(Int) x, List(Int) y, Int i) {
+    if (i >= 3) { return false; }
+    if (x[i] != y[i]) { return x[i] < y[i]; }
+    return parts_older(x, y, i + 1);
+}
+
+// The three numbers of "X.Y.Z", or [] when it is not that.
+pub List(Int) version_parts(Str v) {
+    List(Str) p = str_split(str_trim(v), ".");
+    if (p.len() != 3 || !all_digits(p, 0)) { return []; }
+    return [str_parse_int(p[0]), str_parse_int(p[1]), str_parse_int(p[2])];
+}
+
+Bool all_digits(List(Str) p, Int i) {
+    if (i >= p.len()) { return true; }
+    return str_len(p[i]) > 0 && str_len(p[i]) <= 6 && digits_only(p[i], 0) && all_digits(p, i + 1);
+}
+
+Bool digits_only(Str s, Int i) {
+    if (i >= str_len(s)) { return true; }
+    return str_contains("0123456789", str_slice(s, i, i + 1)) && digits_only(s, i + 1);
+}

@@ -1,0 +1,24 @@
+// SPEC 30.1: the agent's version and how versions compare.
+
+import "version.resid";
+
+test "versions compare part by part as numbers" {
+    expect(version_older("0.12.1", "0.14.0")).toBeTrue();
+    expect(version_older("0.9.9", "0.10.0")).toBeTrue();
+    expect(version_older("0.14.0", "0.14.0")).toBeFalse();
+    expect(version_older("1.0.0", "0.99.99")).toBeFalse();
+    expect(version_older("0.14.10", "0.14.9")).toBeFalse();
+}
+
+test "anything not X.Y.Z is older than every version, and nothing is older than it" {
+    expect(version_older("", "0.1.0")).toBeTrue();
+    expect(version_older("0.14", "0.14.0")).toBeTrue();
+    expect(version_older("0.14.0-rc1", "0.14.0")).toBeTrue();
+    expect(version_older("0.14.0", "garbage")).toBeFalse();
+    expect(version_parts(" 0.14.2 ").len()).toEqual(3);
+    expect(version_parts("a.b.c").len()).toEqual(0);
+}
+
+test "the agent's version is of that form" {
+    expect(version_parts(agent_version()).len()).toEqual(3);
+}

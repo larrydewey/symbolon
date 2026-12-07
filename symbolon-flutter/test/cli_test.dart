@@ -197,4 +197,50 @@ void main() {
     expect(r.code, 124);
     expect(r.problem, 'timed out');
   });
+
+  test('status lists each device with its report (SPEC 30.2), labels with spaces kept whole', () {
+    const party = '0101010101010101aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    final s = DeviceStatus.parse(CliResult(0, [
+      'security-reshare due',
+      'party $party',
+      'profile UNPROTECTED',
+      'log 00',
+      'head sequence 3 epoch 2 parties 4 threshold 2 pending 0',
+      'relay-version 0.15.0',
+      'device 0101010101010101 0.15.0 update-done 1700000000 phone',
+      "device 0303030303030303 0.14.1 update-due 1690000000 Larry's laptop",
+      'device 0505050505050505 unknown update-unknown -',
+      'device nothex 0.15.0 update-done 1 x',
+    ].join('\n'), ''))!;
+    expect(s.relayVersion, '0.15.0');
+    expect(s.devices.map((d) => d.name), ['phone', "Larry's laptop", 'Device 0505050505050505']);
+    expect(s.devices[1].updateDone, isFalse);
+    expect(s.devices[1].time, 1690000000);
+    expect(s.devices[2].reported, isFalse);
+    expect(s.devices[2].time, isNull);
+    // This device (party 0101...) is never one the refresh waits for.
+    expect(s.behind.map((d) => d.id), ['0303030303030303', '0505050505050505']);
+  });
+
+  test('an update offer needs the version, a 64-hex checksum and an https URL', () {
+    const sum = '2222222222222222222222222222222222222222222222222222222222222222';
+    final o = UpdateOffer.parse(CliResult(0, 'update 0.15.0 (your relay runs 0.15.0; this device runs 0.14.2)\n'
+        'apk symbolon-v0.15.0.apk $sum\nurl https://github.com/larrydewey/symbolon/releases/download/v0.15.0/symbolon-v0.15.0.apk\n', ''))!;
+    expect(o.version, '0.15.0');
+    expect(o.why, 'your relay runs 0.15.0; this device runs 0.14.2');
+    expect(o.apk, 'symbolon-v0.15.0.apk');
+    expect(o.sha256, sum);
+    expect(UpdateOffer.parse(CliResult(0, 'up-to-date 0.15.0\n', '')), isNull);
+    expect(UpdateOffer.parse(CliResult(1, '', 'update: release 0.15.0 has no signature')), isNull);
+    expect(UpdateOffer.parse(CliResult(0, 'update 0.15.0 (x)\napk a.apk zz\nurl https://x/a.apk\n', '')), isNull);
+    expect(UpdateOffer.parse(CliResult(0, 'update 0.15.0 (x)\napk a.apk $sum\nurl http://x/a.apk\n', '')), isNull);
+  });
+
+  test('versions compare by number, not as text', () {
+    expect(versionOlder('0.9.0', '0.10.0'), isTrue);
+    expect(versionOlder('0.14.2', '0.15.0'), isTrue);
+    expect(versionOlder('0.15.0', '0.15.0'), isFalse);
+    expect(versionOlder('1.0.0', '0.99.99'), isFalse);
+    expect(versionOlder('unknown', '0.15.0'), isFalse);
+  });
 }

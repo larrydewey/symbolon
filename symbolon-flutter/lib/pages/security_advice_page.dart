@@ -99,5 +99,5 @@ String refreshSummary(String state) => switch (state) {
         'The key refresh is waiting for your cosigner to be updated. Whoever runs your cosigner (your Symbolon Home box, or your provider) must install the update first; then finish the update here again.',
       'waiting-device' => 'The key refresh is waiting for another of your devices to be updated. Update Symbolon on each of your devices, then finish the update here again.',
       _ => 'Symbolon needs to refresh your household\'s keys once after a fix to its signing software. It takes your PIN and a few minutes with your cosigner. '
-          'If you have other devices, finish the update on each of them at the same time.',
+          'If you have other devices, finish the update on each of them too, in any order, within 30 minutes.',
     };

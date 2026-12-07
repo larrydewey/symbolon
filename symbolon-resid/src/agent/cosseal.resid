@@ -267,7 +267,7 @@ pub Bool cos_ready(Str dir, Str pass_flag, Str run_base) {
 }
 
 // `symbolon cosigner serve DIR [PRIMES] [--passphrase-file FILE] [--run DIR]`.
-@requires(filesystem, environment, device, declassify, process, provision)
+@requires(filesystem, environment, device, declassify, process, provision, clock)
 pub Int cos_serve(Str dir, Str primes_file, Str self, Str pass_flag, Str run_base) {
     if (!filesystem.exists(dir + "/cosigner.cbor")) { eprintln("cosigner: not set up"); return 1; }
     if (!cos_lock(dir)) { eprintln("cosigner: " + dir + " is in use by another `cosigner serve` or `cosigner secure` (" + cos_lock_file(dir) + ")"); return 1; }
@@ -287,25 +287,7 @@ pub Int cos_serve(Str dir, Str primes_file, Str self, Str pass_flag, Str run_bas
 
 pub Str cos_lock_file(Str dir) { return dir + "/.serve.lock"; }
 
-// "PID STARTTIME" of the process whose /proc/PID/stat is `stat`, "" for none.
-pub Str proc_id_of(Str stat) {
-    List(Str) a = str_split(stat, ") ");
-    if (a.len() < 2) { return ""; }
-    List(Str) f = str_split(a[a.len() - 1], " ");
-    Str pid = str_trim(str_split(stat, " ")[0]);
-    return if (f.len() > 19 && str_len(pid) > 0) { pid + " " + f[19] } else { "" };
-}
-
-@requires(filesystem)
-pub Str proc_self_id() { return proc_id_of(filesystem.read_all("/proc/self/stat")); }
-
-// Whether the process `id` ("PID STARTTIME") still runs.
-@requires(filesystem)
-pub Bool proc_alive(Str id) {
-    List(Str) p = str_split(id, " ");
-    if (p.len() != 2 || !str_is_int(p[0])) { return false; }
-    return proc_id_of(filesystem.read_all("/proc/" + p[0] + "/stat")) == id;
-}
+// proc_id_of, proc_self_id and proc_alive: in cosignerd.resid.
 
 // The lock taken (or held already) by this process; false when a live
 // process holds it, or this process cannot tell who it is.
