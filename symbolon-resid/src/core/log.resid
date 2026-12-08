@@ -959,6 +959,12 @@ LogState apply_effect(LogState s, EventBody body, List(Int) event_digest, List(L
             .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
             .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
             .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed },
+        RekeyBody(nq) => LogState {
+            .quorum = nq, .policy = s.policy, .recovery_digests = s.recovery_digests,
+            .proposed = s.proposed, .removed = s.removed, .pending = s.pending,
+            .vetoes = s.vetoes, .prev_digest = s.prev_digest, .next_seq = s.next_seq,
+            .last_time = s.last_time, .last_cosigs = s.last_cosigs, .rotated_to = s.rotated_to,
+            .key_times = s.key_times, .slots = s.slots, .suite = s.suite, .vetoed = s.vetoed, .applied = s.applied, .timed = s.timed, .time_signed = s.time_signed },
         ReshareBody(nq) => LogState {
             .quorum = nq, .policy = s.policy, .recovery_digests = s.recovery_digests,
             .proposed = [], .removed = [], .pending = s.pending,
@@ -1467,6 +1473,45 @@ List(Party) with_hpke(List(Party) ps, List(Int) id, List(Int) k, Int i, ListBuf(
     return with_hpke(ps, id, k, i + 1, acc.push(q));
 }
 
+// SPEC 31.2: a new household key. Only the root, the epoch (the next) and
+// the key generation's transcript change: the same parties with the same
+// keys and labels, the same threshold, the vault OPRF commitments kept.
+// Signed by every online party of the quorum (every device and the
+// cosigner: each holds a share of the new key), and applied at once.
+Result(LogState, SymbolonError) do_rekey(LogState s, SignedEvent e, List(Int) dig, Quorum nq) {
+    if (!quorum_ok(nq)) { return refuse("malformed quorum"); }
+    if (bytes_eq(nq.root_pubkey, s.quorum.root_pubkey)) { return refuse("rekey kept the root key"); }
+    if (nq.epoch != s.quorum.epoch + 1) { return refuse("rekey epoch is not the next epoch"); }
+    if (nq.t != s.quorum.t) { return refuse("rekey changed the threshold"); }
+    if (!same_parties(s.quorum.parties, nq.parties, 0)) { return refuse("rekey changed the parties"); }
+    if (!kv_kept(s.quorum, nq)) { return refuse("rekey changed or dropped the vault OPRF key (C_0)"); }
+    if (bytes_eq(nq.transcript_digest, s.quorum.transcript_digest)) { return refuse("rekey kept the old key generation's transcript"); }
+    if (s.rotated_to.len() > 0) { return refuse("rekey during a recovery kit replacement"); }
+    List(List(Int)) signers = valid_signers(e.sigs, s.quorum.parties, false, e.encoded, 0, [], s.suite, e.sigs2);
+    List(Party) online = online_parties(s.quorum.parties, 0, []);
+    if (signers_in(signers, online, 0, 0) < online.len()) { return refuse("rekey not signed by every device and the cosigner"); }
+    return Ok(apply_effect(s, e.payload.body, dig, e.payload.next_recovery_key_digests));
+}
+
+Bool same_attestation(AttestationRef a, AttestationRef b) {
+    return match a {
+        NoAttestation => match b { NoAttestation => true, _ => false },
+        Attested(x) => match b { Attested(y) => x.format == y.format && bytes_eq(x.digest, y.digest), _ => false }
+    };
+}
+
+// The same parties, in the same order, each with the same id, kind, keys,
+// label and attestation.
+Bool same_parties(List(Party) a, List(Party) b, Int i) {
+    if (a.len() != b.len()) { return false; }
+    if (i >= a.len()) { return true; }
+    Party x = a[i];
+    Party y = b[i];
+    Bool same = bytes_eq(x.id, y.id) && x.kind == y.kind && bytes_eq(x.auth_key, y.auth_key) && bytes_eq(x.hpke_key, y.hpke_key)
+        && x.label == y.label && bytes_eq(x.sig2_key, y.sig2_key) && bytes_eq(x.kem2_key, y.kem2_key) && same_attestation(x.attestation, y.attestation);
+    return same && same_parties(a, b, i + 1);
+}
+
 Result(LogState, SymbolonError) do_reshare(LogState s, SignedEvent e, List(Int) dig, Quorum nq) {
     if (!quorum_ok(nq)) { return refuse("malformed quorum"); }
     if (!bytes_eq(nq.root_pubkey, s.quorum.root_pubkey)) { return refuse("reshare changed the root key"); }
@@ -1685,6 +1730,7 @@ Result(LogState, SymbolonError) apply_body(LogState s, SignedEvent e, List(Int) 
         RotateRecoveryBody => do_rotate(s, e, dig, dev_sigs_of(s, e)),
         MigrateBody(to, pb, wb) => do_migrate(s, e, to, pb, wb),
         ReshareBody(nq) => do_reshare(s, e, dig, nq),
+        RekeyBody(nq) => do_rekey(s, e, dig, nq),
         RecoverBody(r) => do_recover(s, e, dig, r, approvals_ok),
         VetoBody(target) => do_veto(s, dev_sigs_of(s, e), target),
         PartyKeyBody(id, k) => do_party_key(s, e, id, k),
@@ -1878,7 +1924,7 @@ pub Result(VerifiedHead, SymbolonError) il_verify(List(Int) l, List(SignedEvent)
 Int body_tag(EventBody b) {
     return match b {
         InceptionBody(_, _) => 0, ProposePartyBody(_, _) => 1, RemovePartyBody(_) => 2, ReshareBody(_) => 3,
-        SetPolicyBody(_) => 4, RotateRecoveryBody => 5, RecoverBody(_) => 6, VetoBody(_) => 7, MigrateBody(_, _, _) => 10,
+        SetPolicyBody(_) => 4, RotateRecoveryBody => 5, RecoverBody(_) => 6, VetoBody(_) => 7, RekeyBody(_) => 8, MigrateBody(_, _, _) => 10,
         PartyKeyBody(_, _) => 11, ConfirmBody(_, _) => 12
     };
 }

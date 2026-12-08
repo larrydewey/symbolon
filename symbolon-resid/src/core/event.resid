@@ -162,6 +162,7 @@ pub Option(List(Int)) body_cbor(EventBody b, List(Int) acc) {
         ProposePartyBody(p, t) => Some(cbe_bytes(t, party_cbor(p, cbe_uint(1, cbe_array(3, acc)))?)),
         RemovePartyBody(id) => Some(cbe_bytes(id, cbe_uint(2, cbe_array(2, acc)))),
         ReshareBody(q) => quorum_cbor(q, cbe_uint(3, cbe_array(2, acc))),
+        RekeyBody(q) => quorum_cbor(q, cbe_uint(8, cbe_array(2, acc))),
         SetPolicyBody(p) => policy_cbor(p, cbe_uint(4, cbe_array(2, acc))),
         RotateRecoveryBody => Some(cbe_uint(5, cbe_array(1, acc))),
         RecoverBody(r) => recover_body_cbor(r, cbe_uint(6, cbe_array(2, acc))),
