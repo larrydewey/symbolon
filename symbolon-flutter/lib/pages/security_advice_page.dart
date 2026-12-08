@@ -85,11 +85,11 @@ class _SecurityAdvicePageState extends State<SecurityAdvicePage> {
         ),
       'strongly-recommended' => (
           'A new household key is strongly recommended',
-          'An older version of Symbolon had a flaw that could, in rare cases, reveal your household key. We strongly recommend a new one.'
+          'An older version of Symbolon had a flaw that could, in rare cases, reveal your household key. We strongly recommend a new one. Symbolon\'s tool for that comes in a coming release, and this card will offer it; your household keeps working until then.'
         ),
       _ => (
           'A new household key is recommended',
-          'An older version of Symbolon had a flaw that could, in rare cases, reveal your household key. We recommend a new one.'
+          'An older version of Symbolon had a flaw that could, in rare cases, reveal your household key. We recommend a new one. Symbolon\'s tool for that comes in a coming release, and this card will offer it; your household keeps working until then.'
         ),
     };
 

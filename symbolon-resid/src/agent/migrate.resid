@@ -173,7 +173,7 @@ pub Int device_scan_leaks_kept(Str dir) {
 }
 
 @requires(filesystem, network, device, declassify, clock, environment, provision)
-Bool keep_scan(Str dir, Str pin, LeakScan r) {
+pub Bool keep_scan(Str dir, Str pin, LeakScan r) {
     if (str_len(r.problem) > 0) { return false; }
     Str line = scan_line(r, clock_now_seconds());
     _ = filesystem.write_all(scan_sig_file(dir), "");
@@ -224,7 +224,7 @@ pub Str adv_avoid_reported() { return "You reported a lost or stolen device."; }
 pub Str adv_avoid_incident() { return "Your cosigner's operator reported a security incident."; }
 pub Str adv_avoid_unchecked() { return "Symbolon could not check your identity log just now, so it cannot rule out a lost device. Until it can, follow the stricter advice."; }
 pub Str adv_steps() { return "What to do, in this order:"; }
-pub Str adv_step_new() { return "  1. Create a new household key (Symbolon calls this a root-key rotation)."; }
+pub Str adv_step_new() { return "  1. Create a new household key. This version of Symbolon cannot do that yet: the tool for it comes in a coming release, and this advice will offer it then. Until then your household keeps working as it is."; }
 // Moving each login when the old key is the household's alone (SPEC 26.5
 // methods 2 and 3) ...
 pub Str adv_rollover_ok() { return "  2. For each website or service, sign in and add a passkey from the new key in the site's security settings."; }
@@ -518,8 +518,8 @@ Int reshare_in_force(Str dir, DeviceConfig c, Unlocked u, CgConfig x, LogView v,
             return if (str_len(nr) > 0) { dfail("security re-share: " + nr) } else { lead(dir, c, u, x, v.vh, q, mem, pin, primes) };
         }
         Endpoint mep = mail_ep(dir, c, u);
-        println("security re-share: waiting for " + leader_name(np, 0) + " to start the refresh: finish the update there too (\"Finish the update\" in the app, or `symbolon device security-update DIR`), now or within 30 minutes");
-        return join_when_invited(dir, c, u, mep, me, others, q, mem, pin, primes, Cursor {.party = c.party, .next = mailbox_end(mep, c.party, c.mbox_next)}, clock_now_seconds(), leader_name(np, 0));
+        println("security re-share: waiting for " + leader_name(named(np, r0), 0) + " to start the refresh: finish the update there too (\"Finish the update\" in the app, or `symbolon device security-update DIR`), now or within 30 minutes");
+        return join_when_invited(dir, c, u, mep, me, others, q, mem, pin, primes, Cursor {.party = c.party, .next = mailbox_end(mep, c.party, c.mbox_next)}, clock_now_seconds(), leader_name(named(np, r0), 0));
     }
     // A relay from before reports: as before 0.15.0.
     Int wait = if (first_device(q.parties, c.party, 0)) { 0 } else { invite_wait_s() };
@@ -538,9 +538,10 @@ Int reshare_in_force(Str dir, DeviceConfig c, Unlocked u, CgConfig x, LogView v,
 // changes.
 @requires(filesystem, network, device, declassify, clock, environment)
 Str wait_ready(Str dir, DeviceConfig c, Unlocked u, List(Party) np, Int since, Str said) {
+    _ = report_waiting(dir, c, u);
     DeviceReports r = reports_at(relay_session(dir, c, u));
     if (r.old_relay) { return ""; }
-    List(Str) not_ready = if (r.ok) { devices_not_ready(np, c.party, r, 0, []) } else { ["the relay (it does not give your devices' reports)"] };
+    List(Str) not_ready = if (r.ok) { devices_not_ready(named(np, r), c.party, r, 0, []) } else { ["the relay (it does not give your devices' reports)"] };
     if (not_ready.len() == 0) { return ""; }
     Str who = str_join(not_ready, ", ");
     if (who != said) { println("security re-share: this device leads the refresh; waiting for " + who + " to join: finish the update there too (\"Finish the update\" in the app, or `symbolon device security-update DIR`)"); }
@@ -635,7 +636,68 @@ pub Bool report_now(Str dir, DeviceConfig c, Unlocked u, Bool force) {
     Endpoint e = relay_session(dir, c, u);
     if (str_len(e.token) == 0) { return false; }
     HttpOut o = http_call_ep(e, "POST", "/report", utf8(body));
+    _ = send_name(dir, e);
     return o.status == 204 && filesystem.write_all(dir + "/report.sent", body + f"|{clock_now_seconds()}");
+}
+
+// `symbolon device waiting DIR` (SPEC 30.3), without the PIN, for the
+// app's background check: while this device's security update or key
+// refresh is still to run, one line per other device that said in the
+// last 2 minutes that it waits in a key refresh: "waiting ID NAME-HEX"
+// (ID: the party's first 8 bytes). Nothing otherwise, or without a kept
+// relay session. Its notification asks the person to finish the update
+// here, so the waiting device does not wait in vain.
+@requires(filesystem, network, declassify, clock(readonly))
+pub Int device_waiting(Str dir) {
+    Option(DeviceConfig) oc = load_config(dir);
+    return match oc { None => nothing_due(), Some(c) => waiting_with(dir, c) };
+}
+
+// Tells the app's background check to stop (RefreshWorker.kt).
+Int nothing_due() { println("nothing-due"); return 0; }
+
+@requires(filesystem, network, declassify, clock(readonly))
+Int waiting_with(Str dir, DeviceConfig c) {
+    if (c.log_id.len() == 0 || !(reshare_due_here(dir) || security_update_due(dir))) { return nothing_due(); }
+    DeviceReports r = reports_kept(dir, c);
+    if (!r.ok) { return 0; }
+    Result(VerifiedHead, SymbolonError) v = verified_log_dir(dir, relay_ep(c), c.log_id);
+    List(Party) ps = match v { Ok(vh) => named(vh.head.quorum.parties, r), Err(_) => [] };
+    for (Str l in waiting_lines(ps, c.party, r, 0, [])) { println(l); }
+    return 0;
+}
+
+// This device's name (SPEC 30.8): the one its person gave it
+// (`symbolon device name DIR NAME`, kept in DIR/device-name), else what the
+// app says the device is (SYMBOLON_DEVICE_NAME: "Google Pixel 8a"), else
+// "Linux computer". Never the host name: that is the person's to give out.
+@requires(filesystem, environment)
+pub Str device_name(Str dir) {
+    Str own = shown_name(filesystem.read_all(dir + "/device-name"));
+    Str app = shown_name(environment.get("SYMBOLON_DEVICE_NAME"));
+    Str n = if (str_len(own) > 0) { own } else { if (str_len(app) > 0) { app } else { "Linux computer" } };
+    return if (name_bytes_ok(utf8(n))) { n } else { "" };
+}
+
+// Sent when it changed since the last time the relay took it.
+@requires(filesystem, network, declassify, clock(readonly), environment)
+pub Bool send_name(Str dir, Endpoint e) {
+    Str n = device_name(dir);
+    if (str_len(n) == 0 || str_trim(filesystem.read_all(dir + "/name.sent")) == n) { return true; }
+    HttpOut o = http_call_ep(e, "POST", "/name", utf8(hex_encode(utf8(n))));
+    return o.status == 204 && filesystem.write_all(dir + "/name.sent", n);
+}
+
+// `symbolon device name DIR [NAME]`: prints the name, or sets it.
+@requires(filesystem, network, device, declassify, clock, environment)
+pub Int device_name_cmd(Str dir, Str name) {
+    if (str_len(name) == 0) { println(device_name(dir)); return 0; }
+    Str n = shown_name(name);
+    if (!name_bytes_ok(utf8(n))) { return dfail("a name is 1 to 64 bytes of text, without control characters"); }
+    if (!filesystem.write_all(dir + "/device-name", n)) { return dfail("cannot write the name"); }
+    _ = filesystem.remove(dir + "/name.sent");
+    println("device name: " + n + " (your other devices see it after this device next reaches the relay)");
+    return 0;
 }
 
 
@@ -675,7 +737,7 @@ Str wait_for_devices(Str dir, DeviceConfig c, Unlocked u, List(Party) ps, Int si
         _ = clock_sleep_ms(20000);
         return wait_for_devices(dir, c, u, ps, since, limit, "-");
     }
-    List(Str) behind = devices_behind(ps, c.party, r.rs, clock_now_seconds(), 0, []);
+    List(Str) behind = devices_behind(named(ps, r), c.party, r.rs, clock_now_seconds(), 0, []);
     if (behind.len() == 0) { return if (str_len(said) > 0) { waited() } else { "" }; }
     Str who = str_join(behind, ", ");
     if (who != said) { println("security re-share: waiting for " + who + " to finish the security update: run it there now (`symbolon device security-update DIR`, or \"Finish the update\" in the app)"); }

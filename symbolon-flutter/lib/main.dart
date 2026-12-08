@@ -51,7 +51,7 @@ Future<Settings> loadSettings() async {
   // The library directory changes with every install: always the bundled agent.
   s.binary = '${paths['nativeLibraryDir']}/libsymbolon.so';
   final ks = await const MethodChannel('symbolon/platform').invokeMapMethod<String, dynamic>('keystore') ?? {};
-  s.agentEnv = {'SYMBOLON_KEYSTORE': (ks['endpoint'] as String?) ?? ''};
+  s.agentEnv = {'SYMBOLON_KEYSTORE': (ks['endpoint'] as String?) ?? '', if ((paths['deviceName'] ?? '').isNotEmpty) 'SYMBOLON_DEVICE_NAME': paths['deviceName']!};
   s.keystoreAvailable = (ks['available'] as bool?) ?? false;
   s.strongBox = (ks['strongbox'] as bool?) ?? false;
   s.authBound = (ks['authBound'] as bool?) ?? false;

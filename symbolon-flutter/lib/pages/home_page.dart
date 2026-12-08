@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/services.dart';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -51,7 +52,26 @@ class _HomePageState extends State<HomePage> {
       loading = false;
     });
     await _openings(r);
+    await _watchRefresh(r);
     await _update();
+  }
+
+  // SPEC 30.3: on Android, while an update or the key refresh is due here,
+  // a background check notifies when another device waits on this one
+  // (RefreshWorker.kt); stopped once nothing is due. Told only of changes.
+  static bool? _watching;
+  Future<void> _watchRefresh(CliResult r) async {
+    if (!Platform.isAndroid) return;
+    final s = DeviceStatus.parse(r);
+    if (s == null) return;
+    final due = s.securityUpdate || s.refreshDue;
+    if (_watching == due) return;
+    _watching = due;
+    try {
+      await const MethodChannel('symbolon/platform').invokeMethod<bool>('watchRefresh', due ? widget.app.dir : null);
+    } on MissingPluginException {
+      // tests, or a platform without it
+    }
   }
 
   // SPEC 30.6: whether a newer release is offered (asked once a day).

@@ -114,6 +114,8 @@ fi
 for d in 1 2; do grep -q 'security update: done' "$W/update$d.log" && grep -q 'security re-share: done' "$W/update$d.log" || fail "device $d did not finish: $(tail -5 "$W/update$d.log")"; done
 grep -q 'joining the refresh' "$W/update2.log" || fail "the second device led a refresh of its own: $(grep 're-share' "$W/update2.log")"
 grep -q 'security re-share: refreshing' "$W/update1.log" || fail "the first device did not lead: $(grep 're-share' "$W/update1.log")"
+# SPEC 30.8: the update ran the leak scan itself, before the refresh.
+for d in 1 2; do grep -q 'security update: checked .* no sign of the old flaw' "$W/update$d.log" || fail "device $d: the update did not run the leak scan: $(grep 'security update' "$W/update$d.log")"; done
 for d in dev dev2; do
   run 120 "$BIN" device status "$W/$d" > "$W/status-$d.log" 2>&1 || fail "status ($d)"
   grep -q '^security-update due' "$W/status-$d.log" && fail "$d: the update is still due"

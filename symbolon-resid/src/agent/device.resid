@@ -1410,7 +1410,7 @@ Int status_of(Str dir, DeviceConfig c) {
 Int print_devices(List(Party) ps, DeviceReports r) {
     if (!r.ok) { return 0; }
     println("relay-version " + r.relay);
-    for (Str l in device_lines(ps, r.rs, 0, 0, [])) { println(l); }
+    for (Str l in device_lines(named(ps, r), r.rs, 0, 0, [])) { println(l); }
     return 0;
 }
 

@@ -36,6 +36,8 @@
 //   symbolon device register DIR RP [--duress] PIN on stdin; prints a credential ID and public key;
 //                                              --duress puts it in the duress subset
 //   symbolon device sign DIR RP CID MESSAGE    PIN on stdin; prints r || s
+//   symbolon device waiting DIR                no PIN: "waiting ID NAME-HEX" per other device waiting on this one in a key refresh
+//   symbolon device name DIR [NAME]            this device's name as your other devices show it (SPEC 30.2)
 //   symbolon device status DIR                 "security-update due" while the update below has not run
 //   symbolon device scan-leaks DIR             PIN on stdin; checks the mailbox for key material an old
 //                                              build exposed (SPEC 6.2.1); exit 3 when it found some
@@ -563,6 +565,8 @@ Int main_cmd() {
     // SPEC 30.1: the release this agent belongs to.
     if (a1 == "version" && n == 2) { println(agent_version()); return 0; }
     // SPEC 30.6, 30.7: whether a newer release is offered, and installing it.
+    if (a1 == "device" && a2 == "waiting" && n == 4) { return device_waiting(args.get(3)); }
+    if (a1 == "device" && a2 == "name" && (n == 4 || n == 5)) { return device_name_cmd(args.get(3), if (n == 5) { args.get(4) } else { "" }); }
     if (a1 == "update" && a2 == "check" && n <= 4) { return update_check(if (n == 4) { args.get(3) } else { "" }); }
     if (a1 == "update" && a2 != "check") { return update_install(if (positional(2) > 2) { args.get(2) } else { "" }, has_flag("--yes", 2), if (str_len(flag_arg("--to", 1, 2)) > 0) { flag_arg("--to", 1, 2) } else { args.get(0) }); }
     if (a1 == "home" && a2 == "init" && n >= 5) {

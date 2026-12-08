@@ -44,14 +44,14 @@ DeviceReport waits(Int n, Bool w, Int t) { return DeviceReport {.party = dev(n, 
 
 test "the leader starts the refresh only when every other device has said, within 90 s, that it waits to join" {
     List(Party) ps = [dev(1, "phone"), kit(2), dev(3, "laptop"), dev(4, "")];
-    DeviceReports r = DeviceReports {.ok = true, .old_relay = false, .relay = "0.15.0", .now = 1000, .rs = [waits(3, true, 950), waits(4, true, 900)]};
+    DeviceReports r = DeviceReports {.ok = true, .old_relay = false, .relay = "0.15.0", .now = 1000, .rs = [waits(3, true, 950), waits(4, true, 900)], .names = []};
     // Device 4 said so 100 s ago: too long.
     expect(devices_not_ready(ps, dev(1, "").id, r, 0, []).len()).toEqual(1);
     expect(devices_not_ready(ps, dev(1, "").id, r, 0, [])[0]).toEqual("the device 0404040404040404");
-    DeviceReports r2 = DeviceReports {.ok = true, .old_relay = false, .relay = "0.15.0", .now = 1000, .rs = [waits(3, true, 950), waits(4, true, 920)]};
+    DeviceReports r2 = DeviceReports {.ok = true, .old_relay = false, .relay = "0.15.0", .now = 1000, .rs = [waits(3, true, 950), waits(4, true, 920)], .names = []};
     expect(devices_not_ready(ps, dev(1, "").id, r2, 0, []).len()).toEqual(0);
     // Not waiting, or no report: not ready.
-    DeviceReports r3 = DeviceReports {.ok = true, .old_relay = false, .relay = "0.15.0", .now = 1000, .rs = [waits(3, false, 999)]};
+    DeviceReports r3 = DeviceReports {.ok = true, .old_relay = false, .relay = "0.15.0", .now = 1000, .rs = [waits(3, false, 999)], .names = []};
     expect(devices_not_ready(ps, dev(1, "").id, r3, 0, [])).toEqual(["\"laptop\"", "the device 0404040404040404"]);
     expect(leader_name(ps, 0)).toEqual("\"phone\"");
     expect(leader_name([kit(2), dev(3, "laptop")], 0)).toEqual("\"laptop\"");
@@ -77,4 +77,61 @@ test "status lists every device of the quorum with what it reported" {
     expect(ls[0]).toEqual("device " + hex_encode(dev(1, "").id[0..8]) + " 0.15.0 update-done 77 phone");
     expect(ls[1]).toEqual("device " + hex_encode(dev(3, "").id[0..8]) + " unknown update-unknown - Larry's laptop");
     expect(ls[2]).toEqual("device " + hex_encode(dev(5, "").id[0..8]) + " unknown update-unknown -");
+}
+
+test "devices are shown by the name their person gave them, where the relay has one" {
+    // "Pixel 8a" and a name with quotes in it.
+    List(DeviceName) ns = parse_names(["0101010101010101 " + hex_encode(utf8("Pixel 8a")), "0303030303030303 " + hex_encode(utf8("Larry's \"laptop\"")),
+                                      "zz 00", "0404040404040404 " + hex_encode(utf8("   ")), ""], 0, []);
+    expect(ns.len()).toEqual(2);
+    expect(ns[0].name).toEqual("Pixel 8a");
+    expect(ns[1].name).toEqual("Larry's 'laptop'");
+    DeviceReports r = DeviceReports {.ok = true, .old_relay = false, .relay = "0.15.1", .now = 1000, .rs = [], .names = ns};
+    List(Party) ps = named([dev(1, "this device"), kit(2), dev(3, "device 2"), dev(4, "")], r);
+    expect(ps[0].label).toEqual("Pixel 8a");
+    expect(ps[1].label).toEqual("kit");
+    expect(ps[2].label).toEqual("Larry's 'laptop'");
+    expect(ps[3].label).toEqual("");
+    expect(leader_name(ps, 0)).toEqual("\"Pixel 8a\"");
+    expect(devices_not_ready(ps, dev(1, "").id, r, 0, [])).toEqual(["\"Larry's 'laptop'\"", "the device 0404040404040404"]);
+}
+
+test "the background check names the other devices waiting in a refresh, within 2 minutes" {
+    List(Party) ps = [dev(1, "Pixel 8a"), kit(2), dev(3, "laptop"), dev(4, "tablet")];
+    DeviceReports r = DeviceReports {.ok = true, .old_relay = false, .relay = "0.15.1", .now = 1000, .rs = [waits(1, true, 990), waits(3, true, 870), waits(4, false, 999)], .names = []};
+    // From the laptop: the phone waits; the tablet does not; the laptop itself is not named.
+    expect(waiting_lines(ps, dev(3, "").id, r, 0, [])).toEqual(["waiting 0101010101010101 " + hex_encode(utf8("Pixel 8a"))]);
+    // From the phone: the laptop said so 130 s ago, too long.
+    expect(waiting_lines(ps, dev(1, "").id, r, 0, []).len()).toEqual(0);
+}
+
+test "a name is plain text on one line: control, separator and direction marks are refused" {
+    expect(name_bytes_ok(utf8("Pixel 8a"))).toBeTrue();
+    expect(name_bytes_ok(utf8("Küchen-Tablet ✓"))).toBeTrue();
+    expect(name_bytes_ok([])).toBeFalse();
+    expect(name_bytes_ok(utf8("a").concat([0x0A]))).toBeFalse();          // newline
+    expect(name_bytes_ok(utf8("a").concat([0x1B, 0x5B]))).toBeFalse();    // ESC
+    expect(name_bytes_ok(utf8("a").concat([0x7F]))).toBeFalse();          // DEL
+    expect(name_bytes_ok([0xC2, 0x85])).toBeFalse();                      // C1 NEL
+    expect(name_bytes_ok([0xE2, 0x80, 0xAE])).toBeFalse();                // U+202E RLO
+    expect(name_bytes_ok([0xE2, 0x80, 0xA8])).toBeFalse();                // U+2028
+    expect(name_bytes_ok([0xE2, 0x81, 0xA6])).toBeFalse();                // U+2066 LRI
+    expect(name_bytes_ok([0xEF, 0xBB, 0xBF])).toBeFalse();                // BOM
+    expect(name_bytes_ok([0xC0, 0xAF])).toBeFalse();                      // overlong
+    expect(name_bytes_ok([0xED, 0xA0, 0x80])).toBeFalse();                // surrogate
+    expect(name_bytes_ok([0xE2, 0x82])).toBeFalse();                      // cut short
+    expect(name_bytes_ok([0xF0, 0x9F, 0x93, 0xB1])).toBeTrue();           // an emoji
+    List(Int) long = utf8("0123456789012345678901234567890123456789012345678901234567890123");
+    expect(name_bytes_ok(long)).toBeTrue();
+    expect(name_bytes_ok(long.concat([0x41]))).toBeFalse();
+    // The relay's name is dropped, the label kept, when the name is not one.
+    expect(parse_names(["0101010101010101 " + hex_encode([0x41, 0x0A, 0x42])], 0, []).len()).toEqual(0);
+}
+
+test "two devices with one name are told apart by their IDs" {
+    DeviceReports r = DeviceReports {.ok = true, .old_relay = false, .relay = "0.15.1", .now = 1000, .rs = [],
+        .names = [DeviceName {.party = dev(1, "").id, .name = "Pixel 8a"}, DeviceName {.party = dev(3, "").id, .name = "Pixel 8a"}]};
+    List(Party) ps = named([dev(1, "this device"), kit(2), dev(3, "device 2")], r);
+    expect(ps[0].label).toEqual("Pixel 8a (0101)");
+    expect(ps[2].label).toEqual("Pixel 8a (0303)");
 }

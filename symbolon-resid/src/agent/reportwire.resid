@@ -11,26 +11,119 @@ pub type DeviceReport = { List(Int) party; Str version; Bool update_done; Bool r
 
 // The household's reports and the relay's build. `ok` false: the relay
 // gave none (no session, or a relay older than reports).
-pub type DeviceReports = { Bool ok; Bool old_relay; Str relay; Int now; List(DeviceReport) rs; };
+// A device's name as its person calls it (SPEC 30.2, `GET /names`).
+pub type DeviceName = { List(Int) party; Str name; };
+pub type DeviceReports = { Bool ok; Bool old_relay; Str relay; Int now; List(DeviceReport) rs; List(DeviceName) names; };
 
 @requires(network, declassify, clock(readonly))
 pub DeviceReports reports_at(Endpoint e) {
     HttpOut o = http_call_ep(e, "GET", "/reports", []);
     // 404: a relay from before reports (it has no such path); anything
     // else that is not 200 is a relay that is away or failing.
-    if (o.status == 404) { return DeviceReports {.ok = false, .old_relay = true, .relay = "", .now = 0, .rs = []}; }
+    if (o.status == 404) { return DeviceReports {.ok = false, .old_relay = true, .relay = "", .now = 0, .rs = [], .names = []}; }
     if (o.status != 200) { return no_reports(); }
-    return parse_reports(text_of_body(o.body, 0, StrBuf()));
+    DeviceReports r = parse_reports(text_of_body(o.body, 0, StrBuf()));
+    return if (r.ok) { with_names(r, names_at(e)) } else { r };
 }
 
-pub DeviceReports no_reports() { return DeviceReports {.ok = false, .old_relay = false, .relay = "", .now = 0, .rs = []}; }
+DeviceReports with_names(DeviceReports r, List(DeviceName) ns) {
+    return DeviceReports {.ok = r.ok, .old_relay = r.old_relay, .relay = r.relay, .now = r.now, .rs = r.rs, .names = ns};
+}
+
+// The names the relay keeps (none from a relay before names).
+@requires(network, declassify, clock(readonly))
+pub List(DeviceName) names_at(Endpoint e) {
+    HttpOut o = http_call_ep(e, "GET", "/names", []);
+    if (o.status != 200) { return []; }
+    return parse_names(str_split(text_of_body(o.body, 0, StrBuf()), "\n"), 0, []);
+}
+
+// "PARTY NAME-HEX" lines; a name is shown on one line, without quotes.
+pub List(DeviceName) parse_names(List(Str) ls, Int i, List(DeviceName) acc) {
+    if (i >= ls.len()) { return acc; }
+    List(Str) p = str_split(str_trim(ls[i]), " ");
+    Bool ok = p.len() == 2 && str_len(p[0]) > 0 && str_len(p[0]) % 2 == 0 && hex_only(p[0], 0)
+        && str_len(p[1]) > 0 && str_len(p[1]) <= 128 && str_len(p[1]) % 2 == 0 && hex_only(p[1], 0);
+    Bool fine = ok && name_bytes_ok(cose_hex_decode(p[1]));
+    Str n = if (fine) { shown_name(text_of_body(cose_hex_decode(p[1]), 0, StrBuf())) } else { "" };
+    return parse_names(ls, i + 1, if (ok && str_len(n) > 0) { acc.concat([DeviceName {.party = cose_hex_decode(p[0]), .name = n}]) } else { acc });
+}
+
+// Whether `b` is a name a device may have (SPEC 30.8): well-formed UTF-8,
+// 1 to 64 bytes, with no control character (C0, DEL, C1), no line or
+// paragraph separator, and no invisible or direction-changing mark
+// (U+200B..U+200F, U+202A..U+202E, U+2060..U+206F, U+FEFF), so a name
+// cannot break a line of `device status` or show other text than it holds.
+pub Bool name_bytes_ok(List(Int) b) { return b.len() > 0 && b.len() <= 64 && name_bytes_from(b, 0); }
+
+Bool name_bytes_from(List(Int) b, Int i) {
+    if (i >= b.len()) { return true; }
+    Int c = b[i];
+    if (c < 0x20 || c == 0x7F) { return false; }
+    if (c < 0x80) { return name_bytes_from(b, i + 1); }
+    Int n = if (c >= 0xC2 && c <= 0xDF) { 2 } else { if (c >= 0xE0 && c <= 0xEF) { 3 } else { if (c >= 0xF0 && c <= 0xF4) { 4 } else { 0 } } };
+    if (n == 0 || i + n > b.len() || !cont_bytes(b, i + 1, i + n)) { return false; }
+    Int cp = if (n == 2) { ((c & 0x1F) << 6) | (b[i + 1] & 0x3F) } else { if (n == 3) { ((c & 0x0F) << 12) | ((b[i + 1] & 0x3F) << 6) | (b[i + 2] & 0x3F) }
+        else { ((c & 0x07) << 18) | ((b[i + 1] & 0x3F) << 12) | ((b[i + 2] & 0x3F) << 6) | (b[i + 3] & 0x3F) } };
+    Bool shortest = (n == 2 && cp >= 0x80) || (n == 3 && cp >= 0x800) || (n == 4 && cp >= 0x10000 && cp <= 0x10FFFF);
+    Bool bad = cp <= 0x9F || (cp >= 0xD800 && cp <= 0xDFFF) || (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x2028 && cp <= 0x202E)
+        || (cp >= 0x2060 && cp <= 0x206F) || cp == 0xFEFF;
+    return shortest && !bad && name_bytes_from(b, i + n);
+}
+
+Bool cont_bytes(List(Int) b, Int i, Int end) {
+    if (i >= end) { return true; }
+    return (b[i] & 0xC0) == 0x80 && cont_bytes(b, i + 1, end);
+}
+
+pub Str shown_name(Str n) { return str_trim(str_replace(str_replace(str_replace(str_replace(n, "\n", " "), "\r", " "), "\t", " "), "\"", "'")); }
+
+// The parties `ps` with each device's reported name, where it has one, as
+// its label: what every message and list here shows (SPEC 30.2).
+// Two devices shown by one name (a name copied, or a relay that lies) are
+// told apart by the start of their IDs: "Pixel 8a (0102)".
+pub List(Party) named(List(Party) ps, DeviceReports r) {
+    List(Party) n = named_from(ps, r.names, 0, []);
+    return distinct_from(n, n, 0, []);
+}
+
+List(Party) distinct_from(List(Party) all, List(Party) ps, Int i, List(Party) acc) {
+    if (i >= ps.len()) { return acc; }
+    Party p = ps[i];
+    Bool twice = p.kind == party_kind_device() && str_len(p.label) > 0 && same_label(all, p.label, 0, 0) > 1;
+    Party q = if (!twice) { p } else {
+        Party {.id = p.id, .kind = p.kind, .auth_key = p.auth_key, .hpke_key = p.hpke_key, .label = p.label + " (" + hex_encode(p.id[0..2]) + ")", .attestation = p.attestation, .sig2_key = p.sig2_key, .kem2_key = p.kem2_key} };
+    return distinct_from(all, ps, i + 1, acc.concat([q]));
+}
+
+Int same_label(List(Party) ps, Str l, Int i, Int n) {
+    if (i >= ps.len()) { return n; }
+    return same_label(ps, l, i + 1, if (ps[i].kind == party_kind_device() && ps[i].label == l) { n + 1 } else { n });
+}
+
+List(Party) named_from(List(Party) ps, List(DeviceName) ns, Int i, List(Party) acc) {
+    if (i >= ps.len()) { return acc; }
+    Party p = ps[i];
+    Str n = name_of(ns, p.id, 0);
+    Party q = if (str_len(n) == 0) { p } else {
+        Party {.id = p.id, .kind = p.kind, .auth_key = p.auth_key, .hpke_key = p.hpke_key, .label = n, .attestation = p.attestation, .sig2_key = p.sig2_key, .kem2_key = p.kem2_key} };
+    return named_from(ps, ns, i + 1, acc.concat([q]));
+}
+
+Str name_of(List(DeviceName) ns, List(Int) party, Int i) {
+    if (i >= ns.len()) { return ""; }
+    if (bytes_eq(ns[i].party, party)) { return ns[i].name; }
+    return name_of(ns, party, i + 1);
+}
+
+pub DeviceReports no_reports() { return DeviceReports {.ok = false, .old_relay = false, .relay = "", .now = 0, .rs = [], .names = []}; }
 
 // "relay VERSION NOW" then "PARTY VERSION U R W TIME" lines.
 pub DeviceReports parse_reports(Str t) {
     List(Str) ls = str_split(t, "\n");
     List(Str) h = str_split(str_trim(if (ls.len() > 0) { ls[0] } else { "" }), " ");
     if (h.len() != 3 || h[0] != "relay" || !str_is_int(h[2])) { return no_reports(); }
-    return DeviceReports {.ok = true, .old_relay = false, .relay = h[1], .now = str_parse_int(h[2]), .rs = report_rows(ls, 1, [])};
+    return DeviceReports {.ok = true, .old_relay = false, .relay = h[1], .now = str_parse_int(h[2]), .rs = report_rows(ls, 1, []), .names = []};
 }
 
 List(DeviceReport) report_rows(List(Str) ls, Int i, List(DeviceReport) acc) {
@@ -110,4 +203,15 @@ pub List(Str) device_lines(List(Party) ps, List(DeviceReport) rs, Int now, Int i
 Bool hex_only(Str s, Int i) {
     if (i >= str_len(s)) { return true; }
     return str_contains("0123456789abcdef", str_slice(s, i, i + 1)) && hex_only(s, i + 1);
+}
+
+// For `device waiting` (SPEC 30.3): "waiting ID NAME-HEX" per other device
+// of `ps` that said, in the last 2 minutes, that it waits in a refresh.
+pub List(Str) waiting_lines(List(Party) ps, List(Int) me, DeviceReports r, Int i, List(Str) acc) {
+    if (i >= ps.len()) { return acc; }
+    Party p = ps[i];
+    Bool waits = p.kind == party_kind_device() && !bytes_eq(p.id, me)
+        && match report_of(r.rs, p.id, 0) { Some(x) => x.waiting && x.time + 120 >= r.now, None => false };
+    Str line = "waiting " + hex_encode(p.id[0..8]) + " " + (if (str_len(p.label) > 0) { hex_encode(utf8(p.label)) } else { "-" });
+    return waiting_lines(ps, me, r, i + 1, if (waits) { acc.concat([line]) } else { acc });
 }

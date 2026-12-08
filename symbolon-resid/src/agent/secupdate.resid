@@ -41,6 +41,7 @@ import "duresscli.resid";
 import "enroll.resid";
 import "format3.resid";
 import "migrate.resid";
+import "leakscan.resid";
 import "orgcore.resid";
 import "sharecli.resid";
 import "hpkeg.resid";
@@ -68,8 +69,32 @@ pub Int device_security_update_opts(Str dir, Str primes, Bool forget) {
 pub Int update_then_refresh(Str dir, DeviceConfig c, Str pin, Str dpin, Str primes, Bool forget) {
     Int r = update_with_opts(dir, c, pin, dpin, forget);
     if (r != 0) { return r; }
+    _ = scan_in_update(dir, pin);
     Int k = nonce_reshare(dir, pin, primes);
     return k;
+}
+
+// The leak scan (SPEC 6.2.1), run here while the update has the PIN, so
+// no one has to remember `scan-leaks`: when it has never run, or not in
+// the last 30 days (the mail it reads). Before the refresh, while this
+// device still holds the share the scan checks against. It never stops
+// the update: a scan that cannot run says so and leaves the command.
+@requires(filesystem, network, device, declassify, clock, environment, provision)
+pub Bool scan_in_update(Str dir, Str pin) {
+    ScanResult last = scan_result(dir);
+    if (last.checked >= 0 && last.time + 30 * 86400 > clock_now_seconds()) { return true; }
+    println("security update: checking your messages from the last 30 days for signs of the old flaw...");
+    LeakScan r = device_scan_result(dir, pin);
+    // Kept as `device scan-leaks` keeps it: signed by this device's key
+    // (only a signed clean scan counts for the advice) and a hit for good.
+    _ = keep_scan(dir, pin, r);
+    if (str_len(r.problem) > 0) {
+        println("security update: the check could not run (" + r.problem + "); run `symbolon device scan-leaks " + dir + "` later");
+        return false;
+    }
+    if (r.hits > 0) { _ = ls_print_all(scan_words(r), 0); return true; }
+    println(f"security update: checked {r.checked} message(s): no sign of the old flaw");
+    return true;
 }
 
 // The update's parts that are due: the transport keys and the profile
