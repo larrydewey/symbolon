@@ -371,6 +371,7 @@ RBody r_body(List(Int) b, Int p) {
     }
     if (k.v == 2 && n == 2) { RB id = r_bytes(b, k.next); return if (id.next < 0) { no_body() } else { RBody {.v = Some(RemovePartyBody(id.v)), .next = id.next} }; }
     if (k.v == 3 && n == 2) { RQuorum q = r_quorum(b, k.next); return if (q.next < 0) { no_body() } else { RBody {.v = Some(ReshareBody(q.v)), .next = q.next} }; }
+    if (k.v == 8 && n == 2) { RQuorum q = r_quorum(b, k.next); return if (q.next < 0) { no_body() } else { RBody {.v = Some(RekeyBody(q.v)), .next = q.next} }; }
     if (k.v == 4 && n == 2) { RPolicy pl = r_policy(b, k.next); return if (pl.next < 0) { no_body() } else { RBody {.v = Some(SetPolicyBody(pl.v)), .next = pl.next} }; }
     if (k.v == 5 && n == 1) { return RBody {.v = Some(RotateRecoveryBody), .next = k.next}; }
     if (k.v == 6 && n == 2) { return r_recover(b, k.next); }

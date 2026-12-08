@@ -1687,3 +1687,71 @@ test "an untimed recovery takes effect only before the dated point (B-01)" {
     SignedEvent veto = retarget(next(2, 2, enc(1), VetoBody(1), [2], 3000));
     expect(pending_n(il_verify(l, [e0_kit([2, 3]), ev, veto], b01_cutoff() + 1, lambda(x) { false }))).toEqual(0);
 }
+
+// ─── SPEC 31.2: a new household key (`rekey`, tag 8) ───
+
+Quorum rekeyed(List(Party) ps, UInt(8) t, List(Int) root, UInt(32) epoch, List(Int) transcript) {
+    return Quorum {.parties = ps, .t = t, .root_pubkey = root, .epoch = epoch, .transcript_digest = transcript, .kv_commits = []};
+}
+
+Bool rekey_root_is(EventBody b, List(Int) root) {
+    EventBody bb = b;
+    return match bb { RekeyBody(q) => bytes_eq(q.root_pubkey, root) && q.epoch == 1, _ => false };
+}
+
+List(Int) root_of(Result(VerifiedHead, SymbolonError) r) { return match r { Ok(v) => v.head.quorum.root_pubkey, Err(_) => [] }; }
+
+test "a rekey signed by every device takes the new root, and keeps the log" {
+    List(Int) l = log_id();
+    Quorum q = rekeyed(quorum2().parties, 2, pubk(19), 1, id32(97));
+    Result(VerifiedHead, SymbolonError) r = il_verify(l, [e0([2, 3]), next(8, 1, enc(0), RekeyBody(q), [2, 3], 2000)], 2000, lambda(x) { false });
+    expect(ok(r)).toBeTrue();
+    expect(root_of(r)).toEqual(pubk(19));
+    // Its encoding ([8, quorum]) round-trips through the decoder.
+    EventPayload ep = EventPayload {.log_id = Some(l), .sequence = 1, .predecessor_digest = Some(id32(5)), .suite = 1, .body = RekeyBody(q),
+                                    .next_recovery_key_digests = [id32(50)], .advisory_time = 0};
+    List(Int) b = payload_cbor(ep) else { [] };
+    expect(b.len() > 0).toBeTrue();
+    Option(EventPayload) back = payload_decode(b);
+    Bool same = match back { Some(x) => rekey_root_is(x.body, pubk(19)), None => false };
+    expect(same).toBeTrue();
+}
+
+test "a rekey not signed by every device is refused" {
+    List(Int) l = log_id();
+    Quorum q = rekeyed(quorum2().parties, 2, pubk(19), 1, id32(97));
+    expect(ok(il_verify(l, [e0([2, 3]), next(8, 1, enc(0), RekeyBody(q), [2], 2000)], 2000, lambda(x) { false }))).toBeFalse();
+    expect(ok(il_verify(l, [e0([2, 3]), next(8, 1, enc(0), RekeyBody(q), [3], 2000)], 2000, lambda(x) { false }))).toBeFalse();
+}
+
+test "a rekey may change the root, the epoch and the transcript, and nothing else" {
+    List(Int) l = log_id();
+    List(Party) ps = quorum2().parties;
+    // The same root.
+    expect(ok(il_verify(l, [e0([2, 3]), next(8, 1, enc(0), RekeyBody(rekeyed(ps, 2, pubk(9), 1, id32(97))), [2, 3], 2000)], 2000, lambda(x) { false }))).toBeFalse();
+    // An epoch skipped.
+    expect(ok(il_verify(l, [e0([2, 3]), next(8, 1, enc(0), RekeyBody(rekeyed(ps, 2, pubk(19), 2, id32(97))), [2, 3], 2000)], 2000, lambda(x) { false }))).toBeFalse();
+    // Another threshold.
+    expect(ok(il_verify(l, [e0([2, 3]), next(8, 1, enc(0), RekeyBody(rekeyed(ps, 1, pubk(19), 1, id32(97))), [2, 3], 2000)], 2000, lambda(x) { false }))).toBeFalse();
+    // A party added, or one swapped for another.
+    expect(ok(il_verify(l, [e0([2, 3]), next(8, 1, enc(0), RekeyBody(rekeyed(ps.concat([test_device(4)]), 2, pubk(19), 1, id32(97))), [2, 3, 4], 2000)], 2000, lambda(x) { false }))).toBeFalse();
+    expect(ok(il_verify(l, [e0([2, 3]), next(8, 1, enc(0), RekeyBody(rekeyed([test_device(2), test_device(4)], 2, pubk(19), 1, id32(97))), [2, 3, 4], 2000)], 2000, lambda(x) { false }))).toBeFalse();
+    // A label changed.
+    Party d3 = test_device(3);
+    Party d3b = Party {.id = d3.id, .kind = d3.kind, .auth_key = d3.auth_key, .hpke_key = d3.hpke_key, .label = "other", .attestation = d3.attestation, .sig2_key = d3.sig2_key, .kem2_key = d3.kem2_key};
+    expect(ok(il_verify(l, [e0([2, 3]), next(8, 1, enc(0), RekeyBody(rekeyed([test_device(2), d3b], 2, pubk(19), 1, id32(97))), [2, 3], 2000)], 2000, lambda(x) { false }))).toBeFalse();
+    // The old transcript.
+    expect(ok(il_verify(l, [e0([2, 3]), next(8, 1, enc(0), RekeyBody(rekeyed(ps, 2, pubk(19), 1, id32(99))), [2, 3], 2000)], 2000, lambda(x) { false }))).toBeFalse();
+    // Negative control: the one change allowed is taken.
+    expect(ok(il_verify(l, [e0([2, 3]), next(8, 1, enc(0), RekeyBody(rekeyed(ps, 2, pubk(19), 1, id32(97))), [2, 3], 2000)], 2000, lambda(x) { false }))).toBeTrue();
+}
+
+test "a rekey keeps the vault OPRF key's commitments" {
+    List(Int) l = log_id();
+    List(List(Int)) ks = [pubk(30), pubk(31)];
+    SignedEvent kv1 = reshare_ev(1, 1, enc(0), quorum_kv(1, ks), 2000);
+    Quorum keep = Quorum {.parties = quorum2().parties, .t = 2, .root_pubkey = pubk(19), .epoch = 2, .transcript_digest = id32(97), .kv_commits = ks};
+    Quorum drop = Quorum {.parties = quorum2().parties, .t = 2, .root_pubkey = pubk(19), .epoch = 2, .transcript_digest = id32(97), .kv_commits = []};
+    expect(ok(il_verify(l, [e0([2, 3]), kv1, next(8, 2, enc(1), RekeyBody(keep), [2, 3], 3000)], 3000, lambda(x) { false }))).toBeTrue();
+    expect(ok(il_verify(l, [e0([2, 3]), kv1, next(8, 2, enc(1), RekeyBody(drop), [2, 3], 3000)], 3000, lambda(x) { false }))).toBeFalse();
+}

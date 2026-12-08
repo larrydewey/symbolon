@@ -130,6 +130,7 @@ type EventBody =
   | ProposePartyBody(Party, List(Int))
   | RemovePartyBody(List(Int))
   | ReshareBody(Quorum)
+  | RekeyBody(Quorum)
   | SetPolicyBody(Policy)
   | RotateRecoveryBody
   | RecoverBody(RecoverBodyInner)
