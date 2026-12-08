@@ -331,7 +331,7 @@ pub List(Str) scan_words(LeakScan r) {
                 "Treat your household key as known to someone else: they may be able to sign in as you without your other devices.",
                 "What to do now, in this order:",
                 "  1. Update Symbolon on every device and on the cosigner.",
-                "  2. Create a new household key (Symbolon calls this a root-key rotation).",
+                "  2. Create a new household key. This version of Symbolon cannot do that yet: until the tool for it comes, move your most important logins first (step 3), and ask for help.",
                 "  3. For each website or service, move your login to the new key using that site's own account recovery or security settings.",
                 "     Don't use the rollover browser extension for this: whoever has the old key could use it too.",
                 "  4. If a device was lost or stolen recently, remove it from the household."].concat(unread);
@@ -378,7 +378,7 @@ pub Int scan_exit(LeakScan r) {
     return if (r.hits > 0) { 3 } else { 0 };
 }
 
-Int ls_print_all(List(Str) ls, Int i) {
+pub Int ls_print_all(List(Str) ls, Int i) {
     if (i >= ls.len()) { return 0; }
     println(ls[i]);
     return ls_print_all(ls, i + 1);

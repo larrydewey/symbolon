@@ -62,6 +62,8 @@ never leaves the principal locked out.
 27. Formal verification
 28. Open issues
 29. Organizations
+30. Updates
+31. A new household key
 
 ---
 
@@ -5836,6 +5838,149 @@ as `PATH.prev` and puts the new one in its place. PATH is this program
 The app also shows the household's devices that are behind (30.2): "Your
 laptop runs 0.12.1: update it", since an old device is the one that holds
 the others back.
+
+### 30.8 Device names and notices
+
+**Names.** A device tells the relay its name (`POST /name`, UTF-8 in hex,
+at most 64 bytes), kept at `name/LOG/PARTY`; `GET /names` gives a log's
+names, one `PARTY NAME-HEX` line each, to its signed-in devices. A name is
+well-formed UTF-8 with no control character (C0, DEL, C1), no line or
+paragraph separator and no invisible or direction mark (U+200B..U+200F,
+U+202A..U+202E, U+2060..U+206F, U+FEFF): the relay refuses another one
+(400), and a device ignores one it is served. The name is the one its
+person gave it (`symbolon device name DIR NAME`), else what the app says
+the device is (Android: maker and model, "Google Pixel 8a"), else "Linux
+computer": never the host name, which is the person's to give out. Two
+devices shown by one name are told apart by the start of their IDs
+("Pixel 8a (0102)"). It is sent with the device's report when it
+changed. Every message and list that names a device uses it, in place of
+the log's label ("this device", "device 2": the labels inception and
+enrollment wrote, which say nothing to another device). Names are apart
+from the reports so a relay before them still takes reports; like the
+reports, they are words only, as untrusted as the relay.
+
+**Notices.** A device waiting in a key refresh, leader or joiner, says so
+in its report every 10 to 20 seconds (W = 1, 30.3). On Android, while the
+security update or the refresh is due on the device, a background check
+every 15 minutes runs `symbolon device waiting DIR`, without the PIN,
+under the relay session the device kept: one line `waiting ID NAME-HEX`
+per other device that said so in the last 2 minutes. Each becomes a
+notification ("Pixel 8a is waiting for this device: open Symbolon and
+tap Finish the update"). The check stops itself once nothing is due (the
+command says `nothing-due`), and the app asks once for the permission to
+notify. A device
+whose kept session ran out gets no notice; opening the app shows the same.
+
+**The leak scan in the update.** The security update runs the mail scan
+of 6.2.1 itself, while it has the PIN, when it has not run in the last 30
+days (the mail it reads): before the refresh, while the device still
+holds the share it checks against. A scan that cannot run says so and
+does not stop the update.
+
+## 31. A new household key
+
+The advice of 6.2.2 tells a household made before the nonce fix to
+replace its root key. This section is how, without a new identity: the
+same log, devices, cosigner, kit sheet, vault, shared folders and
+organizations, and a new root key `X'` and chain code `cc'`. (The text of
+6.2.2 and 26.5 that calls this "a new identity" is superseded.)
+
+### 31.1 What changes and what stays
+
+- New: `X'` and its shares (a fresh distributed key generation, never a
+  re-share: a re-share keeps `X`), `cc'`, and so every credential made
+  from now on. Each Threshold passkey, SSH key and SSH certificate
+  authority is under `X` and `cc` (10.3), so each must be made again and
+  registered again where it is used (31.4).
+- Kept: the log and its `log_id` (H(E0), not a function of the current
+  root), so fingerprints, shared folders and organizations do not change;
+  the parties, their device keys and the threshold; the vault key and the
+  vault OPRF key (its commitments stay across epochs, 18.10); the kit
+  sheet (31.3).
+- The old root stays usable for signing for 90 days (31.5), so nothing
+  stops working while logins move, and is then deleted everywhere.
+
+### 31.2 The ceremony
+
+It runs as the key refresh does (30.3): every device must take part, the
+household's first device leads, the others say they wait and join, in
+any order within 30 minutes, and each says whom it waits for.
+
+1. The leader draws `cc'` (32 random bytes) and invites the cosigner and
+   every device to a key generation for epoch `e + 1` over the same
+   parties; the invitation names the log, the current head and epoch.
+   The leader plays the kit's seat, as at inception (10.6).
+2. The parties run the CGGMP21 key generation of inception. Each keeps
+   its new share apart from its current one.
+3. The leader sends `cc'` to every other device under HPKE mode_auth, as
+   enrollment sends `cc` (11.1), and seals `cc' || vault_rk` for the kit
+   under a new `k_K` split as at inception (31.3).
+4. The event `rekey` (tag 8) carries the new quorum: the same parties and
+   threshold, `root_pubkey = X'`, epoch `e + 1`, the key generation's
+   transcript digest, and the unchanged vault OPRF commitments. It is valid
+   only when signed by every device party and the cosigner (each signs
+   only after keeping its new share), applies at once, and is refused when
+   anything but the root, the epoch and the transcript changed.
+5. Once the event is in the log each party makes the new share current
+   and keeps the old one as the retired root's (31.5).
+
+A party that took part and then sees no `rekey` event within the
+session's 30 minutes deletes its new share: the household keeps `X`.
+
+### 31.3 The kit
+
+The kit's sheet holds a seed for static keys (10.6), not a share, so it
+stays. The leader splits the kit's new share `x_K'` and a new `k_K'` as at
+inception (`kit_split`): the halves `a'`, `k_a'` wrapped to the kit's
+existing HPKE key, `b'`, `k_b'` to the cosigner, and `cc' || vault_rk`
+sealed under `k_K'`. A recovery after the rekey opens the new blobs with
+the same sheet. Blobs of the old root are deleted with it (31.5).
+
+### 31.4 Moving the logins
+
+After the rekey the agent lists what still uses the old root, from what it
+holds: the vault's threshold SSH keys and certificate authorities, and,
+in the app, the passkeys it registered (its credential list). For each:
+
+- **SSH key**: a new key is made under `X'` with the same name and the
+  new public line shown, to replace the old one in `authorized_keys`
+  where it is used; the old one is deleted when the person says so.
+- **SSH certificate authority**: a new one likewise, to replace the old
+  in each server's `TrustedUserCAKeys`; certificates are issued again
+  under it.
+- **Passkey**: the app opens the site; signing in there with the old
+  passkey still works, and the site's own passkey settings add a new one,
+  which the agent makes under `X'`. The person removes the old one at the
+  site and marks it done. The rollover extension (26.5 method 1) is
+  offered only where the advice allows it.
+
+The home page shows "N logins still use your old household key; it stops
+working on DATE", and the list.
+
+### 31.5 The retired root
+
+Each party keeps the old root's share, and each device the old `cc`,
+marked retired with the rekey event's time + 90 days. Signing finds a
+credential under `cc'` first, then under the old `cc`, and signs an old
+credential with the retired shares at the old epoch; nothing new is ever
+made under the retired root. Retired shares are not refreshed. At the
+date, or when the person says every login has moved, each party deletes
+the retired share, the old `cc` and the old kit blobs, and the agent no
+longer offers the old credentials. The duress profile's subset is made
+again under `X'`: a duress unlock never signs with the retired root.
+
+### 31.6 Checks
+
+- The log: `rekey` keeps `log_id`, parties, threshold and vault OPRF
+  commitments; changes the root only through a fresh key generation's
+  transcript; needs every device and the cosigner.
+- The cosigner takes part in a key generation after inception only for a
+  `rekey` invitation from a device of the log, signs the `rekey` event only
+  when the root in it is the one its own new share gives, and refuses a
+  re-share-shaped event whose root differs (the guard 11.3's
+  `event_is_invite` lacked).
+- A device refuses to join a rekey whose invitation is not from the
+  household's first device, or whose head is not the one it verifies.
 
 
 ---

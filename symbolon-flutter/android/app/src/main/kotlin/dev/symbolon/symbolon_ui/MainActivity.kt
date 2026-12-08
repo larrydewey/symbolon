@@ -100,6 +100,24 @@ class MainActivity : FlutterFragmentActivity() {
                     AlertWorker.watch(this, call.arguments as String)
                     result.success(true)
                 }
+                // The key refresh's background check (RefreshWorker.kt):
+                // started while an update is due here, stopped after.
+                "watchRefresh" -> {
+                    val dir = call.arguments as String?
+                    if (dir == null) {
+                        RefreshWorker.stop(this)
+                    } else {
+                        // Asked once: a person who said no is not asked at every start.
+                        val prefs = getSharedPreferences("symbolon", MODE_PRIVATE)
+                        if (Build.VERSION.SDK_INT >= 33 && !prefs.getBoolean("asked-notifications", false) &&
+                            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                            prefs.edit().putBoolean("asked-notifications", true).apply()
+                            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7303)
+                        }
+                        RefreshWorker.watch(this, dir)
+                    }
+                    result.success(true)
+                }
                 "checkAlerts" -> {
                     val dir = call.arguments as String
                     Thread { AlertWorker.check(applicationContext, dir); runOnUiThread { result.success(true) } }.start()
@@ -237,4 +255,12 @@ fun platformPaths(a: android.content.Context) = mapOf(
     "nativeLibraryDir" to a.applicationInfo.nativeLibraryDir,
     "filesDir" to a.filesDir.absolutePath,
     "cacheDir" to a.cacheDir.absolutePath,
+    // What the agent tells the household this device is called (SPEC 30.2).
+    "deviceName" to deviceName(),
 )
+
+fun deviceName(): String {
+    val maker = android.os.Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
+    val model = android.os.Build.MODEL
+    return if (model.startsWith(maker, ignoreCase = true)) model else "$maker $model"
+}
