@@ -280,8 +280,11 @@ class SymbolonCli {
   /// A passkey made for a site through the system: what register prints,
   /// with authenticator-data and attestation-object. [uv]: the PIN was
   /// entered in this ceremony.
-  Future<CliResult> waRegister(String dir, String rp, String pin, {bool uv = true, String replaces = ''}) =>
-      run(['device', 'webauthn', 'register', dir, rp, if (uv) '--uv', if (replaces.isNotEmpty) ...['--replaces', replaces]], input: [pin], timeout: const Duration(minutes: 5));
+  /// [pqCdh]: the client data hash, when the relying party asked for the
+  /// post-quantum proof (SPEC 6.3.8).
+  Future<CliResult> waRegister(String dir, String rp, String pin, {bool uv = true, String replaces = '', String pqCdh = ''}) =>
+      run(['device', 'webauthn', 'register', dir, rp, if (uv) '--uv', if (replaces.isNotEmpty) ...['--replaces', replaces], if (pqCdh.isNotEmpty) ...['--pq', pqCdh]],
+          input: [pin], timeout: const Duration(minutes: 5));
 
   /// The passkeys imported from another manager (Synced): "passkey ..." lines.
   Future<CliResult> waSynced(String dir, String pin) =>
@@ -292,8 +295,9 @@ class SymbolonCli {
       run(['device', 'webauthn', 'retire', dir, cid, if (force) '--force'], input: [pin], timeout: const Duration(minutes: 5));
 
   /// A WebAuthn assertion: authenticator-data, signature-der, r || s.
-  Future<CliResult> waAssert(String dir, String rp, String cid, String clientDataHash, String pin, {bool uv = true}) =>
-      run(['device', 'webauthn', 'assert', dir, rp, cid, clientDataHash, if (uv) '--uv'], input: [pin], timeout: const Duration(minutes: 10));
+  /// [pq]: the relying party asked for the post-quantum proof (SPEC 6.3.8).
+  Future<CliResult> waAssert(String dir, String rp, String cid, String clientDataHash, String pin, {bool uv = true, bool pq = false}) =>
+      run(['device', 'webauthn', 'assert', dir, rp, cid, clientDataHash, if (uv) '--uv', if (pq) '--pq'], input: [pin], timeout: const Duration(minutes: 10));
 
   Future<CliResult> forget(String dir) => run(['device', 'forget', dir], timeout: const Duration(minutes: 1));
 

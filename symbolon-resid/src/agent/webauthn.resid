@@ -16,6 +16,8 @@ import "device.resid";
 import "crypto.resid";
 import "cose.resid";
 import "synced.resid";
+import "duresscli.resid";
+import "pqpasskey.resid";
 
 // Symbolon's AAGUID (random, fixed).
 pub List(Int) symbolon_aaguid() { return cose_hex_decode("5e7b0c1f4a2d4c8e9b316a0d2f87c4e1"); }
@@ -59,52 +61,67 @@ pub List(Int) wa_attestation_object(List(Int) ad) {
 // same site (synced.resid): checked before the credential is made, and
 // recorded in the vault after ("replaces-recorded NEW-CID").
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-pub Int device_wa_register(Str dir, Str rp, Bool uv, Bool in_subset, Str replaces) {
+pub Int device_wa_register(Str dir, Str rp, Bool uv, Bool in_subset, Str replaces, Str pq_cdh) {
+    List(Int) cdh = cose_hex_decode(pq_cdh);
+    if (str_len(pq_cdh) > 0 && cdh.len() != 32) { return dfail("the client data hash is 32 bytes"); }
     Option(DeviceConfig) oc = load_config(dir);
     return match oc {
         None => dfail("not set up"),
-        Some(c) => wa_register_with(dir, c, rp, read_pin(), uv, in_subset, cose_hex_decode(replaces))
+        Some(c) => wa_register_with(dir, c, rp, read_pin(), uv, in_subset, cose_hex_decode(replaces), cdh)
     };
 }
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-Int wa_register_with(Str dir, DeviceConfig c, Str rp, Str pin, Bool uv, Bool in_subset, List(Int) replaces) {
+Int wa_register_with(Str dir, DeviceConfig c, Str rp, Str pin, Bool uv, Bool in_subset, List(Int) replaces, List(Int) pq_cdh) {
     Unlocked u = unlock_dir(dir, c, pin);
     if (u.kind == 2) { return dfail(duress_refusal(dir, c)); }
     if (u.kind != 1) { return dfail("wrong PIN"); }
     Result(VerifiedHead, SymbolonError) v = verified_log_dir(dir, relay_ep(c), c.log_id);
     return match v {
         Err(e) => dfail(err_text(e)),
-        Ok(vh) => if (replaces.len() == 0) { wa_make(dir, u, rp, vh, uv, in_subset, random_bytes(16)) } else { wa_make_replacing(dir, c, u, rp, vh, uv, in_subset, replaces, pin) }
+        Ok(vh) => if (replaces.len() == 0) { wa_make(dir, u, rp, vh, uv, in_subset, random_bytes(16), pq_cdh) } else { wa_make_replacing(dir, c, u, rp, vh, uv, in_subset, replaces, pin, pq_cdh) }
     };
 }
 
 @requires(filesystem, declassify)
-Int wa_make(Str dir, Unlocked u, Str rp, VerifiedHead vh, Bool uv, Bool in_subset, List(Int) nonce) {
+Int wa_make(Str dir, Unlocked u, Str rp, VerifiedHead vh, Bool uv, Bool in_subset, List(Int) nonce, List(Int) pq_cdh) {
+    // The proof needs the household's root: none yet, the credential is
+    // made without it (said, so the caller can tell the relying party);
+    // roots that are there but do not open stop it before anything is made,
+    // or it would never have a proof.
+    List(PqRoot) none = [];
+    Option(List(PqRoot)) ors = if (pq_cdh.len() == 32) { read_pq_roots(dir, u.real.dek) } else { Some(none) };
+    if (match ors { None => true, Some(_) => false }) { return dfail("the household's post-quantum roots on this device do not open: nothing was made"); }
     if (print_credential(dir, u, rp, vh.head.quorum.root_pubkey, nonce, in_subset) != 0) { return 1; }
-    return wa_print_attestation(rp, uv, credential_id(u.real.cc, rp, nonce), credential_pubkey(vh.head.quorum.root_pubkey, tweak_scalar(u.real.cc, rp, nonce)));
+    List(Int) cid = credential_id(u.real.cc, rp, nonce);
+    List(PqRoot) bases = if (pq_cdh.len() == 32) { pq_bases(ors else { [] }, in_subset) } else { [] };
+    if (pq_cdh.len() == 32 && bases.len() == 0) { eprintln("device: no post-quantum root yet (symbolon device pq rotate): the credential is made without the proof"); }
+    return wa_print_attestation(rp, uv, cid, credential_pubkey(vh.head.quorum.root_pubkey, tweak_scalar(u.real.cc, rp, nonce)), bases, pq_cdh);
 }
 
 @requires(filesystem, network, device, declassify, clock, environment)
-Int wa_make_replacing(Str dir, DeviceConfig c, Unlocked u, Str rp, VerifiedHead vh, Bool uv, Bool in_subset, List(Int) old, Str pin) {
+Int wa_make_replacing(Str dir, DeviceConfig c, Unlocked u, Str rp, VerifiedHead vh, Bool uv, Bool in_subset, List(Int) old, Str pin, List(Int) pq_cdh) {
     Result(VaultState, Str) rs = fetch_vault(dir, c, vh);
     return match rs {
         Err(m) => dfail(m),
-        Ok(st) => wa_replace_checked(dir, Opened {.c = c, .u = u, .vh = vh, .st = st, .pin = pin, .p = own_place(c, u), .ep = relay_ep(c), .writers = [c.log_id]}, rp, uv, in_subset, old)
+        Ok(st) => wa_replace_checked(dir, Opened {.c = c, .u = u, .vh = vh, .st = st, .pin = pin, .p = own_place(c, u), .ep = relay_ep(c), .writers = [c.log_id]}, rp, uv, in_subset, old, pq_cdh)
     };
 }
 
 @requires(filesystem, network, device, declassify, clock, environment)
-Int wa_replace_checked(Str dir, Opened o, Str rp, Bool uv, Bool in_subset, List(Int) old) {
+Int wa_replace_checked(Str dir, Opened o, Str rp, Bool uv, Bool in_subset, List(Int) old, List(Int) pq_cdh) {
     Str p = replace_problem(o.st.items, o.p.vk, o.p.vid, rp, old);
     if (str_len(p) > 0) { return dfail(p); }
     List(Int) nonce = random_bytes(16);
-    if (wa_make(dir, o.u, rp, o.vh, uv, in_subset, nonce) != 0) { return 1; }
+    if (wa_make(dir, o.u, rp, o.vh, uv, in_subset, nonce, pq_cdh) != 0) { return 1; }
     return synced_replace(dir, o, old, credential_id(o.u.real.cc, rp, nonce));
 }
 
-Int wa_print_attestation(Str rp, Bool uv, List(Int) cid, List(Int) pub65) {
-    List(Int) ad = wa_auth_data(rp, wa_flags(uv, true), wa_attested(cid, pub65));
+@requires(declassify)
+Int wa_print_attestation(Str rp, Bool uv, List(Int) cid, List(Int) pub65, List(PqRoot) bases, List(Int) pq_cdh) {
+    List(Int) ad0 = wa_auth_data(rp, wa_flags(uv, true), wa_attested(cid, pub65));
+    List(Int) ad = if (bases.len() > 0) { pq_auth_data(ad0, bases, cid, pq_cdh, true) } else { ad0 };
+    if (bases.len() > 0 && ad.len() == 0) { return dfail("the post-quantum proof could not be made"); }
     println("authenticator-data " + hex_encode(ad));
     println("attestation-object " + hex_encode(wa_attestation_object(ad)));
     return 0;
@@ -118,22 +135,51 @@ Int wa_print_attestation(Str rp, Bool uv, List(Int) cid, List(Int) pub65) {
 // this device, prints "profile synced" first and its "user-handle", and
 // is not offered under the duress PIN.
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-pub Int device_wa_assert(Str dir, Str rp, Str cid_hex, Str cdh_hex, Bool uv) {
+pub Int device_wa_assert(Str dir, Str rp, Str cid_hex, Str cdh_hex, Bool uv, Bool pq) {
     List(Int) cdh = cose_hex_decode(cdh_hex);
     if (cdh.len() != 32) { return dfail("the client data hash is 32 bytes"); }
     Option(DeviceConfig) oc = load_config(dir);
     return match oc {
         None => dfail("not set up"),
-        Some(c) => wa_assert_with(dir, c, rp, cose_hex_decode(cid_hex), cdh, uv, read_pin())
+        Some(c) => wa_assert_with(dir, c, rp, cose_hex_decode(cid_hex), cdh, uv, pq, read_pin())
     };
 }
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
-Int wa_assert_with(Str dir, DeviceConfig c, Str rp, List(Int) cid, List(Int) cdh, Bool uv, Str pin) {
+Int wa_assert_with(Str dir, DeviceConfig c, Str rp, List(Int) cid, List(Int) cdh, Bool uv, Bool pq, Str pin) {
     Unlocked u = unlock_dir(dir, c, pin);
     Bool threshold = u.kind != 1 || match credential_nonce(u.real.cc, rp, cid) { Some(_) => true, None => false };
     if (!threshold) { return synced_assert(dir, c, u, rp, cid, cdh, wa_flags(uv, false)); }
-    List(Int) ad = wa_auth_data(rp, wa_flags(uv, false), []);
+    List(Int) ad0 = wa_auth_data(rp, wa_flags(uv, false), []);
+    // The proof when asked and there is a root: the same work under either
+    // PIN (SPEC 6.3.8.5); without a root, the classical data alone.
+    List(PqRoot) none = [];
+    Option(List(PqRoot)) ob = if (pq) { wa_pq_bases(dir, u, cid) } else { Some(none) };
+    if (match ob { None => true, Some(_) => false }) { return dfail("the post-quantum proof could not be made"); }
+    List(PqRoot) bases = ob else { [] };
+    List(Int) adp = if (bases.len() > 0) { pq_auth_data(ad0, bases, cid, cdh, false) } else { [] };
+    if (bases.len() > 0 && adp.len() == 0) { return dfail("the post-quantum proof could not be made"); }
+    List(Int) ad = if (adp.len() > 0) { adp } else { ad0 };
     println("authenticator-data " + hex_encode(ad));
     return sign_unlocked(dir, c, u, rp, cid, sha256_bytes(ad.concat(cdh)), pin, 0);
+}
+
+// The roots a credential's post-quantum key comes from (SPEC 6.3.8.3): the
+// real profile's roots, or their subset roots for a credential in the
+// duress subset; under the duress PIN, the subset roots from the slot
+// (the duress profile has nothing else, and signs only for the subset).
+@requires(filesystem, declassify, provision)
+// None when the real profile's subset.enc does not open: a subset
+// credential would otherwise get the household key, not the one the duress
+// profile uses, and the relying party would see two keys for it.
+Option(List(PqRoot)) wa_pq_bases(Str dir, Unlocked u, List(Int) cid) {
+    if (u.kind == 2) { return Some(duress_pq_roots(dir, u.duress)); }
+    List(PqRoot) none = [];
+    if (u.kind != 1) { return Some(none); }
+    Option(List(PqRoot)) rs = read_pq_roots(dir, u.real.dek);
+    Option(Bool) sub = in_duress_subset(dir, u.real.dek, cid);
+    return match rs {
+        None => None,
+        Some(r) => match sub { None => None, Some(b) => Some(pq_bases(r, b)) }
+    };
 }

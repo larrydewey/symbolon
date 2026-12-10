@@ -33,7 +33,7 @@ test "kit half plus cosigner half give back the kit's share, the chain code and 
     KitHalves h = kit_split(xk, kk, rep(19, 32), rep(200, 32));
     // At the last DKG the online parties sealed the secrets under k_K and
     // wrapped a, k_a to the kit; b, k_b were wrapped to the cosigner.
-    List(Int) sealed = kit_secrets_seal(secret_bytes(kk), log_id, 4, secret_bytes(rep(11, 32)), secret_bytes(rep(12, 32)));
+    List(Int) sealed = kit_secrets_seal(secret_bytes(kk), log_id, 4, secret_bytes(rep(11, 32)), secret_bytes(rep(12, 32)), secret_bytes([]));
     Wrapped to_kit = offline_wrap(kit.hpke_pub, log_id, 4, rep(8, 32), half_bytes(h.a, h.ka), rep(21, 32)) else { Wrapped {.enc = [], .ct = []} };
     // After the delay the cosigner wraps b, k_b to the new device.
     Wrapped to_dev = offline_wrap(newdev.pk, log_id, 4, dev, half_bytes(h.b, h.kb), rep(22, 32)) else { Wrapped {.enc = [], .ct = []} };

@@ -11,6 +11,19 @@ import 'package:symbolon_ui/webauthn.dart';
 import 'fake_agent.dart';
 
 void main() {
+  test('the post-quantum proof is asked for by the challenge prefix only', () {
+    String cd(List<int> challenge) => jsonEncode({'type': 'webauthn.get', 'challenge': b64u(challenge), 'origin': 'https://example.com'});
+    final prefix = utf8.encode('symbolon-pq1');
+    expect(asksPqProof(cd([...prefix, ...List.filled(32, 7)])), isTrue);
+    expect(asksPqProof(cd([...prefix, ...List.filled(16, 7)])), isTrue);
+    expect(asksPqProof(cd([...prefix, ...List.filled(15, 7)])), isFalse, reason: 'fewer than 16 random bytes');
+    expect(asksPqProof(cd([...utf8.encode('symbolon-pq2'), ...List.filled(32, 7)])), isFalse);
+    expect(asksPqProof(cd(List.filled(32, 7))), isFalse);
+    expect(asksPqProof(null), isFalse);
+    expect(asksPqProof('not json'), isFalse);
+    expect(asksPqProof(jsonEncode({'type': 'webauthn.get'})), isFalse);
+  });
+
   test('registration requests are read and checked', () {
     final r = CreateRequest.parse(
         jsonEncode({
@@ -216,6 +229,64 @@ void main() {
       expect(utf8.decode(unb64u(j['response']['clientDataJSON'] as String)), '{"type":"webauthn.get"}');
       final args = (await t.runAsync(() => agent.argsLog.readAsString()))!;
       expect(args, contains('device webauthn assert ${agent.dir.path}/dev example.com cc ${'11' * 32} --uv'));
+      expect(args, isNot(contains('--pq')));
+    });
+
+    String pqClientData(String type) =>
+        jsonEncode({'type': type, 'challenge': b64u([...utf8.encode('symbolon-pq1'), ...List.filled(32, 9)]), 'origin': 'https://example.com'});
+
+    testWidgets('a sign-in whose challenge asks for the post-quantum proof gets it', (t) async {
+      settings.credentials = [const Credential('example.com', 'cc', '04dd', userName: 'alice', userHandle: '0707')];
+      await show(t, {
+        'kind': 'get',
+        'origin': 'https://example.com',
+        'browser': true,
+        'callingPackage': 'com.android.chrome',
+        'clientDataHash': '11' * 32,
+        'clientDataJSON': pqClientData('webauthn.get'),
+        'requestJson': '{}',
+        'rp': 'example.com',
+        'cid': 'cc',
+      });
+      await t.enterText(find.byKey(const Key('pk-pin')), '2468');
+      await t.tap(find.byKey(const Key('pk-go')));
+      await t.pump();
+      await settle(t);
+      expect(finished, hasLength(1));
+      final args = (await t.runAsync(() => agent.argsLog.readAsString()))!;
+      expect(args, contains('device webauthn assert ${agent.dir.path}/dev example.com cc ${'11' * 32} --uv --pq'));
+    });
+
+    testWidgets('creating with a challenge that asks for the proof passes the client data hash', (t) async {
+      await show(t, {...createRq, 'clientDataJSON': pqClientData('webauthn.create')});
+      await t.enterText(find.byKey(const Key('pk-pin')), '2468');
+      await t.tap(find.byKey(const Key('pk-go')));
+      await t.pump();
+      await settle(t);
+      expect(finished, hasLength(1));
+      final args = (await t.runAsync(() => agent.argsLog.readAsString()))!;
+      expect(args, contains('device webauthn register ${agent.dir.path}/dev example.com --uv --pq ${'00' * 32}'));
+    });
+
+    testWidgets('an imported passkey is not asked for a proof it cannot give', (t) async {
+      settings.credentials = [const Credential('example.com', 'dddd', '04ee', userName: 'alice', userHandle: '0707', synced: true)];
+      await show(t, {
+        'kind': 'get',
+        'origin': 'https://example.com',
+        'browser': true,
+        'callingPackage': 'com.android.chrome',
+        'clientDataHash': '11' * 32,
+        'clientDataJSON': pqClientData('webauthn.get'),
+        'requestJson': '{}',
+        'rp': 'example.com',
+        'cid': 'dddd',
+      });
+      await t.enterText(find.byKey(const Key('pk-pin')), '2468');
+      await t.tap(find.byKey(const Key('pk-go')));
+      await t.pump();
+      await settle(t);
+      final args = (await t.runAsync(() => agent.argsLog.readAsString()))!;
+      expect(args, isNot(contains('--pq')));
     });
   });
 

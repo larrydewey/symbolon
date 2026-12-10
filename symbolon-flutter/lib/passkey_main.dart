@@ -142,10 +142,13 @@ class _PasskeyPageState extends State<PasskeyPage> {
     final p = pin.text;
     final cdh = rq['clientDataHash'] as String;
     final cdj = rq['clientDataJSON'] as String?;
+    // The relying party's challenge asks for the post-quantum proof (SPEC
+    // 6.3.8.1); a synced (imported) passkey has none to give.
+    final pq = asksPqProof(cdj);
     final r = create
-        ? await runTask(context, 'Creating a passkey for $rpId', () => cli.waRegister(dir, rpId, p, replaces: replacing?.id ?? ''),
+        ? await runTask(context, 'Creating a passkey for $rpId', () => cli.waRegister(dir, rpId, p, replaces: replacing?.id ?? '', pqCdh: pq ? cdh : ''),
             detail: 'Its key is split between this device and the cosigner.', usually: 'a few seconds')
-        : await runTask(context, 'Signing in to $rpId', () => cli.waAssert(dir, rpId, cred!.id, cdh, p),
+        : await runTask(context, 'Signing in to $rpId', () => cli.waAssert(dir, rpId, cred!.id, cdh, p, pq: pq && !cred!.synced),
             detail: cred!.synced ? 'An imported passkey: this device signs alone.' : 'This device and the cosigner sign together.',
             usually: cred!.synced ? 'a few seconds' : '10-30 seconds');
     pin.clear();

@@ -605,7 +605,7 @@ Int finish_new(Str dir, DeviceConfig c0, List(Int) dk_pub, List(Secret(UInt(8)))
     // (SPEC 9.2, 14.2). It never holds the device's: that key opens the
     // folder-key wraps, kit halves and enrolment and re-share envelopes
     // addressed to the device (D-4).
-    DuressFull dur = DuressFull {.share = random_secret(32), .subkey = random_secret(32), .vault_key = random_secret(32), .hpke_priv = dh.sk, .tweaks = []};
+    DuressFull dur = DuressFull {.share = random_secret(32), .subkey = random_secret(32), .vault_key = random_secret(32), .hpke_priv = dh.sk, .tweaks = [], .pq = []};
     List(Secret(UInt(8))) rp = encode_real(real) else { [] };
     List(Secret(UInt(8))) dp = encode_duress(dur) else { [] };
     List(Int) blob_real = seal_blob(ka, random_bytes(12), rp);
@@ -1083,7 +1083,7 @@ Int publish(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, List(PartyKeys) pa
     KitHalves halves = kit_split(kitc.ecdsa, kk, random_bytes(32), random_bytes(32));
     Wrapped wa = offline_wrap(kit.hpke_pub, l, 1, parties[1].party, half_bytes(halves.a, halves.ka), random_bytes(32)) else { Wrapped {.enc = [], .ct = []} };
     Wrapped wb = offline_wrap(cr.hpke_pub, l, 1, cr.party, half_bytes(halves.b, halves.kb), random_bytes(32)) else { Wrapped {.enc = [], .ct = []} };
-    List(Int) secrets = kit_secrets_seal(secret_bytes(kk), l, 1, u.real.cc, u.real.vault_key);
+    List(Int) secrets = kit_secrets_seal(secret_bytes(kk), l, 1, u.real.cc, u.real.vault_key, secret_bytes([]));
     Local dev = Local {.party = c.party, .cg = 1, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id};
     Bool ok = blob_put(relay, kit_a_blob(l, 1), cbor_of_blob(WrappedBlob {.enc = wa.enc, .ct = wa.ct}))
            && blob_put(relay, kit_secrets_blob(l, 1), secrets)
@@ -1216,7 +1216,7 @@ pub Result(List(Int), Str) sign_unlocked_raw(Str dir, DeviceConfig c, Unlocked u
 @requires(filesystem, network, device, declassify, clock, provision)
 Result(List(Int), Str) duress_sign(Str dir, DeviceConfig c, Unlocked u, List(Int) cid, List(Int) m) {
     Option(List(Secret(UInt(8)))) tau = subset_tweak(DuressFull {.share = u.duress.share, .subkey = u.duress.subkey, .vault_key = u.duress.vault_key,
-                                                                .hpke_priv = u.duress.hpke_priv, .tweaks = duress_tweaks(dir, u.duress)}, cid, 0);
+                                                                .hpke_priv = u.duress.hpke_priv, .tweaks = duress_tweaks(dir, u.duress), .pq = u.duress.pq}, cid, 0);
     Option(CgConfig) cg = load_dshare(dir, u.duress.hpke_priv);
     Result(VerifiedHead, SymbolonError) v = verified_log_dir(dir, relay_ep(c), c.log_id);
     return match tau {

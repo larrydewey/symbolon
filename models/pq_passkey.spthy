@@ -1,0 +1,269 @@
+theory SymbolonPqPasskey
+begin
+
+/*
+ * The post-quantum proof for passkeys (SPEC Section 6.3.8).
+ *
+ * The adversary is the one 6.3.8 is for: it has broken P-256, so the
+ * ES256 assertion stops nobody and is left out of the model entirely. A
+ * relying party here decides on the post-quantum proof alone, which is the
+ * worst case for the proof: every lemma below holds with ES256 forged at
+ * will. Compromise: RevealRoot gives the adversary any generation's root
+ * (a removed device's copy, or the duress subset root, which 6.3.8.5
+ * derives from the root and uses the same way). Each lemma names the roots
+ * it needs unrevealed.
+ *
+ * Lemmas:
+ *   proof_binding       an accepted sign-in under a household key was signed
+ *                       by the household for that relying party, credential
+ *                       and challenge (so for that client data hash), unless
+ *                       that key's root was revealed
+ *   register_binding    the same for a registration
+ *   accept_once         one challenge is accepted at most once
+ *   moves_only_by_chain a relying party moves from a household key to
+ *                       another only along a link the household signed with
+ *                       the key it held: never on ES256, which the
+ *                       adversary has
+ *   moved_stays         a relying party that has followed the household to
+ *                       generation 2 accepts only generation 2's key, a
+ *                       revealed generation-1 root (the removed device)
+ *                       notwithstanding
+ *   takeover_not_silent if the adversary, with a revealed root, moved a
+ *                       relying party first to a key of its own, the
+ *                       household's next sign-in there is never accepted
+ *                       (it freezes the credential: sanity_fork_freezes)
+ *   (the two above are per ceremony; see the note above them)
+ *   sanity_*            the honest protocol completes: registration,
+ *                       sign-in, rotation, and the freeze on a fork
+ *
+ * Abstractions (each is a limit on what the lemmas establish):
+ *  - Two generations per household and one rotation, so a chain of at
+ *    most one link and one retired key per credential at a relying party;
+ *    the three kept generations of 6.3.8.4 are not modelled.
+ *  - A household is one signer holding the current root: the devices,
+ *    the cosigner and the re-share that deals a root are not modelled
+ *    (reshare.spthy covers quorum changes); a device that left is the
+ *    adversary holding a revealed root.
+ *  - Signatures, the KDF and the hash are ideal (27.4); the composite
+ *    signature is one signature (its two halves only add strength).
+ *  - The authenticator data and client data are abstracted to the
+ *    relying party, the credential and the challenge; the proof signs all
+ *    of them (6.3.8.2), and A-22 is about where the proof sits, which a
+ *    symbolic model cannot express.
+ *  - The relying party's record is a linear fact; the revocation lemmas
+ *    are stated per ceremony (from the record held for one challenge), and
+ *    their extension to every later ceremony is by an induction argued in
+ *    the comment above them, not checked by the prover.
+ *  - Unlinkability across relying parties (6.3.8.3) is a privacy property
+ *    and needs an observational-equivalence model; not established here.
+ */
+
+builtins: signing, hashing
+functions: kdf/3
+
+/* A household's roots: generation 1 at setup, generation 2 at a rotation
+   (once: restriction one_rotation). The household's signers are persistent,
+   so generation 1 keeps signing after the rotation too: a device that still
+   holds it, which is at least as much as the adversary gets from a removed
+   device, and keeps the prover clear of a loop through the device state. */
+rule Household_setup:
+    [ Fr(~h), Fr(~r1) ]
+  --[ Household(~h), RootMade(~h, '1', ~r1) ]->
+    [ !Root(~h, '1', ~r1), !Dev1(~h, ~r1) ]
+
+rule Household_rotate:
+    [ !Dev1(h, r1), Fr(~r2) ]
+  --[ Rotate(h), RootMade(h, '2', ~r2) ]->
+    [ !Root(h, '2', ~r2), !Dev2(h, ~r2, r1) ]
+
+rule Reveal_root:
+    [ !Root(h, g, r) ]
+  --[ RevealRoot(h, g, r) ]->
+    [ Out(r) ]
+
+/* A relying party, and one challenge at a time per ceremony. */
+rule RP_init:
+    [ Fr(~rp) ]
+  --[ RPMade(~rp) ]->
+    [ !RP(~rp), Out(~rp) ]
+
+rule RP_reg_challenge:
+    [ !RP(rp), Fr(~c) ]
+  --[ Challenge(rp, ~c) ]->
+    [ RegChal(rp, ~c), Out(<rp, ~c>) ]
+
+/* Registration: a fresh credential ID, the key derived for it. */
+rule Device_register1:
+    let sk = kdf(r, rp, ~cid)
+        k  = pk(sk) in
+    [ !Dev1(h, r), In(<rp, c>), Fr(~cid) ]
+  --[ Registered(h, rp, ~cid, c, k) ]->
+    [ Out(<~cid, k, sign(<'register', rp, c, ~cid, k>, sk)>) ]
+
+rule RP_register:
+    [ RegChal(rp, c), In(<cid, k, s>) ]
+  --[ RPRegistered(rp, cid, c, k), CredOnce(rp, cid), Eq(verify(s, <'register', rp, c, cid, k>, k), true) ]->
+    [ RPCred(rp, cid, k, 'none', 'none') ]
+
+/* A sign-in ceremony: the relying party's state is consumed while one is
+   open, so its record changes only through the rules below. The challenge
+   alone goes out: the relying party and the credential ID are public
+   already (RP_init, registration), and echoing terms carried in the state
+   would let every message seem to come out of the state's loop. */
+rule RP_challenge:
+    [ RPCred(rp, cid, S, R, N), Fr(~c) ]
+  --[ Challenge(rp, ~c), Holds(rp, cid, S, R, N, ~c) ]->
+    [ Pending(rp, cid, S, R, N, ~c), Out(~c) ]
+
+/* The household before a rotation: no chain. The proof signs the chain
+   it carries (in the authenticator data, 6.3.8.2): 'nochain' here. */
+rule Device_assert1:
+    let sk = kdf(r, rp, cid)
+        k  = pk(sk) in
+    [ !Dev1(h, r), In(<rp, cid, c>) ]
+  --[ Signed(h, rp, cid, c, k) ]->
+    [ Out(<k, sign(<'assert', rp, c, cid, 'nochain'>, sk)>) ]
+
+/* After a rotation: the link from generation 1's key, signed by it, and
+   the proof over the chain too. */
+rule Device_assert2:
+    let sk1 = kdf(r1, rp, cid)
+        k1  = pk(sk1)
+        sk  = kdf(r, rp, cid)
+        k   = pk(sk)
+        L   = <h(k1), k, sign(<'rotate', rp, cid, h(k1), k>, sk1)> in
+    [ !Dev2(h, r, r1), In(<rp, cid, c>) ]
+  --[ Signed(h, rp, cid, c, k), Linked(h, rp, cid, k1, k) ]->
+    [ Out(<k, L, sign(<'assert', rp, c, cid, L>, sk)>) ]
+
+/* 6.3.8.6 steps 6 and 8: the key it holds, no chain. */
+rule RP_accept:
+    [ Pending(rp, cid, S, R, N, c), In(<S, sg>) ]
+  --[ Accept(rp, cid, c, S), Eq(verify(sg, <'assert', rp, c, cid, 'nochain'>, S), true) ]->
+    [ RPCred(rp, cid, S, R, N) ]
+
+/* The key it holds, with the link it already followed (step 5 passes: the
+   link's successor is the one recorded). */
+rule RP_accept_known_link:
+    let L = <h(R), S, l> in
+    [ Pending(rp, cid, S, R, S, c), In(<S, L, sg>) ]
+  --[ Accept(rp, cid, c, S), Eq(verify(sg, <'assert', rp, c, cid, L>, S), true) ]->
+    [ RPCred(rp, cid, S, R, S) ]
+
+/* Step 7: a link from the key it holds, signed by that key; the key left
+   behind is retired with its successor. A new key only: a presented key
+   equal to the one held is step 6 (RP_accept_known_link). */
+rule RP_follow_link:
+    let L = <h(S), P, l> in
+    [ Pending(rp, cid, S, R, N, c), In(<P, L, sg>) ]
+  --[ Accept(rp, cid, c, P), Moved(rp, cid, S, P), Neq(P, S),
+      Eq(verify(l, <'rotate', rp, cid, h(S), P>, S), true),
+      Eq(verify(sg, <'assert', rp, c, cid, L>, P), true) ]->
+    [ RPCred(rp, cid, P, S, P) ]
+
+/* Step 4: a retired key presented, with a proof it made. */
+rule RP_retired_presented:
+    [ Pending(rp, cid, S, R, N, c), In(<R, sg>) ]
+  --[ Freeze(rp, cid), NotNone(R), Eq(verify(sg, <'assert', rp, c, cid, 'nochain'>, R), true) ]->
+    [ ]
+
+/* Step 5: a second successor of a retired key, signed by it: a fork. */
+rule RP_fork:
+    [ Pending(rp, cid, S, R, N, c), In(<P, <h(R), M, l>, sg>) ]
+  --[ Freeze(rp, cid), NotNone(R), Neq(M, N),
+      Eq(verify(l, <'rotate', rp, cid, h(R), M>, R), true) ]->
+    [ ]
+
+restriction Eq:      "All x y #i. Eq(x, y) @ #i ==> x = y"
+restriction Neq:     "All x y #i. Neq(x, y) @ #i ==> not (x = y)"
+restriction NotNone: "All x #i. NotNone(x) @ #i ==> not (x = 'none')"
+/* The bound of the model: two generations. */
+restriction one_rotation: "All h #i #j. Rotate(h) @ #i & Rotate(h) @ #j ==> #i = #j"
+/* A relying party refuses a credential ID it already holds. */
+restriction cred_once: "All rp cid #i #j. CredOnce(rp, cid) @ #i & CredOnce(rp, cid) @ #j ==> #i = #j"
+
+/* One root per generation per household (the Fr makes it so; stated for
+   the prover). */
+lemma root_unique [reuse]:
+  "All h g r1 r2 #i #j. RootMade(h, g, r1) @ #i & RootMade(h, g, r2) @ #j ==> r1 = r2"
+
+lemma accept_once:
+  "All rp cid1 cid2 c k1 k2 #i #j.
+     Accept(rp, cid1, c, k1) @ #i & Accept(rp, cid2, c, k2) @ #j ==> #i = #j"
+
+lemma register_binding:
+  "All rp cid c h g r #i #j.
+     RPRegistered(rp, cid, c, pk(kdf(r, rp, cid))) @ #i & RootMade(h, g, r) @ #j
+   ==> (Ex #k. Registered(h, rp, cid, c, pk(kdf(r, rp, cid))) @ #k & #k < #i)
+     | (Ex #l. RevealRoot(h, g, r) @ #l)"
+
+lemma proof_binding:
+  "All rp cid c h g r #i #j.
+     Accept(rp, cid, c, pk(kdf(r, rp, cid))) @ #i & RootMade(h, g, r) @ #j
+   ==> (Ex #k. Signed(h, rp, cid, c, pk(kdf(r, rp, cid))) @ #k & #k < #i)
+     | (Ex #l. RevealRoot(h, g, r) @ #l)"
+
+lemma moves_only_by_chain:
+  "All rp cid P h g r #i #j.
+     Moved(rp, cid, pk(kdf(r, rp, cid)), P) @ #i & RootMade(h, g, r) @ #j
+   ==> (Ex #k. Linked(h, rp, cid, pk(kdf(r, rp, cid)), P) @ #k & #k < #i)
+     | (Ex #l. RevealRoot(h, g, r) @ #l)"
+
+/* Revocation (6.3.8.8). The two lemmas below are stated per ceremony: from
+   a record of a given form, what one sign-in can do. The record changes
+   only by RP_follow_link (a move, moves_only_by_chain) or not at all
+   (RP_accept, RP_accept_known_link), so by induction over the ceremonies
+   at one relying party, each extends to every later sign-in there; the
+   induction itself is not machine-checked here.
+
+   moved_stays: a relying party that has followed the household to
+   generation 2 (it holds generation 2's key and has retired generation
+   1's, with generation 2's as successor) accepts only generation 2's key,
+   whatever became of generation 1's root: the removed device's copy. */
+lemma moved_stays:
+  "All rp cid h r1 r2 c P #j #a #k1 #k2.
+     Holds(rp, cid, pk(kdf(r2, rp, cid)), pk(kdf(r1, rp, cid)), pk(kdf(r2, rp, cid)), c) @ #j
+     & Accept(rp, cid, c, P) @ #a
+     & RootMade(h, '1', r1) @ #k1 & RootMade(h, '2', r2) @ #k2
+     & not (Ex #l. RevealRoot(h, '2', r2) @ #l)
+   ==> P = pk(kdf(r2, rp, cid))"
+
+/* takeover_not_silent: the adversary, with generation 1's root, moved the
+   relying party first to a key P of its own (the relying party now holds
+   P and has retired generation 1's key). The household's next sign-in,
+   with generation 2 and its link from generation 1, is never accepted
+   there: it freezes the credential instead (RP_fork, sanity_fork_freezes).
+   P differs from the retired key: a move is to a new key (RP_follow_link's
+   Neq), which the prover would otherwise need induction to see. */
+lemma takeover_not_silent:
+  "All rp cid h r1 r2 P c #j #a #k1 #k2.
+     Holds(rp, cid, P, pk(kdf(r1, rp, cid)), P, c) @ #j
+     & Accept(rp, cid, c, pk(kdf(r2, rp, cid))) @ #a
+     & RootMade(h, '1', r1) @ #k1 & RootMade(h, '2', r2) @ #k2
+     & not (P = pk(kdf(r2, rp, cid)))
+     & not (P = pk(kdf(r1, rp, cid)))
+     & not (Ex #l. RevealRoot(h, '2', r2) @ #l)
+   ==> F"
+
+lemma sanity_register_and_sign_in:
+  exists-trace
+  "Ex h rp cid c1 c2 k #i #j #k.
+     Registered(h, rp, cid, c1, k) @ #i & RPRegistered(rp, cid, c1, k) @ #j
+     & Accept(rp, cid, c2, k) @ #k
+     & not (Ex h2 g r #l. RevealRoot(h2, g, r) @ #l)"
+
+lemma sanity_rotation_followed:
+  exists-trace
+  "Ex h rp cid k1 k2 #i #j.
+     Linked(h, rp, cid, k1, k2) @ #i & Moved(rp, cid, k1, k2) @ #j
+     & not (Ex h2 g r #l. RevealRoot(h2, g, r) @ #l)"
+
+lemma sanity_fork_freezes:
+  exists-trace
+  "Ex h rp cid r1 P #i #j #k.
+     RootMade(h, '1', r1) @ #k
+     & Moved(rp, cid, pk(kdf(r1, rp, cid)), P) @ #i
+     & not (Ex #m. Linked(h, rp, cid, pk(kdf(r1, rp, cid)), P) @ #m)
+     & Freeze(rp, cid) @ #j & #i < #j"
+
+end

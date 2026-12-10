@@ -46,7 +46,7 @@ pub type AppD = {
 
 Unlocked no_unlock() {
     return Unlocked {.kind = 0, .real = RealProfile {.share = [], .cc = [], .vault_key = [], .dek = [], .duress_hpke_pub = []},
-                     .duress = DuressFull {.share = [], .subkey = [], .vault_key = [], .hpke_priv = [], .tweaks = []}, .st = [], .wrap = [], .ukey = []};
+                     .duress = DuressFull {.share = [], .subkey = [], .vault_key = [], .hpke_priv = [], .tweaks = [], .pq = []}, .st = [], .wrap = [], .ukey = []};
 }
 
 VerifiedHead no_head() {

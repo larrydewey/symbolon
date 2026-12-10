@@ -1,0 +1,256 @@
+// The post-quantum proof of a passkey assertion (SPEC 6.3.8): a composite
+// ML-DSA-87 + Ed25519 signature (Resid's lib/pqhybrid.resid, unchanged)
+// beside the threshold ES256 signature, carried as the authenticator
+// extension output "symbolon-pq" inside the authenticator data, so that
+// the ES256 signature covers it and it covers everything else.
+//
+// Asked for only by a challenge that starts with "symbolon-pq1" (browsers
+// drop unknown extension inputs, so the request rides in the challenge);
+// an assertion without it is byte for byte what it was before.
+//
+// Keys: one composite key per credential (per relying party and credential
+// ID), derived from the household's post-quantum root of the current
+// generation (a random 32-byte secret, dealt in a re-share inside suite-2
+// envelopes, never derived from anything that crossed the sync service
+// under suite 1). A credential in the duress subset derives its key from
+// the subset root of that generation, HKDF(root, "subset"), which is the
+// only post-quantum secret the duress profile holds. A new generation is
+// dealt when a device leaves the quorum; the key of the old generation
+// signs the new one (a link), so a relying party moves only along a chain
+// of post-quantum signatures, never on ES256 alone.
+
+import "../types.resid";
+import "pqhybrid.resid";
+import "sha256g.resid";
+import "cborv.resid";
+import "crypto.resid";
+import "word.resid";
+
+// ─── Names ──────────────────────────────────────────────────────────
+
+pub Str pq_ext_id() { return "symbolon-pq"; }
+
+// "symbolon-pq1": the first 12 bytes of a challenge that asks for the proof.
+pub List(Int) pq_challenge_prefix() { return [115, 121, 109, 98, 111, 108, 111, 110, 45, 112, 113, 49]; }
+
+// A challenge asks for the proof when it starts with the prefix and has
+// at least 16 bytes after it (the relying party's randomness).
+pub Bool pq_asked(List(Int) challenge) {
+    List(Int) p = pq_challenge_prefix();
+    return challenge.len() >= p.len() + 16 && pq_prefix_at(challenge, p, 0);
+}
+
+Bool pq_prefix_at(List(Int) c, List(Int) p, Int i) {
+    if (i >= p.len()) { return true; }
+    return c[i] == p[i] && pq_prefix_at(c, p, i + 1);
+}
+
+List(Int) ascii(Str s) { return bytes_of(s); }
+
+// The composite signature's context strings (pqhybrid ctx).
+pub List(Int) pq_ctx_assert() { return ascii("symbolon v2 passkey assertion"); }
+pub List(Int) pq_ctx_register() { return ascii("symbolon v2 passkey registration"); }
+pub List(Int) pq_ctx_rotate() { return ascii("symbolon v2 passkey rotate"); }
+
+// Sizes of the composite construction (pqhybrid.resid).
+pub Int pq_pk_len() { return 2624; }
+pub Int pq_sig_len() { return 4691; }
+
+// How many generations a device keeps: the current one and two before it,
+// so a relying party up to two rotations behind can still follow the chain.
+pub Int pq_kept_gens() { return 3; }
+
+// ─── Roots and keys ─────────────────────────────────────────────────
+
+// A generation's root (or, for the duress subset, its subset root).
+pub type PqRoot = { Int gen; List(Secret(UInt(8))) root; };
+
+List(Secret(UInt(8))) pq_hkdf(List(Secret(UInt(8))) ikm, List(Int) info) {
+    List(Secret(UInt(8))) nil = [];
+    return hkdf256g_expand(hkdf256g_extract(nil, ikm), secret_bytes(info), 32);
+}
+
+// subset root = HKDF(root, nil, "symbolon v2 passkey pq subset", 32)
+pub List(Secret(UInt(8))) pq_subset_root(List(Secret(UInt(8))) root) { return pq_hkdf(root, ascii("symbolon v2 passkey pq subset")); }
+
+pub List(PqRoot) pq_subset_roots(List(PqRoot) rs, Int i, ListBuf(PqRoot) acc) {
+    if (i >= rs.len()) { return acc.finish(); }
+    return pq_subset_roots(rs, i + 1, acc.push(PqRoot {.gen = rs[i].gen, .root = pq_subset_root(rs[i].root)}));
+}
+
+// seed = HKDF(base, nil, "symbolon v2 passkey pq key" || rpIdHash || cid, 32)
+pub List(Secret(UInt(8))) pq_cred_seed(List(Secret(UInt(8))) base, List(Int) rp_hash, List(Int) cid) {
+    return pq_hkdf(base, ascii("symbolon v2 passkey pq key").concat(rp_hash).concat(cid));
+}
+
+@requires(declassify)
+pub HybridSigKeys pq_cred_keys(List(Secret(UInt(8))) base, List(Int) rp_hash, List(Int) cid) {
+    return hybrid_sig_keygen_internal(pq_cred_seed(base, rp_hash, cid));
+}
+
+// ─── The root list's encoding (subset.enc, the duress slot, the dealing) ──
+//
+// count (1 byte, at most pq_kept_gens()) || count x (gen 4 bytes BE || root
+// 32), zeros up to pq_kept_gens() entries: one size whatever it holds.
+
+pub Int pq_block_len() { return 1 + 36 * pq_kept_gens(); }
+
+List(Int) be4(Int v) { return [(v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255]; }
+
+pub List(Secret(UInt(8))) pq_block(List(PqRoot) rs) {
+    List(PqRoot) kept = pq_newest(rs, pq_kept_gens());
+    List(Secret(UInt(8))) body = pq_block_items(kept, 0, secret_bytes([kept.len()]));
+    return body.concat(secret_bytes(zeros_n(pq_block_len() - body.len(), ListBuf())));
+}
+
+List(Int) zeros_n(Int n, ListBuf(Int) acc) { return if (n <= 0) { acc.finish() } else { zeros_n(n - 1, acc.push(0)) }; }
+
+List(Secret(UInt(8))) pq_block_items(List(PqRoot) rs, Int i, List(Secret(UInt(8))) acc) {
+    if (i >= rs.len()) { return acc; }
+    return pq_block_items(rs, i + 1, acc.concat(secret_bytes(be4(rs[i].gen))).concat(rs[i].root));
+}
+
+// The newest n roots, oldest first (the list is kept oldest first).
+pub List(PqRoot) pq_newest(List(PqRoot) rs, Int n) {
+    return if (rs.len() <= n) { rs } else { rs[rs.len() - n..rs.len()] };
+}
+
+// The roots of a block; [] for a block of the wrong size, a count out of
+// range, or generations that are not increasing.
+@requires(declassify)
+pub List(PqRoot) pq_unblock(List(Secret(UInt(8))) b) {
+    if (b.len() != pq_block_len()) { return []; }
+    Int n = (Int)declassify(b[0], "the number of generations held");
+    if (n > pq_kept_gens()) { return []; }
+    List(PqRoot) rs = pq_unblock_items(b, n, 0, ListBuf());
+    return if (pq_increasing(rs, 1)) { rs } else { [] };
+}
+
+@requires(declassify)
+List(PqRoot) pq_unblock_items(List(Secret(UInt(8))) b, Int n, Int i, ListBuf(PqRoot) acc) {
+    if (i >= n) { return acc.finish(); }
+    Int at = 1 + 36 * i;
+    Int g = ((Int)declassify(b[at], "a generation number") << 24) | ((Int)declassify(b[at + 1], "a generation number") << 16)
+          | ((Int)declassify(b[at + 2], "a generation number") << 8) | (Int)declassify(b[at + 3], "a generation number");
+    return pq_unblock_items(b, n, i + 1, acc.push(PqRoot {.gen = g, .root = b[at + 4..at + 36]}));
+}
+
+Bool pq_increasing(List(PqRoot) rs, Int i) {
+    if (i >= rs.len()) { return true; }
+    return rs[i].gen == rs[i - 1].gen + 1 && rs[i].gen > 0 && pq_increasing(rs, i + 1);
+}
+
+// The list after a rotation: a new root of generation (newest + 1).
+pub List(PqRoot) pq_rotated(List(PqRoot) rs, List(Secret(UInt(8))) fresh) {
+    Int g = if (rs.len() == 0) { 1 } else { rs[rs.len() - 1].gen + 1 };
+    return pq_newest(rs.concat([PqRoot {.gen = g, .root = fresh}]), pq_kept_gens());
+}
+
+pub Int pq_current_gen(List(PqRoot) rs) { return if (rs.len() == 0) { 0 } else { rs[rs.len() - 1].gen }; }
+
+// ─── The extension output ───────────────────────────────────────────
+//
+//   symbolon-pq-output = [1, pk: bstr .size 2624, chain: [* pq-link], sig: bstr .size 4691]
+//   pq-link            = [prev: bstr .size 32, next: bstr .size 2624, sig: bstr .size 4691]
+//
+// It is the last (here the only) entry of the authenticator data's
+// extensions map, and `sig` its last element, so the authenticator data
+// ends with sig's encoding: ad = ad' || 59 12 53 || sig. `sig` signs
+//   msg = [rpIdHash, clientDataHash, credentialId, ad']  (CBOR array of bstr)
+// under the assertion context (or the registration context for a new
+// credential); a link signs [rpIdHash, credentialId, prev, next] under the
+// rotation context with the key whose SHA-256 is `prev`.
+
+pub type PqLink = { List(Int) prev; List(Int) next; List(Int) sig; };
+
+pub List(Int) pq_msg(List(Int) rp_hash, List(Int) cdh, List(Int) cid, List(Int) ad_prefix) {
+    return cv_encode(CvArr([CvBytes(rp_hash), CvBytes(cdh), CvBytes(cid), CvBytes(ad_prefix)]));
+}
+
+pub List(Int) pq_link_msg(List(Int) rp_hash, List(Int) cid, List(Int) prev, List(Int) next) {
+    return cv_encode(CvArr([CvBytes(rp_hash), CvBytes(cid), CvBytes(prev), CvBytes(next)]));
+}
+
+List(Cv) pq_links_cv(List(PqLink) ls, Int i, ListBuf(Cv) acc) {
+    if (i >= ls.len()) { return acc.finish(); }
+    return pq_links_cv(ls, i + 1, acc.push(CvArr([CvBytes(ls[i].prev), CvBytes(ls[i].next), CvBytes(ls[i].sig)])));
+}
+
+// The extensions map up to (not including) the signature's bstr: map of
+// one entry, its key, the array head of four, the version, pk and chain.
+pub List(Int) pq_ext_prefix(List(Int) pk, List(PqLink) chain) {
+    return [161].concat(cv_encode(CvText(pq_ext_id()))).concat([132, 1]).concat(cv_encode(CvBytes(pk))).concat(cv_encode(CvArr(pq_links_cv(chain, 0, ListBuf()))));
+}
+
+// The bstr head of a 4691-byte signature.
+pub List(Int) pq_sig_head() { return [89, 18, 83]; }
+
+// ─── Making the output ──────────────────────────────────────────────
+
+// The keys of one credential at every generation held, oldest first.
+@requires(declassify)
+List(HybridSigKeys) pq_keys_at(List(PqRoot) bases, List(Int) rp_hash, List(Int) cid, Int i, ListBuf(HybridSigKeys) acc) {
+    if (i >= bases.len()) { return acc.finish(); }
+    return pq_keys_at(bases, rp_hash, cid, i + 1, acc.push(pq_cred_keys(bases[i].root, rp_hash, cid)));
+}
+
+// The chain: a link from each older generation's key to the next one's.
+@requires(declassify)
+List(PqLink) pq_chain(List(HybridSigKeys) ks, List(Int) rp_hash, List(Int) cid, Bool det, Int i, ListBuf(PqLink) acc) {
+    if (i >= ks.len()) { return acc.finish(); }
+    List(Int) prev = sha256_bytes(ks[i - 1].pk);
+    List(Int) next = ks[i].pk;
+    List(Int) sig = pq_sign(ks[i - 1].seed, pq_link_msg(rp_hash, cid, prev, next), pq_ctx_rotate(), det);
+    return pq_chain(ks, rp_hash, cid, det, i + 1, acc.push(PqLink {.prev = prev, .next = next, .sig = sig}));
+}
+
+// Hedged (fresh randomness in ML-DSA) always, except for test vectors.
+@requires(declassify)
+List(Int) pq_sign(List(Secret(UInt(8))) seed, List(Int) msg, List(Int) ctx, Bool det) {
+    return if (det) { hybrid_sign_deterministic(seed, msg, ctx) } else { hybrid_sign(seed, msg, ctx) };
+}
+
+// The authenticator data with the proof: `base_ad` is the authenticator
+// data as the classical path forms it (rpIdHash, flags, count, and for a
+// new credential the attested credential data), without the ED flag;
+// `bases` the roots (or subset roots) this credential's keys come from,
+// oldest first. [] when there is no root, or a signature fails.
+@requires(declassify)
+pub List(Int) pq_auth_data(List(Int) base_ad, List(PqRoot) bases, List(Int) cid, List(Int) cdh, Bool create) {
+    return pq_auth_data_with(base_ad, bases, cid, cdh, create, false);
+}
+
+// With `det`, deterministic signatures: for the published test vectors only.
+@requires(declassify)
+pub List(Int) pq_auth_data_with(List(Int) base_ad, List(PqRoot) bases, List(Int) cid, List(Int) cdh, Bool create, Bool det) {
+    if (bases.len() == 0 || base_ad.len() < 37 || cdh.len() != 32) { return []; }
+    List(Int) rp_hash = base_ad[0..32];
+    List(Int) ad0 = base_ad[0..32].concat([base_ad[32] | 128]).concat(base_ad[33..base_ad.len()]);
+    List(HybridSigKeys) ks = pq_keys_at(bases, rp_hash, cid, 0, ListBuf());
+    List(PqLink) chain = pq_chain(ks, rp_hash, cid, det, 1, ListBuf());
+    if (!pq_links_signed(chain, 0)) { return []; }
+    HybridSigKeys cur = ks[ks.len() - 1];
+    List(Int) prefix = ad0.concat(pq_ext_prefix(cur.pk, chain));
+    List(Int) sig = pq_sign(cur.seed, pq_msg(rp_hash, cdh, cid, prefix), if (create) { pq_ctx_register() } else { pq_ctx_assert() }, det);
+    if (sig.len() != pq_sig_len()) { return []; }
+    return prefix.concat(pq_sig_head()).concat(sig);
+}
+
+Bool pq_links_signed(List(PqLink) ls, Int i) {
+    if (i >= ls.len()) { return true; }
+    return ls[i].sig.len() == pq_sig_len() && pq_links_signed(ls, i + 1);
+}
+
+// The credential's current post-quantum public key ([] without a root).
+@requires(declassify)
+pub List(Int) pq_current_pk(List(PqRoot) bases, List(Int) rp_hash, List(Int) cid) {
+    if (bases.len() == 0) { return []; }
+    return pq_cred_keys(bases[bases.len() - 1].root, rp_hash, cid).pk;
+}
+
+// The bases of a credential for the real profile: the roots, or the
+// subset roots for a credential in the duress subset (whose key the duress
+// profile must be able to make too).
+pub List(PqRoot) pq_bases(List(PqRoot) roots, Bool in_subset) {
+    return if (in_subset) { pq_subset_roots(roots, 0, ListBuf()) } else { roots };
+}

@@ -125,7 +125,9 @@ pub Bool next_share_clear(Str dir) {
     _ = filesystem.remove(pd + "/share.enc");
     _ = filesystem.remove(pd + "/dshare");
     _ = filesystem.remove(pd + "/kv.enc");
-    return !filesystem.exists(pd + "/share.enc") && !filesystem.exists(next_share_meta(dir));
+    _ = filesystem.remove(pd + "/subset.enc");
+    _ = filesystem.remove(pd + "/slot");
+    return !filesystem.exists(pd + "/share.enc") && !filesystem.exists(pd + "/subset.enc") && !filesystem.exists(next_share_meta(dir));
 }
 
 // A record with nothing left to settle (MR-14): its kept share is gone, or
@@ -181,7 +183,13 @@ pub Str next_share_promote(Str dir, SharePending p) {
     List(Int) kv = if (filesystem.exists(pd + "/kv.enc")) { get_file(pd + "/kv.enc") } else { [] };
     Str bad = next_share_ready(p, share, dshare, kv);
     if (str_len(bad) > 0) { return bad; }
+    // The household's post-quantum roots a re-share dealt (SPEC 6.3.8.4),
+    // kept aside as subset.enc and the duress slot, go into use with it.
+    List(Int) sub = if (filesystem.exists(pd + "/subset.enc")) { get_file(pd + "/subset.enc") } else { [] };
+    List(Int) slot = if (filesystem.exists(pd + "/slot")) { filesystem.read_bytes(pd + "/slot") } else { [] };
+    if ((sub.len() == 0) != (slot.len() == 0)) { return "the kept post-quantum roots are not whole"; }
     Bool ok = swap_secret(dir + "/share.enc", share) && swap_bytes(dir + "/dshare", dshare) && (kv.len() == 0 || swap_secret(dir + "/kv.enc", kv))
+        && (sub.len() == 0 || (swap_secret(dir + "/subset.enc", sub) && swap_bytes(dir + "/slot", slot)))
         && filesystem.write_all(next_share_promoted(dir), f"{p.epoch} " + hex_dash(p.transcript) + "\n");
     if (!ok) { return "cannot put the kept share into use"; }
     _ = next_share_clear(dir);

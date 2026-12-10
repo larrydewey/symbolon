@@ -596,7 +596,7 @@ Int lead(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh, Quoru
         println("security re-share: your other devices take part: on each, finish the security update now (`symbolon device security-update DIR`, or \"Finish the update\" in the app).");
     }
     println("security re-share: refreshing your household's keys with the cosigner (this can take minutes)...");
-    Int r = reshare_in(dir, c, u, x, vh, np, pin, primes, kv_mode_of(dir, u, q, c.party, false));
+    Int r = reshare_in(dir, c, u, x, vh, np, pin, primes, kv_mode_of(dir, u, q, c.party, false), false);
     return done_or(dir, r);
 }
 

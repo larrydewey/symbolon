@@ -234,7 +234,7 @@ Int replace_kit(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh
         println("  symbolon device join DIR " + hex_encode(cbor_of_keys(PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub, .sig2_key = [], .kem2_key = []})));
     }
     println("device: the kit replacement is in force; re-sharing to the new kit...");
-    Int r = reshare_in(dir, c, u, x, vh, np, pin, primes_file, kv_mode_of(dir, u, q, c.party, false));
+    Int r = reshare_in(dir, c, u, x, vh, np, pin, primes_file, kv_mode_of(dir, u, q, c.party, false), false);
     return if (r != 0) { r } else { replaced(dir, nk) };
 }
 

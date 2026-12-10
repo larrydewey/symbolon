@@ -72,8 +72,13 @@ pub type ReshareInvite = {
 // fix_mark: the enrolling device's nonce-fix marker (agent/nfmark.resid,
 // SPEC 6.2.2) when its household was made by a fixed build; a build from
 // before leaves it out and skips it (absent reads as empty).
+// pq: the household's post-quantum roots for passkey proofs (SPEC 6.3.8.4,
+// agent/pqpasskey.resid pq_block), dealt only in a suite-2 log, so inside
+// a suite-2 envelope; absent from a build before them, and empty in a
+// suite-1 log.
 pub type EnrollSecrets = { List(Int) cc; List(Int) vault_key;
     List(Int) fix_mark;                 //@ default
+    List(Int) pq;                       //@ default
 };
 
 // One dealer's dealing of the vault OPRF key to one receiver (SPEC

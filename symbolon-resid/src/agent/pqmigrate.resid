@@ -359,5 +359,5 @@ Int rotate_publish(Str dir, Opened o, List(Secret(UInt(8))) nk, List(Item) items
     Quorum q = o.vh.head.quorum;
     Result(VerifiedHead, SymbolonError) rv = verified_log_dir(dir, relay_ep(o.c), o.c.log_id);
     VerifiedHead vh = match rv { Ok(v) => v, Err(_) => o.vh };
-    return reshare_in(dir, load_config(dir) else { o.c }, u, x, vh, q.parties, o.pin, primes_file, kv_mode_of(dir, u, q, o.c.party, false));
+    return reshare_in(dir, load_config(dir) else { o.c }, u, x, vh, q.parties, o.pin, primes_file, kv_mode_of(dir, u, q, o.c.party, false), false);
 }

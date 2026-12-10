@@ -1,0 +1,86 @@
+// The household's post-quantum roots for passkey proofs (SPEC 6.3.8.4).
+//   symbolon device pq status DIR            PIN on stdin; "generation N" (0: none yet)
+//   symbolon device pq rotate DIR [PRIMES]   PIN on stdin; a refresh of the shares that deals a
+//                                            new generation to every device of the quorum
+//
+// A device leaving the quorum always brings a new generation (enroll.resid
+// finish_enroll); `rotate` is for the first one, and for when a device's
+// copy may have leaked without the device leaving (after a duress, a
+// suspected compromise).
+
+import "../types.resid";
+import "../core/log.resid";
+import "common.resid";
+import "device.resid";
+import "enroll.resid";
+import "duresscli.resid";
+import "pqpasskey.resid";
+import "cosignerd.resid";
+import "crypto.resid";
+
+// The generation under either PIN: the duress profile holds the subset
+// roots of the same generations, so the two answers are the same.
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Int device_pq_status(Str dir) {
+    Option(DeviceConfig) oc = load_config(dir);
+    return match oc {
+        None => dfail("not set up"),
+        Some(c) => pq_status_of(dir, unlock_dir(dir, c, read_pin()))
+    };
+}
+
+@requires(filesystem, declassify, provision)
+Int pq_status_of(Str dir, Unlocked u) {
+    if (u.kind == 0) { return dfail("wrong PIN"); }
+    Option(List(PqRoot)) ors = if (u.kind == 1) { read_pq_roots(dir, u.real.dek) } else { Some(duress_pq_roots(dir, u.duress)) };
+    if (match ors { None => true, Some(_) => false }) { return dfail("the household's post-quantum roots on this device do not open"); }
+    List(PqRoot) rs = ors else { [] };
+    println(f"generation {pq_current_gen(rs)}");
+    println(f"kept {rs.len()}");
+    return 0;
+}
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Int device_pq_rotate(Str dir, Str primes_file) {
+    Option(DeviceConfig) oc = load_config(dir);
+    return match oc { None => dfail("not set up"), Some(c) => pq_rotate_unlocked(dir, c, read_pin(), primes_file) };
+}
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+Int pq_rotate_unlocked(Str dir, DeviceConfig c, Str pin, Str primes_file) {
+    Unlocked u = unlock_dir(dir, c, pin);
+    if (u.kind == 2) { return dfail(duress_refusal(dir, c)); }
+    if (u.kind != 1) { return dfail("wrong PIN"); }
+    Result(VerifiedHead, SymbolonError) rv = verified_log(relay_ep(c), c.log_id);
+    Option(CgConfig) cg = load_share(dir, u.real.dek);
+    return match rv {
+        Err(e) => dfail(err_text(e)),
+        Ok(vh) => match cg {
+            None => dfail("no share"),
+            Some(x) => pq_rotate_checked(dir, c, u, x, vh, pin, primes_file)
+        }
+    };
+}
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+Int pq_rotate_checked(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh, Str pin, Str primes_file) {
+    Quorum q = vh.head.quorum;
+    // The roots travel only in suite-2 envelopes (SPEC 6.3.8.4).
+    if (vh.suite < 2) { return dfail("the post-quantum proof needs the log at suite 2 first (symbolon device migrate, SPEC 6.3.6)"); }
+    if (match cosigner_of(q.parties, 0) { None => true, Some(_) => false }) { return dfail("a refresh needs the cosigner"); }
+    if (vh.pending.len() > 0) { return dfail("a change is pending in the log: let it take effect or veto it first"); }
+    if (pq_other_devices(q.parties, c.party, 0) > 0) {
+        println("device: every other device of this identity takes part in this refresh: on each, run now");
+        println("  symbolon device join DIR " + hex_encode(cbor_of_keys(PartyKeys {.party = c.party, .auth_key = c.dk_pub, .hpke_key = c.hpke_pub, .sig2_key = [], .kem2_key = []})));
+    }
+    println(f"device: dealing post-quantum root generation {pq_current_gen(load_pq_roots(dir, u.real.dek)) + 1} in a refresh of the shares (this can take minutes)...");
+    Int r = reshare_in(dir, c, u, x, vh, q.parties, pin, primes_file, kv_mode_of(dir, u, q, c.party, false), true);
+    if (r != 0) { return r; }
+    println(f"generation {pq_current_gen(load_pq_roots(dir, u.real.dek))}");
+    return 0;
+}
+
+Int pq_other_devices(List(Party) ps, List(Int) me, Int i) {
+    if (i >= ps.len()) { return 0; }
+    return (if (ps[i].kind == party_kind_device() && !bytes_eq(ps[i].id, me)) { 1 } else { 0 }) + pq_other_devices(ps, me, i + 1);
+}

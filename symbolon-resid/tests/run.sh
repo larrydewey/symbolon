@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 # An older install (0.14.0) does not build it; set RESIDC to a checkout's.
 RC="${RESIDC:-$(command -v residc || echo "$HOME/.resid/bin/residc")}"
 fail=0
-for t in $(find src -name '*_test.resid' | sort); do
+for t in $(find src rp -name '*_test.resid' | sort); do
     case "$t" in src/net/net_test.resid) continue ;; esac   # needs the services: tests/net_e2e.sh
     line=$( (ulimit -v 40000000; ulimit -s unlimited; export RESID_MEM_LIMIT=10000; timeout 1500 "$RC" test "$t" --verify-lib-dev) 2>&1 | grep 'Failures:' || echo "Failures: build error")
     echo "$t: $line"
@@ -25,6 +25,8 @@ echo "src/net/net_test.resid (services): $(tests/net_e2e.sh 2>&1 | grep 'Failure
 echo "tests/cli_e2e.sh: $(tests/cli_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/app_e2e.sh: $(tests/app_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/pq_e2e.sh: $(tests/pq_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
+echo "tests/pq_passkey_vectors.sh: $(tests/pq_passkey_vectors.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
+echo "tests/pq_passkey_e2e.sh: $(tests/pq_passkey_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/cli_e2e.sh (TLS): $(TLS=1 tests/cli_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/tpm_e2e.sh: $(tests/tpm_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"
 echo "tests/tpm_da_e2e.sh: $(tests/tpm_da_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"

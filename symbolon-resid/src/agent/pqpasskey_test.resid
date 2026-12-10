@@ -1,0 +1,167 @@
+// The post-quantum proof of a passkey assertion (src/agent/pqpasskey.resid,
+// SPEC 6.3.8): what the authenticator puts in the authenticator data. The
+// relying party's side is checked by the standalone verifier
+// (rp/pqverify_test.resid), which does not import this file.
+
+import "pqpasskey.resid";
+import "pqhybrid.resid";
+import "cborv.resid";
+import "crypto.resid";
+import "word.resid";
+import "../core/log.resid";
+import "common.resid";
+import "../duress/duress.resid";
+import "duresscli.resid";
+import "../recovery/recovery.resid";
+
+List(Int) rep(Int b, Int n, ListBuf(Int) acc) { return if (n <= 0) { acc.finish() } else { rep(b, n - 1, acc.push(b)) }; }
+
+PqRoot root_of(Int g, Int b) { return PqRoot {.gen = g, .root = secret_bytes(rep(b, 32, ListBuf()))}; }
+
+List(Int) base_ad() { return sha256_bytes(bytes_of("example.com")).concat([5, 0, 0, 0, 0]); }
+
+Bool same(List(Int) a, List(Int) b) { return bytes_eq(a, b); }
+
+test "a challenge asks for the proof only with the prefix and 16 bytes after it" {
+    List(Int) p = pq_challenge_prefix();
+    expect(pq_asked(p.concat(rep(7, 16, ListBuf())))).toBeTrue();
+    expect(pq_asked(p.concat(rep(7, 15, ListBuf())))).toBeFalse();
+    expect(pq_asked([116].concat(p[1..12]).concat(rep(7, 32, ListBuf())))).toBeFalse();
+    expect(pq_asked(rep(0, 32, ListBuf()))).toBeFalse();
+}
+
+@requires(declassify)
+test "the root list keeps three generations, in order, in one size" {
+    List(PqRoot) one = pq_rotated([], secret_bytes(rep(1, 32, ListBuf())));
+    expect(pq_current_gen(one)).toEqual(1);
+    List(PqRoot) four = pq_rotated(pq_rotated(pq_rotated(one, secret_bytes(rep(2, 32, ListBuf()))), secret_bytes(rep(3, 32, ListBuf()))), secret_bytes(rep(4, 32, ListBuf())));
+    expect(four.len()).toEqual(3);
+    expect(four[0].gen).toEqual(2);
+    expect(pq_current_gen(four)).toEqual(4);
+    expect(pq_block(one).len()).toEqual(pq_block_len());
+    expect(pq_block(four).len()).toEqual(pq_block_len());
+    List(PqRoot) back = pq_unblock(pq_block(four));
+    expect(back.len()).toEqual(3);
+    expect(back[2].gen).toEqual(4);
+    expect(same(reveal(back[2].root), rep(4, 32, ListBuf()))).toBeTrue();
+    expect(pq_unblock(pq_block([])).len()).toEqual(0);
+    // generations out of order are not a list
+    List(Secret(UInt(8))) bad = pq_block([root_of(3, 1), root_of(5, 2)]);
+    expect(pq_unblock(bad).len()).toEqual(0);
+}
+
+@requires(declassify)
+test "one key per credential: another relying party or credential gets another key" {
+    List(Secret(UInt(8))) r = secret_bytes(rep(9, 32, ListBuf()));
+    List(Int) a = sha256_bytes(bytes_of("a.example"));
+    List(Int) b = sha256_bytes(bytes_of("b.example"));
+    List(Int) k1 = pq_cred_keys(r, a, rep(1, 32, ListBuf())).pk;
+    expect(k1.len()).toEqual(pq_pk_len());
+    expect(same(k1, pq_cred_keys(r, a, rep(1, 32, ListBuf())).pk)).toBeTrue();
+    expect(same(k1, pq_cred_keys(r, b, rep(1, 32, ListBuf())).pk)).toBeFalse();
+    expect(same(k1, pq_cred_keys(r, a, rep(2, 32, ListBuf())).pk)).toBeFalse();
+    // the subset root gives the subset's credentials other keys
+    expect(same(k1, pq_cred_keys(pq_subset_root(r), a, rep(1, 32, ListBuf())).pk)).toBeFalse();
+}
+
+@requires(declassify)
+test "the authenticator data ends with the signature, which verifies over the rest" {
+    List(Int) cid = rep(3, 32, ListBuf());
+    List(Int) cdh = rep(4, 32, ListBuf());
+    List(PqRoot) bases = [root_of(1, 11)];
+    List(Int) ad = pq_auth_data(base_ad(), bases, cid, cdh, false);
+    expect(ad.len() > 37 + pq_pk_len() + pq_sig_len()).toBeTrue();
+    expect(ad[32]).toEqual(5 | 128);
+    Int n = ad.len();
+    List(Int) prefix = ad[0..n - pq_sig_len() - 3];
+    List(Int) sig = ad[n - pq_sig_len()..n];
+    expect(same(ad[n - pq_sig_len() - 3..n - pq_sig_len()], pq_sig_head())).toBeTrue();
+    List(Int) pk = pq_current_pk(bases, base_ad()[0..32], cid);
+    expect(hybrid_verify(pk, pq_msg(base_ad()[0..32], cdh, cid, prefix), pq_ctx_assert(), sig)).toBeTrue();
+    // not under the registration context, nor for another client data hash
+    expect(hybrid_verify(pk, pq_msg(base_ad()[0..32], cdh, cid, prefix), pq_ctx_register(), sig)).toBeFalse();
+    expect(hybrid_verify(pk, pq_msg(base_ad()[0..32], rep(5, 32, ListBuf()), cid, prefix), pq_ctx_assert(), sig)).toBeFalse();
+    // the extensions decode as one map with the output under its name
+    Option(Cv) ext = cv_decode(ad[37..n]);
+    Cv m = ext else { CvNull };
+    List(Cv) out = cv_list(cv_get_t(m, pq_ext_id()));
+    expect(out.len()).toEqual(4);
+    expect(cv_list(Some(out[2])).len()).toEqual(0);
+}
+
+@requires(declassify)
+test "with an older generation held, the output carries a link signed by the older key" {
+    List(Int) cid = rep(3, 32, ListBuf());
+    List(Int) cdh = rep(4, 32, ListBuf());
+    List(Int) rh = base_ad()[0..32];
+    List(PqRoot) bases = [root_of(1, 11), root_of(2, 12)];
+    List(Int) ad = pq_auth_data(base_ad(), bases, cid, cdh, false);
+    Option(Cv) ext = cv_decode(ad[37..ad.len()]);
+    List(Cv) out = cv_list(cv_get_t(ext else { CvNull }, pq_ext_id()));
+    List(Cv) chain = cv_list(Some(out[2]));
+    expect(chain.len()).toEqual(1);
+    List(Cv) link = cv_list(Some(chain[0]));
+    List(Int) old = pq_cred_keys(root_of(1, 11).root, rh, cid).pk;
+    List(Int) cur = pq_cred_keys(root_of(2, 12).root, rh, cid).pk;
+    expect(same(cv_bytes(Some(link[0])), sha256_bytes(old))).toBeTrue();
+    expect(same(cv_bytes(Some(link[1])), cur)).toBeTrue();
+    expect(hybrid_verify(old, pq_link_msg(rh, cid, sha256_bytes(old), cur), pq_ctx_rotate(), cv_bytes(Some(link[2])))).toBeTrue();
+    expect(same(cv_bytes(Some(out[1])), cur)).toBeTrue();
+}
+
+@requires(declassify)
+test "no root, no output" {
+    List(PqRoot) none = [];
+    expect(pq_auth_data(base_ad(), none, rep(3, 32, ListBuf()), rep(4, 32, ListBuf()), false).len()).toEqual(0);
+}
+
+@requires(declassify, provision)
+test "the duress profile and slot carry the subset roots, and an old profile reads as none" {
+    expect(duress_pq_len()).toEqual(pq_block_len());
+    List(PqRoot) rs = pq_subset_roots([root_of(1, 21), root_of(2, 22)], 0, ListBuf());
+    List(Secret(UInt(8))) z = secret_bytes(rep(0, 32, ListBuf()));
+    DuressFull d = DuressFull {.share = z, .subkey = z, .vault_key = z, .hpke_priv = z, .tweaks = [SubsetTweak {.cid = rep(1, 32, ListBuf()), .tau = z}], .pq = pq_block(rs)};
+    List(Secret(UInt(8))) enc = encode_duress(d) else { [] };
+    expect(enc.len()).toEqual(profile_len());
+    Unlocked u = decode_profile(enc);
+    expect(u.kind).toEqual(2);
+    List(PqRoot) back = pq_unblock(u.duress.pq);
+    expect(back.len()).toEqual(2);
+    expect(same(reveal(back[1].root), reveal(rs[1].root))).toBeTrue();
+    expect(u.duress.tweaks.len()).toEqual(1);
+    // without roots the encoding is what it was before them
+    DuressFull d0 = DuressFull {.share = z, .subkey = z, .vault_key = z, .hpke_priv = z, .tweaks = [], .pq = []};
+    List(Secret(UInt(8))) enc0 = encode_duress(d0) else { [] };
+    expect(pq_unblock(decode_profile(enc0).duress.pq).len()).toEqual(0);
+    expect(same(reveal(enc0[duress_pq_at()..duress_pq_at() + duress_pq_len()]), rep(0, duress_pq_len(), ListBuf()))).toBeTrue();
+}
+
+@requires(declassify)
+test "subset.enc keeps its records in every format, and its roots in the new one" {
+    List(Int) two = rep(3, 32, ListBuf()).concat(rep(4, 32, ListBuf())).concat(rep(5, 32, ListBuf())).concat(rep(6, 32, ListBuf()));
+    List(Int) blk = reveal(pq_block([root_of(1, 31)]));
+    List(Int) p = subset_plain_pq(two, blk);
+    expect(p.len()).toEqual(subset_plain_len());
+    expect(same(subset_records(p), two)).toBeTrue();
+    expect(pq_unblock(secret_bytes(subset_pq(p))).len()).toEqual(1);
+    // the format before the roots
+    List(Int) old = p[0..subset_records_len()];
+    expect(same(subset_records(old), two)).toBeTrue();
+    expect(pq_unblock(secret_bytes(subset_pq(old))).len()).toEqual(0);
+}
+
+@requires(declassify)
+test "the kit's sealed secrets carry the roots block, and open without it too" {
+    expect(kit_pq_len()).toEqual(pq_block_len());
+    List(Int) kk = rep(5, 32, ListBuf());
+    List(Int) log_id = rep(9, 32, ListBuf());
+    List(Secret(UInt(8))) blk = pq_block([root_of(1, 31), root_of(2, 32)]);
+    List(Int) sealed = kit_secrets_seal(secret_bytes(kk), log_id, 4, secret_bytes(rep(11, 32, ListBuf())), secret_bytes(rep(12, 32, ListBuf())), blk);
+    Result(KitSecrets, SymbolonError) ks = kit_secrets_open(secret_bytes(kk), log_id, 4, sealed);
+    Int gen = match ks { Ok(s) => pq_current_gen(pq_unblock(s.pq)), Err(_) => -1 };
+    expect(gen).toEqual(2);
+    List(Int) bare = kit_secrets_seal(secret_bytes(kk), log_id, 4, secret_bytes(rep(11, 32, ListBuf())), secret_bytes(rep(12, 32, ListBuf())), secret_bytes([]));
+    Result(KitSecrets, SymbolonError) kb = kit_secrets_open(secret_bytes(kk), log_id, 4, bare);
+    Int none = match kb { Ok(s) => pq_unblock(s.pq).len(), Err(_) => -1 };
+    expect(none).toEqual(0);
+}
