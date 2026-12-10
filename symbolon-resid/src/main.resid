@@ -138,11 +138,17 @@
 //   symbolon device webauthn register DIR RP_ID [--uv] [--duress]          PIN on stdin; adds authenticator-data
 //                                              and attestation-object (fmt none) to what register prints
 //                                              --replaces CID: it replaces that imported (Synced) passkey
+//                                              --pq CDH: with the post-quantum proof over that client
+//                                              data hash (SPEC 6.3.8), once the household has a root
 //   symbolon device webauthn retire DIR CID [--force]   PIN on stdin; deletes an imported passkey a
 //                                              Symbolon passkey replaced (--force: any)
-//   symbolon device webauthn assert DIR RP_ID CREDENTIAL_ID CDH [--uv]   PIN on stdin; authenticator-data,
+//   symbolon device webauthn assert DIR RP_ID CREDENTIAL_ID CDH [--uv] [--pq]   PIN on stdin; authenticator-data,
 //                                              signature-der, then r || s; a Synced passkey (imported)
-//                                              prints "profile synced" and user-handle too
+//                                              prints "profile synced" and user-handle too; --pq (the
+//                                              challenge asked for it): the post-quantum proof in the
+//                                              authenticator data (SPEC 6.3.8)
+//   symbolon device pq status DIR              PIN on stdin; the post-quantum root generation (SPEC 6.3.8.4)
+//   symbolon device pq rotate DIR [PRIMES]     PIN on stdin; a refresh that deals a new generation
 //   symbolon device webauthn synced DIR        PIN on stdin; the Synced passkeys an import brought:
 //                                              "passkey CID RP USER USERNAME DISPLAY PUBLIC-KEY REPLACED-BY" (hex)
 //   symbolon device enroll DIR NEW_KEYS [PRIMES]   PIN on stdin; adds the device NEW_KEYS (re-share)
@@ -214,6 +220,7 @@ import "agent/relaysrv.resid";
 import "agent/witnesssrv.resid";
 import "agent/scim.resid";
 import "agent/webauthn.resid";
+import "agent/pqcli.resid";
 import "agent/secupdate.resid";
 import "agent/migrate.resid";
 import "agent/home.resid";
@@ -654,10 +661,12 @@ Int main_cmd() {
     if (a1 == "device" && a2 == "vault" && args.get(3) == "breach" && ns == 5) { return vault_breach(args.get(4), share); }
     if (a1 == "device" && a2 == "vault" && args.get(3) == "list" && ns == 6 && args.get(5) == "--kinds") { return vault_list_at(args.get(4), 1, share); }
     if (a1 == "device" && a2 == "vault" && args.get(3) == "list" && ns == 6 && args.get(5) == "--long") { return vault_list_at(args.get(4), 2, share); }
-    if (a1 == "device" && a2 == "webauthn" && args.get(3) == "register" && n >= 6) { return device_wa_register(args.get(4), args.get(5), has_flag("--uv", 6), has_flag("--duress", 6), flag_arg("--replaces", 1, 6)); }
+    if (a1 == "device" && a2 == "webauthn" && args.get(3) == "register" && n >= 6) { return device_wa_register(args.get(4), args.get(5), has_flag("--uv", 6), has_flag("--duress", 6), flag_arg("--replaces", 1, 6), flag_arg("--pq", 1, 6)); }
     if (a1 == "device" && a2 == "webauthn" && args.get(3) == "retire" && n >= 6) { return device_wa_retire(args.get(4), args.get(5), has_flag("--force", 6)); }
     if (a1 == "device" && a2 == "webauthn" && args.get(3) == "synced" && n == 5) { return device_wa_synced(args.get(4)); }
-    if (a1 == "device" && a2 == "webauthn" && args.get(3) == "assert" && n >= 8) { return device_wa_assert(args.get(4), args.get(5), args.get(6), args.get(7), has_flag("--uv", 8)); }
+    if (a1 == "device" && a2 == "pq" && args.get(3) == "status" && n == 5) { return device_pq_status(args.get(4)); }
+    if (a1 == "device" && a2 == "pq" && args.get(3) == "rotate" && (n == 5 || n == 6)) { return device_pq_rotate(args.get(4), if (n == 6) { args.get(5) } else { "" }); }
+    if (a1 == "device" && a2 == "webauthn" && args.get(3) == "assert" && n >= 8) { return device_wa_assert(args.get(4), args.get(5), args.get(6), args.get(7), has_flag("--uv", 8), has_flag("--pq", 8)); }
     if (a1 == "device" && a2 == "vault" && args.get(3) == "show" && ns == 6) { return vault_show(args.get(4), args.get(5), share); }
     if (a1 == "device" && a2 == "vault" && args.get(3) == "code" && ns == 6) { return vault_code(args.get(4), args.get(5), share); }
     if (a1 == "device" && a2 == "vault" && args.get(3) == "set" && ns == 7) { return vault_set(args.get(4), args.get(5), args.get(6), share); }

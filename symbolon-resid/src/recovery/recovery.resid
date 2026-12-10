@@ -376,8 +376,8 @@ List(Secret(UInt(8))) kit_nonce(List(Secret(UInt(8))) kk, UInt(32) epoch) {
 }
 
 @requires(declassify)
-pub List(Int) kit_secrets_seal(List(Secret(UInt(8))) kk, List(Int) log_id, UInt(32) epoch, List(Secret(UInt(8))) cc, List(Secret(UInt(8))) vault_rk) {
-    List(Secret(UInt(8))) ct = aes_gcmg_seal_ivb(kk, kit_nonce(kk, epoch), cc.concat(vault_rk), kit_aad(log_id, epoch));
+pub List(Int) kit_secrets_seal(List(Secret(UInt(8))) kk, List(Int) log_id, UInt(32) epoch, List(Secret(UInt(8))) cc, List(Secret(UInt(8))) vault_rk, List(Secret(UInt(8))) pq) {
+    List(Secret(UInt(8))) ct = aes_gcmg_seal_ivb(kk, kit_nonce(kk, epoch), cc.concat(vault_rk).concat(pq), kit_aad(log_id, epoch));
     return ints_out(declassify(secret_join(ct), "AEAD output is public"), 0, ListBuf());
 }
 
@@ -386,14 +386,21 @@ List(Int) ints_out(List(UInt(8)) bs, Int i, ListBuf(Int) acc) {
     return ints_out(bs, i + 1, acc.push((Int)bs[i]));
 }
 
-pub type KitSecrets = { List(Secret(UInt(8))) cc; List(Secret(UInt(8))) vault_rk; };
+// pq: the household's post-quantum roots for passkey proofs (SPEC 6.3.8.4),
+// a block of kit_pq_len() bytes, or [] (sealed before them, or none yet).
+pub type KitSecrets = { List(Secret(UInt(8))) cc; List(Secret(UInt(8))) vault_rk; List(Secret(UInt(8))) pq; };
+
+// agent/pqpasskey.resid pq_block_len(); a test holds the two equal.
+pub Int kit_pq_len() { return 109; }
 
 @requires(declassify)
 pub Result(KitSecrets, SymbolonError) kit_secrets_open(List(Secret(UInt(8))) kk, List(Int) log_id, UInt(32) epoch, List(Int) sealed) {
     Option(List(Secret(UInt(8)))) o = aes_gcmg_decrypt_ivb(kk, kit_nonce(kk, epoch), sealed, kit_aad(log_id, epoch));
+    List(Secret(UInt(8))) none = [];
     return match o {
         None => Err(ErrRecoveryFailed("kit secrets do not open")),
-        Some(pt) => if (pt.len() != 64) { Err(ErrRecoveryFailed("kit secrets length")) } else { Ok(KitSecrets {.cc = pt[0..32], .vault_rk = pt[32..64]}) }
+        Some(pt) => if (pt.len() != 64 && pt.len() != 64 + kit_pq_len()) { Err(ErrRecoveryFailed("kit secrets length")) }
+                    else { Ok(KitSecrets {.cc = pt[0..32], .vault_rk = pt[32..64], .pq = if (pt.len() > 64) { pt[64..pt.len()] } else { none }}) }
     };
 }
 

@@ -1,0 +1,105 @@
+// Writes the test vectors of SPEC 6.3.8.7 (tests/vectors/pq-passkey.txt):
+// deterministic signatures (ML-DSA's deterministic variant, RFC 6979 for
+// ES256) from fixed secrets, so anyone can make them again and check a
+// verifier of their own against them. The expected answer of each case is
+// written here from the specification, not computed by the verifier.
+//
+//   symbolon-pqvectors > tests/vectors/pq-passkey.txt
+
+import "../src/agent/pqpasskey.resid";
+import "pqverify_lib.resid";
+import "ecdsa.resid";
+import "p256.resid";
+import "cborv.resid";
+import "crypto.resid";
+import "word.resid";
+
+List(Int) rep(Int b, Int n, ListBuf(Int) acc) { return if (n <= 0) { acc.finish() } else { rep(b, n - 1, acc.push(b)) }; }
+
+PqRoot root(Int g, Int b) { return PqRoot {.gen = g, .root = secret_bytes(rep(b, 32, ListBuf()))}; }
+
+Str rp() { return "example.com"; }
+List(Int) cid() { return rep(3, 32, ListBuf()); }
+List(Int) cdh(Int b) { return rep(b, 32, ListBuf()); }
+List(Int) es_priv() { return rep(7, 32, ListBuf()); }
+
+@requires(declassify)
+List(Int) es_pub() { return p256_encode(p256_public(classify(p256_from_be(es_priv())))); }
+
+List(Int) base_assert() { return sha256_bytes(bytes_of(rp())).concat([1 + 4 + 8 + 16, 0, 0, 0, 0]); }
+
+@requires(declassify)
+List(Int) base_create() {
+    List(Int) p = es_pub();
+    List(Int) cose = [165, 1, 2, 3, 38, 32, 1, 33, 88, 32].concat(p[1..33]).concat([34, 88, 32]).concat(p[33..65]);
+    return sha256_bytes(bytes_of(rp())).concat([1 + 4 + 8 + 16 + 64, 0, 0, 0, 0]).concat(rep(0, 16, ListBuf())).concat([0, 32]).concat(cid()).concat(cose);
+}
+
+List(Int) es_sign(List(Int) ad, List(Int) h) { return ecdsa_sign(P256, Sha256, es_priv(), ad.concat(h)); }
+
+@requires(declassify)
+List(Int) ad_of(List(Int) base, List(PqRoot) bases, Int c, Bool create) { return pq_auth_data_with(base, bases, cid(), cdh(c), create, true); }
+
+@requires(declassify)
+Str roots_text(List(PqRoot) rs, Int i, Str acc) {
+    if (i >= rs.len()) { return acc; }
+    return roots_text(rs, i + 1, acc + f"root {rs[i].gen} " + hex_encode(reveal_bytes(rs[i].root)) + "\n");
+}
+
+@requires(declassify)
+List(Int) reveal_bytes(List(Secret(UInt(8))) s) { return ints_of(declassify(secret_join(s), "test vector secrets are published"), 0, ListBuf()); }
+
+List(Int) ints_of(List(UInt(8)) b, Int i, ListBuf(Int) acc) { return if (i >= b.len()) { acc.finish() } else { ints_of(b, i + 1, acc.push((Int)b[i])) }; }
+
+Str record_lines(Record r) { return prefix_lines(str_split(rp_record_text(r), "\n"), 0, ""); }
+
+Str prefix_lines(List(Str) ls, Int i, Str acc) {
+    if (i >= ls.len()) { return acc; }
+    return prefix_lines(ls, i + 1, if (str_len(ls[i]) > 0) { acc + "record-" + ls[i] + "\n" } else { acc });
+}
+
+@requires(declassify)
+Str case_register(Str name, List(PqRoot) bases, Str expect) {
+    return "case " + name + "\nkind register\nrp-id " + rp() + "\n" + roots_text(bases, 0, "") + "es256-private " + hex_encode(es_priv()) + "\n"
+        + "authenticator-data " + hex_encode(ad_of(base_create(), bases, 1, true)) + "\nclient-data-hash " + hex_encode(cdh(1)) + "\nexpect " + expect + "\nend\n\n";
+}
+
+@requires(declassify)
+Str case_assert(Str name, Record before, List(PqRoot) bases, List(Int) ad, Int c, List(Int) sig, Str expect) {
+    return "case " + name + "\nkind assert\nrp-id " + rp() + "\n" + roots_text(bases, 0, "") + "es256-private " + hex_encode(es_priv()) + "\n" + record_lines(before)
+        + "authenticator-data " + hex_encode(ad) + "\nclient-data-hash " + hex_encode(cdh(c)) + "\ncredential-id " + hex_encode(cid())
+        + "\nsignature " + hex_encode(sig) + "\nexpect " + expect + "\nend\n\n";
+}
+
+@requires(declassify)
+Str simple(Str name, Record before, List(PqRoot) bases, Int c, Str expect) {
+    List(Int) ad = ad_of(base_assert(), bases, c, false);
+    return case_assert(name, before, bases, ad, c, es_sign(ad, cdh(c)), expect);
+}
+
+@requires(declassify)
+Int main() {
+    List(PqRoot) g1 = [root(1, 11)];
+    List(PqRoot) g12 = [root(1, 11), root(2, 12)];
+    Record r1 = rp_register(rp(), ad_of(base_create(), g1, 1, true), cdh(1)).rec;
+    Record r2 = rp_assert(rp(), r1, ad_of(base_assert(), g12, 2, false), cdh(2), cid(), es_sign(ad_of(base_assert(), g12, 2, false), cdh(2)), false).rec;
+    List(Int) plain = base_assert();
+    List(Int) other = ad_of(base_assert(), g1, 4, false);
+    println("# Test vectors for the post-quantum passkey proof (SPEC 6.3.8.7).");
+    println("# Deterministic: ML-DSA-87's deterministic signing, RFC 6979 for ES256. Byte strings in hex.");
+    println("# root GEN HEX: the household's root of that generation (the credential is not in a duress subset).");
+    println("# record-*: the relying party's credential record before the case (SPEC 6.3.8.6).");
+    println("# expect: ok, ok rotated, or refused: REASON; a reason starting \"frozen\" means the record froze.");
+    println("");
+    print(case_register("register", g1, "ok"));
+    print(simple("assert", r1, g1, 2, "ok"));
+    print(simple("assert-rotated", r1, g12, 3, "ok rotated"));
+    print(simple("assert-after-rotation", r2, [root(2, 12)], 4, "ok"));
+    print(case_assert("refused-no-proof", r1, g1, plain, 5, es_sign(plain, cdh(5)), "refused: no extension data (ED): no post-quantum proof"));
+    print(case_assert("refused-replayed-proof", r1, g1, other, 6, es_sign(other, cdh(6)), "refused: the post-quantum signature does not verify"));
+    print(simple("refused-own-key", r1, [root(1, 99)], 7, "refused: the post-quantum key is not this credential's, and no chain leads to it from the one enrolled"));
+    print(simple("frozen-fork", r2, [root(1, 11), root(1, 66)], 8, "refused: frozen: a retired post-quantum key signed a second successor (fork)"));
+    print(simple("frozen-retired-key", r2, g1, 9, "refused: frozen: a retired post-quantum key was presented"));
+    print(simple("refused-too-far-behind", r1, [root(2, 12), root(3, 13), root(4, 14)], 10, "refused: the post-quantum key is not this credential's, and no chain leads to it from the one enrolled"));
+    return 0;
+}

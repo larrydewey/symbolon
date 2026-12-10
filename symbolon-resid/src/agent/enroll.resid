@@ -30,6 +30,7 @@ import "cosignerd.resid";
 import "device.resid";
 import "fidokey.resid";
 import "duresscli.resid";
+import "pqpasskey.resid";
 import "serials.resid";
 import "kvagent.resid";
 import "offline2.resid";
@@ -625,7 +626,7 @@ Int protection_refresh(Str dir, DeviceConfig c, Unlocked u, CgConfig x, Verified
     if (count_devices(q.parties, 0, 0) > 1) { return dfail("other devices would have to join the re-share: turn protected items on from a quorum with this device only"); }
     if (vh.pending.len() > 0) { return dfail("a change is pending in the log: let it take effect or veto it first"); }
     println("device: turning protected items on (a re-share with the cosigner; this can take minutes)...");
-    return reshare_in(dir, c, u, x, vh, q.parties, pin, primes_file, KvGenerate);
+    return reshare_in(dir, c, u, x, vh, q.parties, pin, primes_file, KvGenerate, false);
 }
 
 // ─── `device enroll DIR NEW_DEVICE_KEYS [PRIMES]` ───────────────
@@ -687,7 +688,7 @@ Int propose(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh, Pa
             return dfail("that device was proposed earlier with other keys");
         }
         println("device: the new device was proposed by an earlier try; re-sharing");
-        return reshare_in(dir, c, u, x, vh, q.parties.concat([np]), pin, primes_file, kv_mode_of(dir, u, q, c.party, false));
+        return reshare_in(dir, c, u, x, vh, q.parties.concat([np]), pin, primes_file, kv_mode_of(dir, u, q, c.party, false), false);
     }
     EventPayload p = next_event(vh, ProposePartyBody(np, sha256_bytes(cbor_of_keys(nk))), field6_in_force(es, vh.pending, es.len() - 1));
     List(Int) enc = payload_cbor(p) else { [] };
@@ -697,7 +698,7 @@ Int propose(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh, Pa
         Ok(sig) => match publish_signed(c, vh.head.policy.witnesses, p, enc, [EventSig {.signer = c.party, .sig = sig}], my_sig2(c, u, p, enc)) {
             Err(m) => dfail("propose-party: " + m),
             Ok(vh2) => if (proposal_pending(vh2.pending, p.sequence, 0)) { proposal_delayed(dir, vh2) } else {
-                reshare_in(dir, c, u, x, vh2, q.parties.concat([np]), pin, primes_file, kv_mode_of(dir, u, q, c.party, false)) }
+                reshare_in(dir, c, u, x, vh2, q.parties.concat([np]), pin, primes_file, kv_mode_of(dir, u, q, c.party, false), false) }
         }
     };
 }
@@ -747,7 +748,10 @@ pub KvMode kv_mode_of(Str dir, Unlocked u, Quorum q, List(Int) me, Bool enable) 
 // X and the cosigner deal (t = 2 of the old quorum); every online party of
 // the new quorum receives.
 @requires(filesystem, network, device, declassify, clock, environment)
-pub Int reshare_in(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh, List(Party) np, Str pin, Str primes_file, KvMode kv) {
+// pq_rotate: deal a new generation of the post-quantum roots even though
+// no device leaves (`device pq rotate`, SPEC 6.3.8.4); one that leaves
+// always brings a new generation.
+pub Int reshare_in(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead vh, List(Party) np, Str pin, Str primes_file, KvMode kv, Bool pq_rotate) {
     if (vh.head.quorum.kv_commits.len() > 0 && !kv_on(kv)) { return dfail("this device holds no share of the vault OPRF key to re-share"); }
     Quorum q = vh.head.quorum;
     Party cos = cosigner_of(q.parties, 0) else { none_party() };
@@ -774,7 +778,7 @@ pub Int reshare_in(Str dir, DeviceConfig c, Unlocked u, CgConfig x, VerifiedHead
         .degree = inv.degree, .old = [x], .root = q.root_pubkey, .session_id = sid, .seed = random_bytes(32), .primes = primes_of(primes_file)};
     return match rs_start(rc) {
         Err(e) => dfail("re-share: " + e.why),
-        Ok(s0) => after_session(dir, c, u, vh, np, inv, rem, pin, kv,
+        Ok(s0) => after_session(dir, c, u, vh, np, inv, rem, pin, kv, pq_rotate,
             run_session(relay, sid, [Seat {.me = me, .st = s0.state, .round = 1, .out = s0.out, .done = false}], rem, [Cursor {.party = c.party, .next = start}], [],
                         lambda(t, msgs) { rs_adapt(t, msgs) }, 1800))
     };
@@ -795,7 +799,7 @@ pub Bool send_all_invites(Endpoint relay, Local me, List(Remote) rs, Packet w, I
 }
 
 @requires(filesystem, network, device, declassify, clock, environment)
-pub Int after_session(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, List(Party) np, ReshareInvite inv, List(Remote) rem, Str pin, KvMode kv, Run(RsState) r) {
+pub Int after_session(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, List(Party) np, ReshareInvite inv, List(Remote) rem, Str pin, KvMode kv, Bool pq_rotate, Run(RsState) r) {
     if (str_len(r.fail) > 0) { _ = note_reshare_fail(dir, r.fail); return dfail("re-share: " + r.fail); }
     KvDone kd = kv_reshare(mail_ep(dir, c, u), Local {.party = c.party, .cg = 0, .hpke_sk = device_transport(c, u.real.dek).sk, .pq = device_pq(u), .log_id = c.log_id}, vh.head.quorum, np, inv, rem, kv, mailbox_end(relay_ep(c), c.party, c.mbox_next));
     if (str_len(kd.why) > 0) { return dfail(kd.why); }
@@ -818,7 +822,7 @@ pub Int after_session(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, List
     List(Int) mine = match ms { Ok(s) => s, Err(_) => [] };
     return match publish_signed(c, vh.head.policy.witnesses, p, enc, [EventSig {.signer = c.party, .sig = mine}].concat(theirs.es), my_sig2(c, u, p, enc).concat(theirs.comp)) {
         Err(m) => dfail("reshare: " + m),
-        Ok(vh2) => finish_enroll(dir, c, u, vh2, ncfg, res, rem, kd)
+        Ok(vh2) => finish_enroll(dir, c, u, vh2, ncfg, res, rem, kd, pq_rotate || device_left(q.parties, np, 0))
     };
 }
 
@@ -858,7 +862,7 @@ List(EventSig) collect_sigs(Endpoint relay, Local me, List(Remote) rem, Cursor c
 // cosigner, the kit secrets under the new k_K), the secrets to the new
 // device, and this device's new share.
 @requires(filesystem, network, device, declassify, clock, environment)
-Int finish_enroll(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, CgConfig ncfg, RsResult res, List(Remote) rem, KvDone kd) {
+Int finish_enroll(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, CgConfig ncfg, RsResult res, List(Remote) rem, KvDone kd, Bool pq_rotate) {
     Quorum nq = vh.head.quorum;
     Party kit = kit_of(nq.parties, 0) else { none_party() };
     Party cos = cosigner_of(nq.parties, 0) else { none_party() };
@@ -876,12 +880,29 @@ Int finish_enroll(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, CgConfig
     // The log is at the new epoch already: this device's new shares are
     // kept first, so a blob write that fails (R5-4: one taken first) does
     // not cost the device its share.
-    Bool kept = store_share(dir, u.real.dek, ncfg) && store_dshare(dir, u.real, ncfg)
+    // The household's post-quantum roots (SPEC 6.3.8.4): in a suite-2 log,
+    // a new generation when a device left or one was asked for, kept with
+    // the new share and dealt with the secrets; in suite 1 none is dealt
+    // (its envelopes are classical, so a root sent in one could be read
+    // later by whoever breaks them).
+    Option(List(PqRoot)) ohad = read_pq_roots(dir, u.real.dek);
+    if (vh.suite >= 2 && match ohad { None => true, Some(_) => false }) { return dfail("the household's post-quantum roots on this device do not open: the re-share cannot deal them (the new epoch is in the log; run the re-share again once they do)"); }
+    List(PqRoot) had = ohad else { [] };
+    Bool pq_new = vh.suite >= 2 && pq_rotate;
+    List(PqRoot) roots = if (pq_new) { pq_rotated(had, random_secret(32)) } else { had };
+    List(Int) pq_deal = if (vh.suite >= 2 && roots.len() > 0) { reveal(pq_block(roots)) } else { [] };
+    // The roots go only where a quantum computer cannot read them later
+    // (6.3.8.4): every envelope they travel in a suite-2 one, and the kit's
+    // blob only when both halves of its key travel in one too.
+    Remote cosr = Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key};
+    Bool pq_safe = has_pq_keys(me.pq) && cosr.kk.len() > 0 && kit.kem2_key.len() > 0 && all_pq_remotes(rem, cos.id, 0);
+    if (pq_deal.len() > 0 && !pq_safe) { return dfail("a party of this re-share has no suite-2 keys, so the household's post-quantum roots cannot be dealt to it: nothing was stored"); }
+    Bool kept = (!pq_new || store_pq_roots(dir, u.real, roots)) && store_share(dir, u.real.dek, ncfg) && store_dshare(dir, u.real, ncfg)
         && (!kd.on || kv_store(dir, u.real.dek, KvKept {.epoch = (Int)nq.epoch, .id = kd.me, .share = kd.out.share}));
     if (!kept) { return dfail("cannot store this device's new share"); }
     Bool ok = wa.ct.len() > 0
-        && send_to(relay, me, Remote {.party = cos.id, .cg = 0, .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key}, WKitKey(kb))
-        && send_secrets(relay, me, rem, cos.id, u, fix_mark_bytes(fix_mark_read(dir)), 0)
+        && send_to(relay, me, cosr, WKitKey(kb))
+        && send_secrets(relay, me, rem, cos.id, u, fix_mark_bytes(fix_mark_read(dir)), pq_deal, 0)
         && save_config(dir, with_log(c, c.witnesses, c.log_id, mailbox_end(relay, c.party, c.mbox_next), c.peers));
     if (!ok) { return dfail("cannot finish the enrollment"); }
     // This build made the epoch (SPEC 6.2.2): the nonce-fix marker, over
@@ -890,7 +911,7 @@ Int finish_enroll(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, CgConfig
     _ = filesystem.write_all(reshare_fail_file(dir), "");
     // The kit's blobs: a, k_a, the secrets under k_K, and a_v.
     Bool kit_ok = blob_put(relay, kit_a_blob(c.log_id, (Int)nq.epoch), cbor_of_blob(WrappedBlob {.enc = wa.enc, .ct = wa.ct}))
-        && blob_put(relay, kit_secrets_blob(c.log_id, (Int)nq.epoch), kit_secrets_seal(secret_bytes(kk), c.log_id, nq.epoch, u.real.cc, u.real.vault_key))
+        && blob_put(relay, kit_secrets_blob(c.log_id, (Int)nq.epoch), kit_secrets_seal(secret_bytes(kk), c.log_id, nq.epoch, u.real.cc, u.real.vault_key, secret_bytes(pq_deal)))
         && (!kd.on || kv_put_kit_half(relay, kit, c.log_id, nq.epoch, kd.mine, kd.kit, c.party, device_pq(u)));
     if (!kit_ok) { return dfail(f"enrolled at epoch {nq.epoch}, but the relay refused the recovery kit's material for it: the kit cannot recover until the next re-share"); }
     println(f"enrolled: epoch {nq.epoch}, {nq.parties.len()} parties");
@@ -900,11 +921,26 @@ Int finish_enroll(Str dir, DeviceConfig c, Unlocked u, VerifiedHead vh, CgConfig
 // The chain code and vault key go to the new devices (every remote but the
 // cosigner).
 @requires(network, declassify, clock(readonly))
-Bool send_secrets(Endpoint relay, Local me, List(Remote) rem, List(Int) cos, Unlocked u, List(Int) mark, Int i) {
+Bool send_secrets(Endpoint relay, Local me, List(Remote) rem, List(Int) cos, Unlocked u, List(Int) mark, List(Int) pq, Int i) {
     if (i >= rem.len()) { return true; }
-    if (bytes_eq(rem[i].party, cos)) { return send_secrets(relay, me, rem, cos, u, mark, i + 1); }
-    Bool ok = send_to(relay, me, rem[i], WEnrollSecrets(EnrollSecrets {.cc = reveal(u.real.cc), .vault_key = reveal(u.real.vault_key), .fix_mark = mark}));
-    return ok && send_secrets(relay, me, rem, cos, u, mark, i + 1);
+    if (bytes_eq(rem[i].party, cos)) { return send_secrets(relay, me, rem, cos, u, mark, pq, i + 1); }
+    Bool ok = send_to(relay, me, rem[i], WEnrollSecrets(EnrollSecrets {.cc = reveal(u.real.cc), .vault_key = reveal(u.real.vault_key), .fix_mark = mark, .pq = pq}));
+    return ok && send_secrets(relay, me, rem, cos, u, mark, pq, i + 1);
+}
+
+// Whether every remote but the cosigner has a suite-2 KEM key, so a
+// suite-2 envelope reaches it (seal_to falls back to HPKE otherwise).
+Bool all_pq_remotes(List(Remote) rem, List(Int) cos, Int i) {
+    if (i >= rem.len()) { return true; }
+    return (bytes_eq(rem[i].party, cos) || rem[i].kk.len() > 0) && all_pq_remotes(rem, cos, i + 1);
+}
+
+// Whether a device of the old quorum is not in the new one (removed, lost,
+// or replaced in a recovery): its copy of the post-quantum roots must stop
+// counting, so the re-share deals a new generation (SPEC 6.3.8.4).
+pub Bool device_left(List(Party) old, List(Party) np, Int i) {
+    if (i >= old.len()) { return false; }
+    return (old[i].kind == party_kind_device() && pos1(np, old[i].id, 0) == 0) || device_left(old, np, i + 1);
 }
 
 // ─── `device join DIR ENROLLING_DEVICE_KEYS [PRIMES]` ───────────
@@ -1116,7 +1152,17 @@ Int joined(Str dir, DeviceConfig c, Unlocked u, Str pin, CgConfig ncfg, EnrollSe
     Str at = next_share_dir(dir);
     _ = next_share_clear(dir);
     _ = filesystem.create_dir(at);
-    Bool kept = store_share(at, u.real.dek, ncfg) && store_dshare(at, real, ncfg)
+    // The household's post-quantum roots the leader dealt (SPEC 6.3.8.4),
+    // kept aside with the share they came with and taken into use with it.
+    // None dealt (a suite-1 log, or a leader from before them): this
+    // device keeps its own. Never an older generation than this device
+    // holds: every device takes part in the re-share that rotates, so a
+    // leader behind this one is not the household's.
+    List(PqRoot) dealt = if (vh.suite >= 2) { pq_unblock(secret_bytes(es.pq)) } else { [] };
+    List(PqRoot) own = read_pq_roots(dir, real.dek) else { [] };
+    Bool take = dealt.len() > 0 && pq_current_gen(dealt) >= pq_current_gen(own);
+    if (dealt.len() > 0 && !take) { eprintln("device: the device that led this re-share sent older post-quantum roots than this device holds; this device keeps its own."); }
+    Bool kept = (!take || store_pq_roots_aside(at, dir, real, dealt)) && store_share(at, u.real.dek, ncfg) && store_dshare(at, real, ncfg)
         && match kvo { None => true, Some(o) => kv_store(at, u.real.dek, KvKept {.epoch = inv.epoch, .id = pos1(inv.new_parties, c.party, 0), .share = o.share}) }
         && next_share_record(dir, inv.epoch, transcript);
     if (!kept) { return dfail("cannot keep the new share"); }

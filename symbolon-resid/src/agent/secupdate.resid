@@ -270,7 +270,7 @@ Result(Int, Str) reseal_duress(Str dir, DeviceConfig c, Unlocked u, Str dpin) {
 // The duress profile with a transport key of its own: the seed in the
 // field that held the device's key, everything else as it was.
 pub DuressFull new_transport(DuressFull d, List(Secret(UInt(8))) seed) {
-    return DuressFull {.share = seed, .subkey = d.subkey, .vault_key = d.vault_key, .hpke_priv = d.hpke_priv, .tweaks = d.tweaks};
+    return DuressFull {.share = seed, .subkey = d.subkey, .vault_key = d.vault_key, .hpke_priv = d.hpke_priv, .tweaks = d.tweaks, .pq = d.pq};
 }
 
 // Without a duress PIN: whatever the other blob holds becomes a decoy, as

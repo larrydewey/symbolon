@@ -29,6 +29,7 @@ import "hpke.resid";
 import "hpkeg.resid";
 import "word.resid";
 import "crypto.resid";
+import "pqpasskey.resid";
 
 List(Secret(UInt(8))) zeros32() { return secret_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); }
 
@@ -61,32 +62,83 @@ List(Int) subset_aad() { return utf8("symbolon v1 duress subset"); }
 // subset.enc's plaintext: the number of credentials (one byte), their
 // (cid 32 | tau 32) records, and zeros up to max_subset() records, so the
 // file is the same size whatever is in the subset, and on a device with no
-// duress PIN. (An earlier format held only the records, which told anyone
-// who can read the directory how many credentials are in the subset, and
-// that there is a duress PIN when there are any.)
-pub Int subset_plain_len() { return 1 + 64 * max_subset(); }
+// duress PIN; then the household's post-quantum roots for passkey proofs
+// (pqpasskey.resid pq_block, SPEC 6.3.8.4), zeros before there are any.
+// (An earlier format held only the records, which told anyone who can read
+// the directory how many credentials are in the subset, and that there is
+// a duress PIN when there are any; the one before this had no roots.)
+pub Int subset_records_len() { return 1 + 64 * max_subset(); }
+pub Int subset_plain_len() { return subset_records_len() + pq_block_len(); }
 
 List(Int) zero_bytes(Int n, ListBuf(Int) acc) { return if (n <= 0) { acc.finish() } else { zero_bytes(n - 1, acc.push(0)) }; }
 
-pub List(Int) subset_plain(List(Int) records) {
-    return [records.len() / 64].concat(records).concat(zero_bytes(subset_plain_len() - 1 - records.len(), ListBuf()));
+pub List(Int) subset_plain(List(Int) records) { return subset_plain_pq(records, zero_bytes(pq_block_len(), ListBuf())); }
+
+pub List(Int) subset_plain_pq(List(Int) records, List(Int) pq) {
+    return [records.len() / 64].concat(records).concat(zero_bytes(subset_records_len() - 1 - records.len(), ListBuf())).concat(pq);
 }
 
-// The records of a subset.enc plaintext, either format.
+// The records of a subset.enc plaintext, any format.
 pub List(Int) subset_records(List(Int) p) {
-    if (p.len() == subset_plain_len()) {
+    if (p.len() == subset_plain_len() || p.len() == subset_records_len()) {
         Int n = p[0];
         return if (n > max_subset()) { [] } else { p[1..1 + 64 * n] };
     }
     return if (p.len() % 64 == 0) { p } else { [] };
 }
 
+// Its post-quantum roots: the block, or zeros in a format without one.
+pub List(Int) subset_pq(List(Int) p) {
+    return if (p.len() == subset_plain_len()) { p[subset_records_len()..p.len()] } else { zero_bytes(pq_block_len(), ListBuf()) };
+}
+
+// The plaintext, [] when there is no file yet (a device from before the
+// subset), None when there is one that does not open: a write must then
+// stop rather than replace the subset and the household's roots with
+// nothing.
 @requires(filesystem, declassify)
-List(Int) load_subset(Str dir, List(Secret(UInt(8))) dek) {
+Option(List(Int)) read_subset_plain(Str dir, List(Secret(UInt(8))) dek) {
+    List(Int) none = [];
+    if (!filesystem.exists(dir + "/subset.enc")) { return Some(none); }
     List(Int) b = get_file(dir + "/subset.enc");
-    if (b.len() < 28) { return []; }
+    if (b.len() < 28) { return None; }
     Option(List(Secret(UInt(8)))) pt = aes_gcmg_decrypt(dek, b[0..12], b[12..b.len()], subset_aad());
-    return match pt { None => [], Some(p) => subset_records(reveal(p)) };
+    return match pt { None => None, Some(p) => Some(reveal(p)) };
+}
+
+@requires(filesystem, declassify)
+List(Int) load_subset_plain(Str dir, List(Secret(UInt(8))) dek) { return read_subset_plain(dir, dek) else { [] }; }
+
+@requires(filesystem, declassify)
+List(Int) load_subset(Str dir, List(Secret(UInt(8))) dek) { return subset_records(load_subset_plain(dir, dek)); }
+
+// The household's post-quantum roots, oldest first, as the real profile
+// keeps them ([] before the first is dealt).
+@requires(filesystem, declassify)
+pub List(PqRoot) load_pq_roots(Str dir, List(Secret(UInt(8))) dek) { return pq_unblock(secret_bytes(subset_pq(load_subset_plain(dir, dek)))); }
+
+// The same, None when subset.enc is there but does not open: a re-share,
+// a rotation or a proof then stops instead of taking "no roots" for an
+// answer (it would deal generation 1 over a live one, or sign with the
+// wrong key).
+@requires(filesystem, declassify)
+pub Option(List(PqRoot)) read_pq_roots(Str dir, List(Secret(UInt(8))) dek) {
+    Option(List(Int)) o = read_subset_plain(dir, dek);
+    return match o { None => None, Some(p) => Some(pq_unblock(secret_bytes(subset_pq(p)))) };
+}
+
+// Whether a credential is in the duress subset (its key then comes from
+// the subset roots, which the duress profile holds too); None when the
+// subset does not open.
+@requires(filesystem, declassify)
+pub Option(Bool) in_duress_subset(Str dir, List(Secret(UInt(8))) dek, List(Int) cid) {
+    Option(List(Int)) o = read_subset_plain(dir, dek);
+    return match o { None => None, Some(p) => Some(cid_in(subset_records(p), cid, 0)) };
+}
+
+Bool cid_in(List(Int) recs, List(Int) cid, Int i) {
+    if (i + 64 > recs.len()) { return false; }
+    return bytes_eq(recs[i..i + 32], cid) || cid_in(recs, cid, i + 64);
 }
 
 List(SubsetTweak) tweaks_of(List(Int) b, Int i, List(SubsetTweak) acc) {
@@ -100,16 +152,45 @@ List(SubsetTweak) tweaks_of(List(Int) b, Int i, List(SubsetTweak) acc) {
 // the same files.
 @requires(filesystem, declassify)
 pub Bool update_duress(Str dir, RealProfile real, List(Int) cid, List(Int) tau32, Bool add) {
-    List(Int) old = load_subset(dir, real.dek);
+    Option(List(Int)) op = read_subset_plain(dir, real.dek);
+    if (match op { None => true, Some(_) => false }) { return false; }
+    List(Int) plain = op else { [] };
+    List(Int) old = subset_records(plain);
     // A full subset takes no more (the duress profile holds max_subset()).
     if (add && (cid.len() != 32 || tau32.len() != 32 || old.len() + 64 > 64 * max_subset())) { return false; }
     List(Int) all = if (add) { old.concat(cid).concat(tau32) } else { old };
+    return write_subset(dir, dir, real, all, pq_unblock(secret_bytes(subset_pq(plain))));
+}
+
+// The household's post-quantum roots replaced (a new generation dealt, or
+// the list a re-share brought), the subset kept; the duress slot then
+// carries the subset roots of the same generations (SPEC 6.3.8.4).
+@requires(filesystem, declassify)
+pub Bool store_pq_roots(Str dir, RealProfile real, List(PqRoot) roots) {
+    return store_pq_roots_aside(dir, dir, real, roots);
+}
+
+// The same files written into `aside` (a re-share's kept-aside directory,
+// nextshare.resid), from the subset in `dir`: they go into use with the
+// share they came with, or not at all.
+@requires(filesystem, declassify)
+pub Bool store_pq_roots_aside(Str aside, Str dir, RealProfile real, List(PqRoot) roots) {
+    Option(List(Int)) op = read_subset_plain(dir, real.dek);
+    return match op { None => false, Some(p) => write_subset(aside, dir, real, subset_records(p), roots) };
+}
+
+// subset.enc and the update slot, written together, always both, the same
+// sizes whatever they hold (into `to`; `dir` names the device).
+@requires(filesystem, declassify)
+Bool write_subset(Str to, Str dir, RealProfile real, List(Int) all, List(PqRoot) roots) {
     List(Int) iv = random_bytes(12);
-    Bool saved = put_secret_file(dir + "/subset.enc", iv.concat(reveal(aes_gcmg_seal(real.dek, iv, secret_bytes(subset_plain(all)), subset_aad()))));
+    List(Int) plain = subset_plain_pq(all, reveal(pq_block(roots)));
+    Bool saved = put_secret_file(to + "/subset.enc", iv.concat(reveal(aes_gcmg_seal(real.dek, iv, secret_bytes(plain), subset_aad()))));
+    List(Secret(UInt(8))) sub = if (roots.len() > 0) { pq_block(pq_subset_roots(roots, 0, ListBuf())) } else { secret_bytes([]) };
     List(Int) slot = if (real.duress_hpke_pub.len() == 65) {
-        seal_slot(real.duress_hpke_pub, 0, DuressFull {.share = zeros32(), .subkey = zeros32(), .vault_key = zeros32(), .hpke_priv = zeros32(), .tweaks = tweaks_of(all, 0, [])}, random_secret(32)) else { [] }
+        seal_slot(real.duress_hpke_pub, 0, DuressFull {.share = zeros32(), .subkey = zeros32(), .vault_key = zeros32(), .hpke_priv = zeros32(), .tweaks = tweaks_of(all, 0, []), .pq = sub}, random_secret(32)) else { [] }
     } else { decoy_slot(random_bytes(slot_len())) };
-    return saved && slot.len() > 0 && filesystem.write_bytes(dir + "/slot", slot);
+    return saved && slot.len() > 0 && filesystem.write_bytes(to + "/slot", slot);
 }
 
 // The duress profile's tweaks, from the slot.
@@ -117,6 +198,14 @@ pub Bool update_duress(Str dir, RealProfile real, List(Int) cid, List(Int) tau32
 pub List(SubsetTweak) duress_tweaks(Str dir, DuressFull d) {
     Option(DuressFull) up = open_slot(d.hpke_priv, 0, get_file(dir + "/slot"));
     return match up { None => [], Some(x) => x.tweaks };
+}
+
+// The duress profile's post-quantum roots: the subset roots the real
+// profile last wrote to the slot, oldest first ([] before any).
+@requires(filesystem, declassify, provision)
+pub List(PqRoot) duress_pq_roots(Str dir, DuressFull d) {
+    Option(DuressFull) up = open_slot(d.hpke_priv, 0, get_file(dir + "/slot"));
+    return match up { None => [], Some(x) => pq_unblock(x.pq) };
 }
 
 // ─── Registration with the cosigner ─────────────────────────────

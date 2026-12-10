@@ -29,6 +29,7 @@ import "cosignerd.resid";
 import "vaultcli.resid";
 import "duresscli.resid";
 import "kvagent.resid";
+import "pqpasskey.resid";
 import "kitpass.resid";
 import "pendtext.resid";
 import "offline2.resid";
@@ -547,7 +548,7 @@ Int release_then(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, PqKeys kitpq,
         kit_blobs_get(relay, kit_a_blob(c.log_id, (Int)pre.epoch), kit_a_legacy(c.log_id)),
         kit_blobs_get(relay, kit_secrets_blob(c.log_id, (Int)pre.epoch), kit_secrets_legacy(c.log_id)), 0);
     if (match opened { Some(_) => false, None => true }) { return dfail("the kit's halves do not assemble"); }
-    KitOpened ko = opened else { KitOpened {.full = Half {.share = [], .key = []}, .s = KitSecrets {.cc = [], .vault_rk = []}} };
+    KitOpened ko = opened else { KitOpened {.full = Half {.share = [], .key = []}, .s = KitSecrets {.cc = [], .vault_rk = [], .pq = []}} };
     Half full = ko.full;
     Result(KitSecrets, SymbolonError) ks = Ok(ko.s);
     // The kit's share of the vault OPRF key (SPEC 18.10.1): a_v from the
@@ -569,6 +570,16 @@ Int release_then(Str dir, DeviceConfig c, Unlocked u, KitKeys kit, PqKeys kitpq,
 Int reshare_as_kit(Str dir, DeviceConfig c, Unlocked u0, KitSecrets s, List(UInt(64)) xk, VerifiedHead vh, Quorum pre, Party oldkit, Party cos, Str pin, Str primes_file, Cursor cur, KvMode kvm) {
     // The recovered chain code and vault key replace this device's own.
     Unlocked u = Unlocked {.kind = 1, .duress = u0.duress, .st = u0.st, .wrap = u0.wrap, .ukey = u0.ukey, .real = RealProfile {.share = u0.real.share, .cc = s.cc, .vault_key = s.vault_rk, .dek = u0.real.dek, .duress_hpke_pub = u0.real.duress_hpke_pub}};
+    // The household's post-quantum roots, from the kit (SPEC 6.3.8.4): the
+    // re-share below rotates to a new generation, which the old roots sign
+    // on to, so relying parties follow the household past the recovery.
+    // Never an older generation than this device holds; the re-share that
+    // follows draws the next one either way.
+    List(PqRoot) kroots = pq_unblock(s.pq);
+    Option(List(PqRoot)) own = read_pq_roots(dir, u.real.dek);
+    if (match own { None => true, Some(_) => false }) { return dfail("the household's post-quantum roots on this device do not open"); }
+    Bool take = kroots.len() > 0 && pq_current_gen(kroots) >= pq_current_gen(own else { [] });
+    if (take && !store_pq_roots(dir, u.real, kroots)) { return dfail("cannot keep the household's post-quantum roots"); }
     Quorum q = vh.head.quorum;
     List(Party) np = q.parties;
     Int kit_old = pos1(pre.parties, oldkit.id, 0);
@@ -590,7 +601,7 @@ Int reshare_as_kit(Str dir, DeviceConfig c, Unlocked u0, KitSecrets s, List(UInt
         .old = [kitcfg], .root = q.root_pubkey, .session_id = sid, .seed = random_bytes(32), .primes = primes_of(primes_file)};
     return match rs_start(rc) {
         Err(e) => dfail("re-share: " + e.why),
-        Ok(s0) => sealed_after(dir, c, u, pin, pre, after_session(dir, c, u, vh, np, inv, rem, pin, kvm,
+        Ok(s0) => sealed_after(dir, c, u, pin, pre, after_session(dir, c, u, vh, np, inv, rem, pin, kvm, true,
             run_session(relay, sid, [Seat {.me = me, .st = s0.state, .round = 1, .out = s0.out, .done = false}], rem, [cur], [],
                         lambda(t, msgs) { rs_adapt(t, msgs) }, 1800)))
     };

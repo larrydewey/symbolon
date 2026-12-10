@@ -302,7 +302,7 @@ DeviceConfig no_config() {
 Unlocked opened(Int kind) {
     List(Secret(UInt(8))) none = [];
     return Unlocked {.kind = kind, .real = RealProfile {.share = none, .cc = none, .vault_key = none, .dek = none, .duress_hpke_pub = []},
-                     .duress = DuressFull {.share = none, .subkey = none, .vault_key = none, .hpke_priv = none, .tweaks = []}, .st = none, .wrap = none, .ukey = none};
+                     .duress = DuressFull {.share = none, .subkey = none, .vault_key = none, .hpke_priv = none, .tweaks = [], .pq = none}, .st = none, .wrap = none, .ukey = none};
 }
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)

@@ -10,6 +10,7 @@ import "state.resid";
 import "common.resid";
 import "device.resid";
 import "duresscli.resid";
+import "pqpasskey.resid";
 import "vaultcli.resid";
 import "alertscli.resid";
 import "home.resid";
@@ -80,7 +81,7 @@ List(Int) served_bytes(VaultState st) {
 Bool is_ok(Result(VaultState, Str) r) { return match r { Ok(_) => true, Err(_) => false }; }
 
 RealProfile real_none() { return RealProfile {.share = [], .cc = [], .vault_key = [], .dek = [], .duress_hpke_pub = []}; }
-DuressFull duress_none() { return DuressFull {.share = [], .subkey = [], .vault_key = [], .hpke_priv = [], .tweaks = []}; }
+DuressFull duress_none() { return DuressFull {.share = [], .subkey = [], .vault_key = [], .hpke_priv = [], .tweaks = [], .pq = []}; }
 
 Unlocked as_real() {
     return Unlocked {.kind = 1, .duress = duress_none(), .st = [], .wrap = [], .ukey = [],
@@ -89,7 +90,7 @@ Unlocked as_real() {
 
 Unlocked as_duress() {
     return Unlocked {.kind = 2, .real = real_none(), .st = [], .wrap = [], .ukey = [],
-        .duress = DuressFull {.share = secret_bytes(rep(6, 32)), .subkey = secret_bytes(rep(7, 32)), .vault_key = secret_bytes(rep(8, 32)), .hpke_priv = secret_bytes(rep(4, 32)), .tweaks = []}};
+        .duress = DuressFull {.share = secret_bytes(rep(6, 32)), .subkey = secret_bytes(rep(7, 32)), .vault_key = secret_bytes(rep(8, 32)), .hpke_priv = secret_bytes(rep(4, 32)), .tweaks = [], .pq = []}};
 }
 
 Unlocked as_neither() { return Unlocked {.kind = 0, .real = real_none(), .duress = duress_none(), .st = [], .wrap = [], .ukey = []}; }
@@ -335,7 +336,7 @@ test "subset.enc is the same size whatever the subset holds" {
     expect(get_file(dir + "/subset.enc").len()).toEqual(empty);
     expect(update_duress(dir, real, rep(5, 32), rep(6, 32), true)).toBeTrue();
     expect(get_file(dir + "/subset.enc").len()).toEqual(empty);
-    expect(empty).toEqual(12 + 1 + 64 * max_subset() + 16);
+    expect(empty).toEqual(12 + 1 + 64 * max_subset() + pq_block_len() + 16);
     // The records come back, in either format.
     List(Int) two = rep(3, 32).concat(rep(4, 32)).concat(rep(5, 32)).concat(rep(6, 32));
     expect(hex_encode(subset_records(subset_plain(two)))).toEqual(hex_encode(two));

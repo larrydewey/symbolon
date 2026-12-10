@@ -46,6 +46,28 @@ class CreateRequest {
   }
 }
 
+/// Whether the relying party asked for the post-quantum proof (SPEC
+/// 6.3.8.1): its challenge starts with the ASCII "symbolon-pq1" and has at
+/// least 16 bytes after it. Browsers drop extension inputs they do not
+/// know, so the request rides in the challenge, which the client data
+/// carries.
+bool asksPqProof(String? clientDataJSON) {
+  if (clientDataJSON == null) return false;
+  try {
+    final cd = jsonDecode(clientDataJSON);
+    if (cd is! Map || cd['challenge'] is! String) return false;
+    final c = unb64u(cd['challenge'] as String);
+    const prefix = 'symbolon-pq1';
+    if (c.length < prefix.length + 16) return false;
+    for (var i = 0; i < prefix.length; i++) {
+      if (c[i] != prefix.codeUnitAt(i)) return false;
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 String hostOf(String origin) => Uri.tryParse(origin)?.host ?? '';
 
 /// Whether a page at [origin] may use passkeys of [rpId]: its host is the

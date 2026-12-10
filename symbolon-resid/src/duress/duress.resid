@@ -111,11 +111,21 @@ pub type DuressFull = {
     List(Secret(UInt(8))) vault_key;      // the duress subset's vault key
     List(Secret(UInt(8))) hpke_priv;      // reads the update slot
     List(SubsetTweak) tweaks;
+    List(Secret(UInt(8))) pq;             // the subset's post-quantum roots (agent/pqpasskey.resid pq_block), or []
 };
 
 // Layout, 4096 bytes: kind (1: real, 2: duress) || fields || zero padding.
 //   real:   share 32 | cc 32 | vault 32 | dek 32 | has-duress 1 | duress pub 65
 //   duress: share 32 | subkey 32 | vault 32 | hpke 32 | count 1 | count x (cid 32 | tau 32)
+//           | zeros up to duress_pq_at() | the subset's post-quantum roots, duress_pq_len()
+// A profile written before the roots existed has zeros there, which read
+// as no roots (SPEC 6.3.8.4).
+
+// Where the duress subset's post-quantum roots sit, after room for a full
+// subset, and their length (pqpasskey.resid pq_block_len(); a test holds
+// the two equal).
+pub Int duress_pq_at() { return 1 + 128 + 1 + 64 * max_subset(); }
+pub Int duress_pq_len() { return 109; }
 
 List(Secret(UInt(8))) zeros(Int n, ListBuf(Secret(UInt(8))) acc) {
     if (n <= 0) { return acc.finish(); }
@@ -162,9 +172,13 @@ Bool tweaks_ok(List(SubsetTweak) ts, Int i) {
 pub Option(List(Secret(UInt(8)))) encode_duress(DuressFull d) {
     if (d.share.len() != 32 || d.subkey.len() != 32 || d.vault_key.len() != 32 || d.hpke_priv.len() != 32) { return None; }
     if (d.tweaks.len() > max_subset() || !tweaks_ok(d.tweaks, 0)) { return None; }
+    if (d.pq.len() != 0 && d.pq.len() != duress_pq_len()) { return None; }
     ListBuf(Secret(UInt(8))) a = put(put(put(put(put_pub(ListBuf(), [2], 0), d.share, 0), d.subkey, 0), d.vault_key, 0), d.hpke_priv, 0);
     ListBuf(Secret(UInt(8))) b = put_tweaks(put_pub(a, [d.tweaks.len()], 0), d.tweaks, 0);
-    return Some(pad_to(b, 1 + 128 + 1 + 64 * d.tweaks.len()));
+    Int have = 1 + 128 + 1 + 64 * d.tweaks.len();
+    if (d.pq.len() == 0) { return Some(pad_to(b, have)); }
+    ListBuf(Secret(UInt(8))) c = put(put_pub(b, rep0(duress_pq_at() - have), 0), d.pq, 0);
+    return Some(pad_to(c, duress_pq_at() + duress_pq_len()));
 }
 
 // What unlocking gives: kind 1 real, 2 duress, 0 neither (the other record
@@ -183,7 +197,7 @@ pub Unlocked with_wrap(Unlocked u, List(Secret(UInt(8))) w) { return Unlocked {.
 pub Unlocked with_ukey(Unlocked u, List(Secret(UInt(8))) k) { return Unlocked {.kind = u.kind, .real = u.real, .duress = u.duress, .st = u.st, .wrap = u.wrap, .ukey = k}; }
 
 RealProfile real_none() { return RealProfile {.share = [], .cc = [], .vault_key = [], .dek = [], .duress_hpke_pub = []}; }
-DuressFull duress_none() { return DuressFull {.share = [], .subkey = [], .vault_key = [], .hpke_priv = [], .tweaks = []}; }
+DuressFull duress_none() { return DuressFull {.share = [], .subkey = [], .vault_key = [], .hpke_priv = [], .tweaks = [], .pq = []}; }
 Unlocked locked() { return Unlocked {.kind = 0, .real = real_none(), .duress = duress_none(), .st = [], .wrap = [], .ukey = []}; }
 pub Unlocked unlocked_none() { Unlocked u = locked(); return u; }
 
@@ -226,7 +240,7 @@ pub Unlocked decode_profile(List(Secret(UInt(8))) p) {
         return Unlocked {.kind = 2, .real = real_none(), .st = [], .wrap = [], .ukey = [], .duress = DuressFull {
             .share = provisioned_key(p[1..33], "a key from the device's sealed profile, drawn by random_secret at setup"), .subkey = provisioned_key(p[33..65], "a key from the device's sealed profile, drawn by random_secret at setup"),
             .vault_key = provisioned_key(p[65..97], "a key from the device's sealed profile, drawn by random_secret at setup"), .hpke_priv = provisioned_key(p[97..129], "a key from the device's sealed profile, drawn by random_secret at setup"),
-            .tweaks = read_tweaks(p, 130, n, ListBuf())}};
+            .tweaks = read_tweaks(p, 130, n, ListBuf()), .pq = p[duress_pq_at()..duress_pq_at() + duress_pq_len()]}};
     }
     return locked();
 }

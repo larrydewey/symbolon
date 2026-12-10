@@ -1,0 +1,218 @@
+// The agent's post-quantum proof (src/agent/pqpasskey.resid) against the
+// relying party's reference verifier (rp/pqverify_lib.resid), which
+// shares no code with it. The ES256 key here is a software key standing
+// for the threshold one; the adversary of these tests holds it, as one who
+// breaks P-256 does (A11), and so signs ES256 over whatever it sends: what
+// stops it is the proof alone.
+
+import "pqverify_lib.resid";
+import "../src/agent/pqpasskey.resid";
+import "pqhybrid.resid";
+import "ecdsa.resid";
+import "p256.resid";
+import "cborv.resid";
+import "crypto.resid";
+import "word.resid";
+
+List(Int) rep(Int b, Int n, ListBuf(Int) acc) { return if (n <= 0) { acc.finish() } else { rep(b, n - 1, acc.push(b)) }; }
+
+PqRoot root(Int g, Int b) { return PqRoot {.gen = g, .root = secret_bytes(rep(b, 32, ListBuf()))}; }
+
+Str rp() { return "example.com"; }
+List(Int) rh() { return sha256_bytes(bytes_of(rp())); }
+List(Int) cid() { return rep(3, 32, ListBuf()); }
+List(Int) cdh(Int b) { return rep(b, 32, ListBuf()); }
+List(Int) es_priv() { return rep(7, 32, ListBuf()); }
+
+@requires(declassify)
+List(Int) es_pub() { return p256_encode(p256_public(classify(p256_from_be(es_priv())))); }
+
+// The classical authenticator data of an assertion (UP, UV, BE, BS).
+List(Int) base_assert(Str rp_id) { return sha256_bytes(bytes_of(rp_id)).concat([1 + 4 + 8 + 16, 0, 0, 0, 0]); }
+
+// Of a new credential: attested credential data with the ES256 key.
+@requires(declassify)
+List(Int) base_create() {
+    List(Int) p = es_pub();
+    List(Int) cose = [165, 1, 2, 3, 38, 32, 1, 33, 88, 32].concat(p[1..33]).concat([34, 88, 32]).concat(p[33..65]);
+    return rh().concat([1 + 4 + 8 + 16 + 64, 0, 0, 0, 0]).concat(rep(0, 16, ListBuf())).concat([0, 32]).concat(cid()).concat(cose);
+}
+
+List(Int) es_sign(List(Int) ad, List(Int) h) { return ecdsa_sign(P256, Sha256, es_priv(), ad.concat(h)); }
+
+@requires(declassify)
+Record enrolled(List(PqRoot) bases) {
+    Verdict v = rp_register(rp(), pq_auth_data(base_create(), bases, cid(), cdh(1), true), cdh(1));
+    return v.rec;
+}
+
+@requires(declassify)
+Verdict sign_in(Record r, List(PqRoot) bases, Int c) {
+    List(Int) ad = pq_auth_data(base_assert(rp()), bases, cid(), cdh(c), false);
+    return rp_assert(rp(), r, ad, cdh(c), cid(), es_sign(ad, cdh(c)), false);
+}
+
+Str why(Verdict v) { return if (v.ok) { "ok" } else { v.why }; }
+
+@requires(declassify)
+test "a new credential registers, and signs in with both signatures" {
+    Verdict v = rp_register(rp(), pq_auth_data(base_create(), [root(1, 11)], cid(), cdh(1), true), cdh(1));
+    expect(why(v)).toEqual("ok");
+    expect(v.rec.pq.len()).toEqual(2624);
+    expect(v.rec.es256.len()).toEqual(65);
+    Verdict s = sign_in(v.rec, [root(1, 11)], 2);
+    expect(why(s)).toEqual("ok");
+    expect(s.rotated).toBeFalse();
+}
+
+@requires(declassify)
+test "registration: an assertion's signature, or another relying party, is refused" {
+    List(Int) ad = pq_auth_data(base_create(), [root(1, 11)], cid(), cdh(1), false);
+    expect(why(rp_register(rp(), ad, cdh(1)))).toEqual("the post-quantum signature does not verify");
+    List(Int) ok = pq_auth_data(base_create(), [root(1, 11)], cid(), cdh(1), true);
+    expect(why(rp_register("other.example", ok, cdh(1)))).toEqual("the rpIdHash is not this relying party's");
+    expect(why(rp_register(rp(), ok, cdh(2)))).toEqual("the post-quantum signature does not verify");
+}
+
+@requires(declassify)
+test "with ES256 forged, the proof of another sign-in is refused" {
+    Record r = enrolled([root(1, 11)]);
+    // the proof made for client data 2, presented with client data 3 and
+    // a fresh ES256 signature over it
+    List(Int) ad = pq_auth_data(base_assert(rp()), [root(1, 11)], cid(), cdh(2), false);
+    expect(why(rp_assert(rp(), r, ad, cdh(3), cid(), es_sign(ad, cdh(3)), false))).toEqual("the post-quantum signature does not verify");
+}
+
+@requires(declassify)
+test "with ES256 forged, the adversary's own post-quantum key is refused" {
+    Record r = enrolled([root(1, 11)]);
+    expect(why(sign_in(r, [root(1, 99)], 2))).toEqual("the post-quantum key is not this credential's, and no chain leads to it from the one enrolled");
+}
+
+@requires(declassify)
+test "a proof for one relying party or credential does not serve another" {
+    Record r = enrolled([root(1, 11)]);
+    // made for other.example, then the rpIdHash changed back with ES256 forged
+    List(Int) other = pq_auth_data(base_assert("other.example"), [root(1, 11)], cid(), cdh(2), false);
+    List(Int) moved = rh().concat(other[32..other.len()]);
+    expect(why(rp_assert(rp(), r, moved, cdh(2), cid(), es_sign(moved, cdh(2)), false))).toEqual("the post-quantum key is not this credential's, and no chain leads to it from the one enrolled");
+    // another credential's record
+    Record r2 = Record {.cid = rep(4, 32, ListBuf()), .es256 = r.es256, .pq = r.pq, .retired = [], .frozen = ""};
+    List(Int) ad = pq_auth_data(base_assert(rp()), [root(1, 11)], cid(), cdh(2), false);
+    expect(why(rp_assert(rp(), r2, ad, cdh(2), rep(4, 32, ListBuf()), es_sign(ad, cdh(2)), false))).toEqual("the post-quantum signature does not verify");
+}
+
+@requires(declassify)
+test "without the output, or with it altered, a sign-in is refused" {
+    Record r = enrolled([root(1, 11)]);
+    // stripped: the classical assertion alone
+    List(Int) plain = base_assert(rp());
+    expect(why(rp_assert(rp(), r, plain, cdh(2), cid(), es_sign(plain, cdh(2)), false))).toEqual("no extension data (ED): no post-quantum proof");
+    // a byte after the signature
+    List(Int) ad = pq_auth_data(base_assert(rp()), [root(1, 11)], cid(), cdh(2), false);
+    List(Int) longer = ad.concat([0]);
+    expect(why(rp_assert(rp(), r, longer, cdh(2), cid(), es_sign(longer, cdh(2)), false))).toEqual("the extensions are not one CBOR map that ends the authenticator data");
+    // the flags changed (UV dropped) under the proof
+    List(Int) flags = ad[0..32].concat([ad[32] - 4]).concat(ad[33..ad.len()]);
+    expect(why(rp_assert(rp(), r, flags, cdh(2), cid(), es_sign(flags, cdh(2)), false))).toEqual("the post-quantum signature does not verify");
+    // ES256 over something else
+    expect(why(rp_assert(rp(), r, ad, cdh(2), cid(), es_sign(plain, cdh(2)), false))).toEqual("the ES256 signature does not verify");
+}
+
+@requires(declassify)
+test "a rotation is followed only along the chain, and recorded" {
+    Record r = enrolled([root(1, 11)]);
+    Verdict v = sign_in(r, [root(1, 11), root(2, 12)], 2);
+    expect(why(v)).toEqual("ok");
+    expect(v.rotated).toBeTrue();
+    expect(v.rec.retired.len()).toEqual(1);
+    // from then on the new key alone, with or without the old link
+    expect(why(sign_in(v.rec, [root(2, 12)], 3))).toEqual("ok");
+    expect(why(sign_in(v.rec, [root(1, 11), root(2, 12)], 4))).toEqual("ok");
+    // two rotations at once
+    Verdict w = sign_in(r, [root(1, 11), root(2, 12), root(3, 13)], 5);
+    expect(why(w)).toEqual("ok");
+    expect(w.rec.retired.len()).toEqual(2);
+}
+
+@requires(declassify)
+test "a relying party further behind than the chain reaches refuses" {
+    Record r = enrolled([root(1, 11)]);
+    expect(why(sign_in(r, [root(2, 12), root(3, 13), root(4, 14)], 2))).toEqual("the post-quantum key is not this credential's, and no chain leads to it from the one enrolled");
+}
+
+@requires(declassify)
+test "a revoked root that races the rotation freezes the credential, in either order" {
+    Record r = enrolled([root(1, 11)]);
+    // the household rotates first; the revoked device then signs its own
+    // successor with the old key
+    Verdict h = sign_in(r, [root(1, 11), root(2, 12)], 2);
+    Verdict a = sign_in(h.rec, [root(1, 11), root(1, 66)], 3);
+    expect(a.ok).toBeFalse();
+    expect(a.rec.frozen).toEqual("a retired post-quantum key signed a second successor (fork)");
+    expect(why(sign_in(a.rec, [root(2, 12)], 4))).toEqual("frozen: a retired post-quantum key signed a second successor (fork)");
+    // the revoked device first: it wins until the household's next sign-in
+    Verdict a1 = sign_in(r, [root(1, 11), root(1, 66)], 5);
+    expect(why(a1)).toEqual("ok");
+    Verdict h1 = sign_in(a1.rec, [root(1, 11), root(2, 12)], 6);
+    expect(h1.rec.frozen).toEqual("a retired post-quantum key signed a second successor (fork)");
+}
+
+@requires(declassify)
+test "a retired key presented as current freezes the credential" {
+    Record r = enrolled([root(1, 11)]);
+    Verdict h = sign_in(r, [root(1, 11), root(2, 12)], 2);
+    Verdict a = sign_in(h.rec, [root(1, 11)], 3);
+    expect(a.rec.frozen).toEqual("a retired post-quantum key was presented");
+}
+
+@requires(declassify)
+test "naming a retired key without its signature does not freeze the credential" {
+    Record r = enrolled([root(1, 11)]);
+    Verdict h = sign_in(r, [root(1, 11), root(2, 12)], 2);
+    // The adversary forges ES256 and presents the retired key, which is
+    // public, with a proof it could not make (the last byte changed).
+    List(Int) ad0 = pq_auth_data(base_assert(rp()), [root(1, 11)], cid(), cdh(3), false);
+    List(Int) ad = ad0[0..ad0.len() - 1].concat([(ad0[ad0.len() - 1] + 1) % 256]);
+    Verdict a = rp_assert(rp(), h.rec, ad, cdh(3), cid(), es_sign(ad, cdh(3)), false);
+    expect(a.ok).toBeFalse();
+    expect(a.rec.frozen).toEqual("");
+    expect(why(sign_in(h.rec, [root(1, 11), root(2, 12)], 4))).toEqual("ok");
+}
+
+@requires(declassify)
+test "a first key on an old credential only when the relying party enrolls" {
+    Record r = Record {.cid = cid(), .es256 = es_pub(), .pq = [], .retired = [], .frozen = ""};
+    List(Int) ad = pq_auth_data(base_assert(rp()), [root(1, 11)], cid(), cdh(2), false);
+    expect(why(rp_assert(rp(), r, ad, cdh(2), cid(), es_sign(ad, cdh(2)), false))).toEqual("no post-quantum key is enrolled for this credential");
+    Verdict v = rp_assert(rp(), r, ad, cdh(2), cid(), es_sign(ad, cdh(2)), true);
+    expect(why(v)).toEqual("ok");
+    expect(v.rec.pq.len()).toEqual(2624);
+}
+
+@requires(declassify)
+test "a link signed by any key but the one before it is refused" {
+    Record r = enrolled([root(1, 11)]);
+    // a chain whose link names the enrolled key but is signed by another
+    List(Int) ad = pq_auth_data(base_assert(rp()), [root(1, 99), root(2, 12)], cid(), cdh(2), false);
+    Option(Cv) ext = cv_decode(ad[37..ad.len()]);
+    // swap the link's `prev` for the enrolled key's hash: re-encode by hand
+    List(Cv) out = cv_list(cv_get_t(ext else { CvNull }, "symbolon-pq"));
+    List(Cv) link = cv_list(Some(cv_list(Some(out[2]))[0]));
+    List(Cv) forged = [CvBytes(sha256_bytes(r.pq)), link[1], link[2]];
+    List(Int) prefix = base_assert(rp())[0..32].concat([base_assert(rp())[32] | 128, 0, 0, 0, 0])
+        .concat([161]).concat(cv_encode(CvText("symbolon-pq"))).concat([132, 1]).concat(cv_encode(out[1])).concat(cv_encode(CvArr([CvArr(forged)])));
+    List(Int) sig = hybrid_sign(pq_cred_seed(root(2, 12).root, rh(), cid()), pq_msg(rh(), cdh(2), cid(), prefix), pq_ctx_assert());
+    List(Int) ad2 = prefix.concat([89, 18, 83]).concat(sig);
+    expect(why(rp_assert(rp(), r, ad2, cdh(2), cid(), es_sign(ad2, cdh(2)), false))).toEqual("a link is not signed by the key before it");
+}
+
+@requires(declassify)
+test "the record survives its text form" {
+    Record r = enrolled([root(1, 11)]);
+    Verdict h = sign_in(r, [root(1, 11), root(2, 12)], 2);
+    Record back = rp_record_parse(rp_record_text(h.rec));
+    expect(back.retired.len()).toEqual(1);
+    expect(back.pq.len()).toEqual(2624);
+    expect(why(sign_in(back, [root(2, 12)], 3))).toEqual("ok");
+}

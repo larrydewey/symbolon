@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+# Goal ranking for pq_passkey.spthy (tamarin-prover --heuristic=o
+# --oraclename=pq_passkey.oracle). Tamarin passes the lemma name as argv[1] and
+# the goals on stdin as "<index>: <goal>"; we print the index of the goal to
+# solve next. The relying party's record (RPCred -> Pending -> RPCred) is a
+# loop the prover would unroll forever, so it is solved last: the lemmas
+# close on the signatures and the roots first.
+import sys
+
+goals = [l.rstrip("\n") for l in sys.stdin if ":" in l]
+
+lemma = sys.argv[1] if len(sys.argv) > 1 else ""
+
+def rank(g):
+    body = g.split(":", 1)[1]
+    # accept_once is about the ceremony's own state: one challenge, one
+    # Pending, consumed once.
+    if lemma == "accept_once" and ("Pending(" in body or "Accept(" in body):
+        return 0
+    # The revocation lemmas start from the record the relying party held
+    # for this challenge (Holds): the sign-in's Pending is that record.
+    # Once that record is known, the sign-in's signatures by a household
+    # key settle it, before any older record.
+    if lemma in ("moved_stays", "takeover_not_silent"):
+        if "!KU( sign(" in body and "kdf(~" in body:
+            return 0
+        if "Pending(" in body:
+            return 1
+    if "RootMade(" in body or "RevealRoot(" in body or "!Root(" in body:
+        return 0
+    if "!KU( ~" in body or "!KU( kdf(" in body:
+        return 1
+    if "!KU( sign(" in body:
+        return 2
+    if "!Dev1(" in body or "!Dev2(" in body or "RegChal(" in body:
+        return 3
+    # Public keys and their hashes are public: the adversary learns them
+    # from the devices' outputs, and nothing hangs on how.
+    if "!KU( pk(" in body or "!KU( h(" in body:
+        return 8
+    if "Pending(" in body or "RPCred(" in body:
+        return 9
+    return 5
+
+if goals:
+    best = min(goals, key=rank)
+    print(best.split(":", 1)[0].strip())

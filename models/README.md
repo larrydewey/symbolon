@@ -31,6 +31,7 @@ runs `./run.sh` on every change to `SPEC.md` or `models/`.
 | `log_device.spthy` | `RevealDK` | L-01 authorization for a single quorum |
 | `log_witness.spthy` | `CorruptWitnessMajority` | `H_cosign_origin` |
 | `reshare.spthy` | `RevealDK` | quorum change and the event after it |
+| `pq_passkey.spthy` | `RevealRoot`, ES256 given to the adversary | SPEC 6.3.8: proof binding, the post-quantum chain, revocation per ceremony |
 
 One file per compromise rule, as SPEC 27.2 asks: each lemma then states
 exactly which compromises it tolerates. See `STATUS.md` for what is

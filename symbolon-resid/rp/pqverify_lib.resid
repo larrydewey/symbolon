@@ -1,0 +1,272 @@
+// The relying party's side of the post-quantum passkey proof (SPEC
+// 6.3.8.6): a reference verifier written from the specification alone. It
+// imports nothing of the agent: only Resid's library (the composite
+// signature of lib/pqhybrid.resid, ECDSA P-256, SHA-256, CBOR values), so
+// that a mistake shared by the authenticator and this verifier has to be
+// made twice.
+//
+// What it checks is what follows WebAuthn Level 3 section 7.2 step by
+// step once the relying party's own library has checked the client data
+// (its type, the challenge it issued, the origin) and the credential
+// record is found: the rpIdHash, the flags, the ES256 signature over
+// authenticatorData || clientDataHash, and then the proof. Both
+// signatures must verify; the proof never stands in for ES256 or the
+// other way round.
+
+import "pqhybrid.resid";
+import "ecdsa.resid";
+import "cborv.resid";
+import "crypto.resid";
+import "word.resid";
+import "cose.resid";
+
+// ─── Constants of SPEC 6.3.8 ─────────────────────────────────────────
+
+pub Str rp_ext_id() { return "symbolon-pq"; }
+pub List(Int) rp_prefix() { return bytes_of("symbolon-pq1"); }
+pub List(Int) rp_ctx_assert() { return bytes_of("symbolon v2 passkey assertion"); }
+pub List(Int) rp_ctx_register() { return bytes_of("symbolon v2 passkey registration"); }
+pub List(Int) rp_ctx_rotate() { return bytes_of("symbolon v2 passkey rotate"); }
+
+Bool beq(List(Int) a, List(Int) b) { return a.len() == b.len() && beq_at(a, b, 0); }
+Bool beq_at(List(Int) a, List(Int) b, Int i) { return i >= a.len() || (a[i] == b[i] && beq_at(a, b, i + 1)); }
+
+// Whether the relying party's own challenge asks for the proof.
+pub Bool rp_challenge_asks(List(Int) challenge) {
+    List(Int) p = rp_prefix();
+    return challenge.len() >= p.len() + 16 && beq(challenge[0..p.len()], p);
+}
+
+// ─── The credential record the relying party keeps ──────────────────
+//
+// es256: the uncompressed P-256 key; pq: the current composite key ([]
+// before one is enrolled); retired: each key the credential moved away
+// from, with the SHA-256 of the key it moved to; frozen: why the
+// credential takes no more sign-ins ("" while it does).
+
+pub type Retired = { List(Int) pk; List(Int) next; };
+pub type Record = { List(Int) cid; List(Int) es256; List(Int) pq; List(Retired) retired; Str frozen; };
+
+pub type Verdict = { Bool ok; Str why; Record rec; Bool rotated; };
+
+Verdict refuse(Record r, Str why) { return Verdict {.ok = false, .why = why, .rec = r, .rotated = false}; }
+Verdict freeze(Record r, Str why) {
+    return Verdict {.ok = false, .why = "frozen: " + why, .rotated = false,
+                    .rec = Record {.cid = r.cid, .es256 = r.es256, .pq = r.pq, .retired = r.retired, .frozen = why}};
+}
+
+List(Int) cv_bs(Cv v) { return match v { CvBytes(b) => b, _ => [] }; }
+List(Cv) cv_arr_or(Cv v, List(Cv) other) { return match v { CvArr(x) => x, _ => other }; }
+
+// ─── The authenticator data ──────────────────────────────────────────
+
+pub type Parsed = { Bool ok; Str why; List(Int) rp_hash; Int flags; List(Int) cid; List(Int) cose; Cv ext; List(Int) prefix; List(Int) sig; };
+
+Parsed bad(Str why) { return Parsed {.ok = false, .why = why, .rp_hash = [], .flags = 0, .cid = [], .cose = [], .ext = CvNull, .prefix = [], .sig = []}; }
+
+// Splits authenticator data; with `create` it carries attested credential
+// data. The extensions must be one CBOR map that ends the data exactly,
+// whose last key is "symbolon-pq", whose value is a four-element array
+// with the signature last; the signature's encoding (59 12 53 || 4691
+// bytes) must be the last bytes of the authenticator data.
+pub Parsed rp_parse(List(Int) ad, Bool create) {
+    if (ad.len() < 37) { return bad("the authenticator data is too short"); }
+    Int flags = ad[32];
+    if ((flags & 1) == 0) { return bad("the user was not present (UP)"); }
+    if ((flags & 128) == 0) { return bad("no extension data (ED): no post-quantum proof"); }
+    Bool at = (flags & 64) != 0;
+    if (at != create) { return bad(if (create) { "a new credential without attested credential data" } else { "an assertion with attested credential data" }); }
+    Int i = if (create) { 37 + 16 } else { 37 };
+    if (create && ad.len() < i + 2) { return bad("attested credential data cut short"); }
+    Int clen = if (create) { ad[i] * 256 + ad[i + 1] } else { 0 };
+    List(Int) cid = if (create && ad.len() >= i + 2 + clen) { ad[i + 2..i + 2 + clen] } else { [] };
+    Int k = if (create) { i + 2 + clen } else { i };
+    CvAt key = if (create) { cv_decode_prefix(ad, k) } else { CvAt {.ok = true, .v = CvNull, .next = k} };
+    if (!key.ok) { return bad("the credential public key does not decode"); }
+    List(Int) cose = ad[k..key.next];
+    CvAt ext = cv_decode_prefix(ad, key.next);
+    if (!ext.ok || ext.next != ad.len()) { return bad("the extensions are not one CBOR map that ends the authenticator data"); }
+    Cv ev = ext.v;
+    List(CvPair) ps = match ev { CvMap(x) => x, _ => [] };
+    if (ps.len() == 0) { return bad("the extensions are not a map"); }
+    CvPair lp = ps[ps.len() - 1];
+    Cv lk = lp.key;
+    Cv lv = lp.value;
+    Bool last_is_ours = match lk { CvText(t) => t == rp_ext_id(), _ => false };
+    if (!last_is_ours) { return bad("\"symbolon-pq\" is not the last extension"); }
+    List(Cv) out = match lv { CvArr(x) => x, _ => [] };
+    if (out.len() != 4) { return bad("the output is not [version, pk, chain, sig]"); }
+    List(Int) sig = cv_bs(out[3]);
+    Int n = ad.len();
+    if (sig.len() != 4691 || n < 4694 || !beq(ad[n - 4694..n - 4691], [89, 18, 83]) || !beq(ad[n - 4691..n], sig)) {
+        return bad("the signature is not the last 4691 bytes of the authenticator data");
+    }
+    return Parsed {.ok = true, .why = "", .rp_hash = ad[0..32], .flags = flags, .cid = cid, .cose = cose, .ext = ps[ps.len() - 1].value, .prefix = ad[0..n - 4694], .sig = sig};
+}
+
+// The P-256 key of a COSE_Key (kty 2, alg -7, crv 1), uncompressed.
+pub List(Int) rp_cose_p256(List(Int) cose) {
+    Option(Cv) k = cv_decode(cose);
+    Cv m = k else { CvNull };
+    if (cv_int(cv_get(m, 1), 0) != 2 || cv_int(cv_get(m, 3), 0) != -7 || cv_int(cv_get(m, -1), 0) != 1) { return []; }
+    List(Int) x = cv_bytes(cv_get(m, -2));
+    List(Int) y = cv_bytes(cv_get(m, -3));
+    return if (x.len() == 32 && y.len() == 32) { [4].concat(x).concat(y) } else { [] };
+}
+
+// The output's fields.
+pub type Output = { Bool ok; List(Int) pk; List(List(Int)) prevs; List(List(Int)) nexts; List(List(Int)) sigs; };
+
+pub Output rp_output(Cv v) {
+    List(Cv) out = match v { CvArr(x) => x, _ => [] };
+    Output none = Output {.ok = false, .pk = [], .prevs = [], .nexts = [], .sigs = []};
+    if (out.len() != 4 || cv_int(Some(out[0]), 0) != 1) { return none; }
+    List(Int) pk = cv_bs(out[1]);
+    List(Cv) chain = cv_arr_or(out[2], [CvNull]);
+    if (pk.len() != 2624) { return none; }
+    return rp_links(chain, 0, Output {.ok = true, .pk = pk, .prevs = [], .nexts = [], .sigs = []});
+}
+
+Output rp_links(List(Cv) chain, Int i, Output acc) {
+    if (i >= chain.len()) { return acc; }
+    List(Cv) l = cv_arr_or(chain[i], []);
+    List(Int) prev = if (l.len() == 3) { cv_bs(l[0]) } else { [] };
+    List(Int) next = if (l.len() == 3) { cv_bs(l[1]) } else { [] };
+    List(Int) sig = if (l.len() == 3) { cv_bs(l[2]) } else { [] };
+    if (prev.len() != 32 || next.len() != 2624 || sig.len() != 4691) { return Output {.ok = false, .pk = [], .prevs = [], .nexts = [], .sigs = []}; }
+    return rp_links(chain, i + 1, Output {.ok = true, .pk = acc.pk, .prevs = acc.prevs.concat([prev]), .nexts = acc.nexts.concat([next]), .sigs = acc.sigs.concat([sig])});
+}
+
+pub List(Int) rp_msg(List(Int) rp_hash, List(Int) cdh, List(Int) cid, List(Int) prefix) {
+    return cv_encode(CvArr([CvBytes(rp_hash), CvBytes(cdh), CvBytes(cid), CvBytes(prefix)]));
+}
+
+pub List(Int) rp_link_msg(List(Int) rp_hash, List(Int) cid, List(Int) prev, List(Int) next) {
+    return cv_encode(CvArr([CvBytes(rp_hash), CvBytes(cid), CvBytes(prev), CvBytes(next)]));
+}
+
+// ─── Registration (navigator.credentials.create) ─────────────────────
+
+// A new credential with its proof: attestation "none" carries no ES256
+// signature, so the proof is checked under the registration context, with
+// the credential ID and the credential's ES256 key (inside the attested
+// data) both covered. The record starts with that key and no history.
+pub Verdict rp_register(Str rp_id, List(Int) ad, List(Int) cdh) {
+    Record none = Record {.cid = [], .es256 = [], .pq = [], .retired = [], .frozen = ""};
+    Parsed p = rp_parse(ad, true);
+    if (!p.ok) { return refuse(none, p.why); }
+    if (!beq(p.rp_hash, sha256_bytes(bytes_of(rp_id)))) { return refuse(none, "the rpIdHash is not this relying party's"); }
+    List(Int) es = rp_cose_p256(p.cose);
+    if (es.len() != 65 || p.cid.len() == 0) { return refuse(none, "the credential is not an ES256 credential with an ID"); }
+    Output o = rp_output(p.ext);
+    if (!o.ok) { return refuse(none, "the output does not decode"); }
+    if (o.prevs.len() != 0) { return refuse(none, "a new credential carries no chain"); }
+    if (!hybrid_verify(o.pk, rp_msg(p.rp_hash, cdh, p.cid, p.prefix), rp_ctx_register(), p.sig)) { return refuse(none, "the post-quantum signature does not verify"); }
+    return Verdict {.ok = true, .why = "", .rotated = false, .rec = Record {.cid = p.cid, .es256 = es, .pq = o.pk, .retired = [], .frozen = ""}};
+}
+
+// ─── Assertion (navigator.credentials.get) ───────────────────────────
+
+// `enroll`: the relying party takes a first post-quantum key on an
+// assertion for a credential that has none (registered before it asked).
+// That trusts ES256 once, so a relying party allows it only while it still
+// trusts P-256 (SPEC 6.3.8.6 step 9).
+pub Verdict rp_assert(Str rp_id, Record r, List(Int) ad, List(Int) cdh, List(Int) cid, List(Int) der_sig, Bool enroll) {
+    if (str_len(r.frozen) > 0) { return refuse(r, "frozen: " + r.frozen); }
+    if (!beq(cid, r.cid)) { return refuse(r, "not this record's credential"); }
+    if (ad.len() < 37 || !beq(ad[0..32], sha256_bytes(bytes_of(rp_id)))) { return refuse(r, "the rpIdHash is not this relying party's"); }
+    // ES256 first, over the whole authenticator data (the proof included).
+    if (!ecdsa_verify(P256, Sha256, r.es256, ad.concat(cdh), der_sig)) { return refuse(r, "the ES256 signature does not verify"); }
+    Parsed p = rp_parse(ad, false);
+    if (!p.ok) { return refuse(r, p.why); }
+    Output o = rp_output(p.ext);
+    if (!o.ok) { return refuse(r, "the output does not decode"); }
+    List(Int) msg = rp_msg(p.rp_hash, cdh, cid, p.prefix);
+    if (r.pq.len() == 0) {
+        if (!enroll) { return refuse(r, "no post-quantum key is enrolled for this credential"); }
+        if (!hybrid_verify(o.pk, msg, rp_ctx_assert(), p.sig)) { return refuse(r, "the post-quantum signature does not verify"); }
+        return Verdict {.ok = true, .why = "", .rotated = false, .rec = Record {.cid = r.cid, .es256 = r.es256, .pq = o.pk, .retired = [], .frozen = ""}};
+    }
+    // A key the credential moved away from is never current again: only a
+    // holder of an old root signs with one, so this is a compromise. Its
+    // proof must verify first: retired keys are public, and anyone who
+    // forges ES256 could otherwise freeze any credential by naming one.
+    if (retired_index(r.retired, sha256_bytes(o.pk), 0) >= 0) {
+        if (!hybrid_verify(o.pk, msg, rp_ctx_assert(), p.sig)) { return refuse(r, "the post-quantum signature does not verify"); }
+        return freeze(r, "a retired post-quantum key was presented");
+    }
+    // A link from a retired key to anything but its recorded successor,
+    // that the retired key really signed, is a fork: two holders of that
+    // key went separate ways.
+    Str fork = fork_in(r, p.rp_hash, cid, o, 0);
+    if (str_len(fork) > 0) { return freeze(r, fork); }
+    Bool same = beq(o.pk, r.pq);
+    Int from = if (same) { o.prevs.len() } else { link_from(o.prevs, sha256_bytes(r.pq), 0) };
+    if (from < 0) { return refuse(r, "the post-quantum key is not this credential's, and no chain leads to it from the one enrolled"); }
+    Chain c = walk(p.rp_hash, cid, o, from, r.pq, r.retired);
+    if (!c.ok) { return refuse(r, c.why); }
+    if (!beq(c.key, o.pk)) { return refuse(r, "the chain does not end at the key that signed"); }
+    if (!hybrid_verify(o.pk, msg, rp_ctx_assert(), p.sig)) { return refuse(r, "the post-quantum signature does not verify"); }
+    return Verdict {.ok = true, .why = "", .rotated = !same, .rec = Record {.cid = r.cid, .es256 = r.es256, .pq = o.pk, .retired = c.retired, .frozen = ""}};
+}
+
+Int retired_index(List(Retired) rs, List(Int) h, Int i) {
+    if (i >= rs.len()) { return -1; }
+    return if (beq(sha256_bytes(rs[i].pk), h)) { i } else { retired_index(rs, h, i + 1) };
+}
+
+Int link_from(List(List(Int)) prevs, List(Int) h, Int i) {
+    if (i >= prevs.len()) { return -1; }
+    return if (beq(prevs[i], h)) { i } else { link_from(prevs, h, i + 1) };
+}
+
+Str fork_in(Record r, List(Int) rh, List(Int) cid, Output o, Int i) {
+    if (i >= o.prevs.len()) { return ""; }
+    Int k = retired_index(r.retired, o.prevs[i], 0);
+    Bool forked = k >= 0 && !beq(sha256_bytes(o.nexts[i]), r.retired[k].next)
+        && hybrid_verify(r.retired[k].pk, rp_link_msg(rh, cid, o.prevs[i], o.nexts[i]), rp_ctx_rotate(), o.sigs[i]);
+    return if (forked) { "a retired post-quantum key signed a second successor (fork)" } else { fork_in(r, rh, cid, o, i + 1) };
+}
+
+pub type Chain = { Bool ok; Str why; List(Int) key; List(Retired) retired; };
+
+// Each link from `i` on, signed by the key before it (first the enrolled
+// one); each key left behind is recorded with its successor.
+Chain walk(List(Int) rh, List(Int) cid, Output o, Int i, List(Int) key, List(Retired) acc) {
+    if (i >= o.prevs.len()) { return Chain {.ok = true, .why = "", .key = key, .retired = acc}; }
+    if (!beq(o.prevs[i], sha256_bytes(key))) { return Chain {.ok = false, .why = "the chain is broken", .key = [], .retired = []}; }
+    if (!hybrid_verify(key, rp_link_msg(rh, cid, o.prevs[i], o.nexts[i]), rp_ctx_rotate(), o.sigs[i])) {
+        return Chain {.ok = false, .why = "a link is not signed by the key before it", .key = [], .retired = []};
+    }
+    return walk(rh, cid, o, i + 1, o.nexts[i], acc.concat([Retired {.pk = key, .next = sha256_bytes(o.nexts[i])}]));
+}
+
+// ─── The record on disk ─────────────────────────────────────────────
+//
+// Lines "cid HEX", "es256 HEX", "pq HEX", "retired HEXPK HEXNEXT",
+// "frozen WHY".
+
+pub Str rp_record_text(Record r) {
+    return "cid " + hex_encode(r.cid) + "\nes256 " + hex_encode(r.es256) + "\npq " + hex_encode(r.pq) + "\n" + retired_text(r.retired, 0, "")
+        + (if (str_len(r.frozen) > 0) { "frozen " + r.frozen + "\n" } else { "" });
+}
+
+Str retired_text(List(Retired) rs, Int i, Str acc) {
+    if (i >= rs.len()) { return acc; }
+    return retired_text(rs, i + 1, acc + "retired " + hex_encode(rs[i].pk) + " " + hex_encode(rs[i].next) + "\n");
+}
+
+pub Record rp_record_parse(Str text) { return rec_lines(str_split(text, "\n"), 0, Record {.cid = [], .es256 = [], .pq = [], .retired = [], .frozen = ""}); }
+
+Record rec_lines(List(Str) ls, Int i, Record r) {
+    if (i >= ls.len()) { return r; }
+    List(Str) w = str_split(ls[i], " ");
+    Str k = if (w.len() > 0) { w[0] } else { "" };
+    Str v = if (w.len() > 1) { w[1] } else { "" };
+    Record n = if (k == "cid") { Record {.cid = cose_hex_decode(v), .es256 = r.es256, .pq = r.pq, .retired = r.retired, .frozen = r.frozen} }
+        else { if (k == "es256") { Record {.cid = r.cid, .es256 = cose_hex_decode(v), .pq = r.pq, .retired = r.retired, .frozen = r.frozen} }
+        else { if (k == "pq") { Record {.cid = r.cid, .es256 = r.es256, .pq = cose_hex_decode(v), .retired = r.retired, .frozen = r.frozen} }
+        else { if (k == "retired" && w.len() == 3) { Record {.cid = r.cid, .es256 = r.es256, .pq = r.pq, .retired = r.retired.concat([Retired {.pk = cose_hex_decode(v), .next = cose_hex_decode(w[2])}]), .frozen = r.frozen} }
+        else { if (k == "frozen") { Record {.cid = r.cid, .es256 = r.es256, .pq = r.pq, .retired = r.retired, .frozen = str_join(w[1..w.len()], " ")} } else { r } } } } };
+    return rec_lines(ls, i + 1, n);
+}

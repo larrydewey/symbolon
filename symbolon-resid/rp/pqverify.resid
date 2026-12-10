@@ -1,0 +1,45 @@
+// symbolon-pqverify: the relying party's reference verifier of the
+// post-quantum passkey proof (SPEC 6.3.8.6), as a command.
+//
+//   symbolon-pqverify challenge
+//       a fresh challenge that asks for the proof ("symbolon-pq1" and 32
+//       random bytes), in hex
+//   symbolon-pqverify register RP_ID RECORD AUTH_DATA CLIENT_DATA_HASH
+//       a new credential (attestation "none"): writes the record
+//   symbolon-pqverify assert RP_ID RECORD AUTH_DATA CLIENT_DATA_HASH CREDENTIAL_ID SIGNATURE [--enroll]
+//       a sign-in: both signatures, then the chain; rewrites the record
+//       when the key moved on, or the credential froze
+//
+// Byte strings in hex. Prints "ok", "ok rotated" or "refused: WHY", and
+// exits 0, 0 or 1.
+
+import "pqverify_lib.resid";
+import "crypto.resid";
+import "cose.resid";
+import "random.resid";
+
+@requires(args, filesystem, declassify)
+Int main() {
+    Str a1 = args.get(1);
+    Int n = args.count();
+    if (a1 == "challenge" && n == 2) { println(hex_encode(rp_prefix().concat(random_bytes(32)))); return 0; }
+    if (a1 == "register" && n == 6) {
+        Verdict v = rp_register(args.get(2), cose_hex_decode(args.get(4)), cose_hex_decode(args.get(5)));
+        return report(v, args.get(3), v.ok);
+    }
+    if (a1 == "assert" && (n == 8 || (n == 9 && args.get(8) == "--enroll"))) {
+        Record r = rp_record_parse(filesystem.read_all(args.get(3)));
+        Verdict v = rp_assert(args.get(2), r, cose_hex_decode(args.get(4)), cose_hex_decode(args.get(5)), cose_hex_decode(args.get(6)), cose_hex_decode(args.get(7)), n == 9);
+        return report(v, args.get(3), v.ok || str_len(v.rec.frozen) > 0);
+    }
+    eprintln("usage: symbolon-pqverify challenge | register RP_ID RECORD AUTH_DATA CDH | assert RP_ID RECORD AUTH_DATA CDH CID SIG [--enroll]");
+    return 2;
+}
+
+@requires(filesystem)
+Int report(Verdict v, Str file, Bool write) {
+    if (write && !filesystem.write_all(file, rp_record_text(v.rec))) { println("refused: cannot write the record"); return 1; }
+    if (v.ok) { println(if (v.rotated) { "ok rotated" } else { "ok" }); return 0; }
+    println("refused: " + v.why);
+    return 1;
+}

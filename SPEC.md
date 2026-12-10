@@ -557,7 +557,7 @@ either half holds.
 
 | Function | Suite 2 |
 |---|---|
-| Passkey signatures | Unchanged: ECDSA P-256 (ES256) by the threshold protocol (6.3.7) |
+| Passkey signatures | Unchanged: ECDSA P-256 (ES256) by the threshold protocol (6.3.7); a relying party that asks also gets the composite signature below by a key of that credential (6.3.8) |
 | Log signatures | ES256 by the party's authentication key **and** the composite signature below by its log key; an event signature counts only if both verify |
 | Composite signature | ML-DSA-87 (FIPS 204) and Ed25519 over the same message `M* = prefix \|\| len(ctx) \|\| ctx \|\| msg`; valid only if both verify. Public key 2624 bytes (ML-DSA-87 2592 \|\| Ed25519 32), signature 4691 bytes (4627 \|\| 64) |
 | Hybrid KEM | ML-KEM-1024 (FIPS 203) and X25519 under the X-Wing/QSF combiner `ss = SHA3-256("QSF-SHA3-256 ML-KEM-1024 X25519" \|\| ss_mlkem \|\| ss_x25519 \|\| ct_x25519 \|\| pk_x25519)`. Encapsulation key 1600 bytes (1568 \|\| 32), ciphertext 1600 bytes, shared secret 32 |
@@ -788,13 +788,21 @@ OPRF (Section 18.10). The chain code is not rotated yet (Section 28, item
 
 #### 6.3.7 What stays classical, and why
 
-- **Passkeys.** Relying parties verify ES256 and nothing else; a
-  post-quantum passkey needs WebAuthn algorithms that relying parties do
-  not yet accept. Every passkey's public key `P` is known to its relying
-  party, so an adversary with a quantum computer recovers its private key
-  from `P` alone, threshold or not. Suite 2 cannot help: this is the
-  largest residual risk of the design, and it ends only when relying
-  parties accept a post-quantum algorithm.
+- **Passkeys.** The assertion stays ES256: relying parties verify ES256
+  and nothing else, and a post-quantum passkey algorithm needs WebAuthn
+  support that relying parties do not have yet. Every passkey's public key
+  `P` is known to its relying party, so an adversary with a quantum
+  computer recovers its private key from `P` alone, threshold or not. For
+  a relying party that verifies nothing more, this remains the largest
+  residual risk of the design. A relying party willing to verify one more
+  signature can ask for the post-quantum proof of 6.3.8: a composite
+  signature inside the authenticator data, beside ES256 and covered by
+  it, by a key of that credential alone. It then accepts a sign-in only
+  if both verify, and an adversary who breaks P-256 can no longer sign in
+  there. That key is a household key, not a threshold one, and its
+  revocation follows the household's next sign-in at each relying party
+  rather than the log (6.3.8.8). Relying parties that do not ask see
+  exactly the ES256 assertion of 10.4.
 - **The threshold ECDSA.** CGGMP21 signs P-256 because passkeys are
   P-256, and its Paillier encryption and zero-knowledge proofs rest on
   factoring and discrete logarithms, both broken by Shor's algorithm. Its
@@ -825,6 +833,351 @@ OPRF (Section 18.10). The chain code is not rotated yet (Section 28, item
   exposes traffic metadata, not content.
 - **Continuity tokens** (RSA blind signatures, Section 15), **SSH keys**
   and **SSH certificates** (Section 16.1) are what their verifiers accept.
+
+#### 6.3.8 The post-quantum proof for passkeys
+
+A relying party that wants its sign-ins to survive an adversary who
+breaks P-256 (A11) can ask a Symbolon passkey for a **post-quantum
+proof**: a composite ML-DSA-87 + Ed25519 signature (6.3.1, Resid's
+`lib/pqhybrid.resid` as it is) beside the threshold ES256 assertion, by a
+key of that credential alone. Such a relying party accepts a sign-in only
+if both verify. A relying party that does not ask sees nothing new: the
+assertion, its flags, its sizes and its ES256 signature are byte for byte
+what 10.4 gives (6.3.7).
+
+What it buys: an adversary who recovers the credential's P-256 private
+key from `P` can forge ES256, but not the proof, so it cannot sign in. What
+it does not: the proof is a single composite key per credential, held by
+the household's devices, not a threshold key; the cosigner does not take
+part in it (no threshold ML-DSA exists to build it from, and this design
+adds no primitive). Its revocation is therefore weaker than ES256's
+(6.3.8.8).
+
+##### 6.3.8.1 How a relying party asks
+
+Browsers drop extension inputs they do not know when they parse
+`PublicKeyCredentialRequestOptions` (WebIDL), so an input in
+`extensions` never reaches an authenticator. The request rides in the
+challenge instead: a challenge whose first 12 bytes are the ASCII
+`symbolon-pq1` and which has at least 16 bytes after them (the relying
+party's randomness, 32 recommended) asks for the proof. The app (Android's
+Credential Manager provider and the autofill path) and the extension's
+consent window (22.5.1) see the challenge in the request and pass `--pq`
+to `device webauthn assert` (with `--pq CDH` to `register`). Any other
+authenticator treats the challenge as random bytes, which it still is for
+all but 12 of them; the chance that an ordinary relying party's random
+challenge starts with the prefix is 2^-96.
+
+##### 6.3.8.2 Where the proof goes, and what it binds
+
+The proof is the **authenticator extension output** `symbolon-pq`, inside
+the authenticator data's extensions map (ED flag set), the map's last
+entry:
+
+```cddl
+; authenticatorData = rpIdHash || flags || signCount || [attestedCredentialData] || extensions
+; extensions = { ..., "symbolon-pq" => symbolon-pq-output }   ; the last entry
+symbolon-pq-output = [
+  version: 1,
+  pk:      bstr .size 2624,          ; the credential's current composite key
+  chain:   [* pq-link],              ; oldest first; empty unless a rotation is held (6.3.8.4)
+  sig:     bstr .size 4691,          ; the last element: it ends the authenticator data
+]
+pq-link = [
+  prev:    bstr .size 32,            ; SHA-256 of the key before
+  next:    bstr .size 2624,          ; the key after
+  sig:     bstr .size 4691,          ; by the key before, over pq-link-tbs
+]
+```
+
+Because the output is the last entry and `sig` its last element, the
+authenticator data ends with `sig`'s encoding: `authenticatorData = ad' ||
+59 12 53 || sig`, where `ad'` is everything before. Then:
+
+```
+pq-tbs      = CBOR [rpIdHash, clientDataHash, credentialId, ad']        ; an array of four bstr
+sig         = Composite.Sign(sk, pq-tbs, ctx)
+              ctx = "symbolon v2 passkey assertion"    (navigator.credentials.get)
+                    "symbolon v2 passkey registration" (navigator.credentials.create)
+pq-link-tbs = CBOR [rpIdHash, credentialId, prev, next]
+link sig    = Composite.Sign(sk_prev, pq-link-tbs, "symbolon v2 passkey rotate")
+```
+
+The composite signature puts `ctx` into the message both halves sign
+(6.3.1), so a proof made for one purpose verifies for no other. The proof
+binds:
+
+- **the context string**, as above;
+- **the relying party** (`rpIdHash`, also inside `ad'`);
+- **the ceremony** (`clientDataHash`, hence the challenge, the origin and
+  the type);
+- **the authenticator data**: `ad'` holds the flags (UP, UV, BE, BS, ED),
+  the sign count, for a registration the attested credential data (the
+  credential ID and the ES256 key `P`), and the output's own key and chain;
+- **the credential** (`credentialId`, which an assertion's authenticator
+  data does not otherwise carry).
+
+ES256 signs `authenticatorData || clientDataHash`, so it covers the whole
+output, the proof included. Neither signature can be moved to another
+assertion, and neither can be stripped or swapped without breaking the
+other.
+
+**Why an authenticator extension.** Three places were possible:
+
+1. *A client extension output* (`getClientExtensionResults()`): it is not
+   signed by the authenticator, browsers drop outputs of extensions they
+   do not know, and nothing ties it to the ES256 assertion, so a man in
+   the middle of the client could pair any proof with any assertion.
+2. *A second ceremony* (a separate signed message after the sign-in):
+   twice the round trips, a second user gesture, and a binding to the
+   first ceremony that the relying party must build itself.
+3. *The authenticator data's extensions*: signed by ES256, carried by
+   every browser untouched (they pass authenticator data through as
+   opaque bytes), parsed by every WebAuthn library (the ED flag and a
+   CBOR map), and in the one structure that already binds the relying
+   party, the flags and the counter.
+
+The third is the one used. Its cost is size: about 7.4 KB per assertion
+(a 2624-byte key and a 4691-byte signature), and 7.3 KB more for each
+link while a rotation is held, at most 22 KB.
+
+##### 6.3.8.3 Keys: one per credential, from a shared root
+
+Each credential has its own composite key, derived for that relying
+party and credential ID:
+
+```
+seed(base, c) = HKDF-SHA256(ikm = base, salt = nil,
+                            info = "symbolon v2 passkey pq key" || rpIdHash || credentialId, 32)
+(pk, sk)      = Composite.KeyGen(seed)              ; pqhybrid's keygen from a 32-byte seed
+base          = root_g                               ; generation g's root (6.3.8.4)
+              | HKDF(root_g, nil, "symbolon v2 passkey pq subset", 32)   ; a credential in the duress subset
+```
+
+Two relying parties, or two credentials at one, see unrelated keys
+(HKDF's outputs for different `info`), so the proof links no more than
+the credential IDs do (G12). Nothing about the key is stored: a device
+derives it at each use from the root and forgets it.
+
+**A shared seed, not a per-device key.** The household's devices hold one
+root per generation, so every device makes the same key for a credential.
+The alternative, a key per device per credential, was rejected:
+
+- a relying party would hold a key per device, and the proof would tell
+  it which device signed each time and how many the household has, which
+  G12 rules out;
+- every new device would have to be introduced at every relying party,
+  by a link from an existing device's key, before it could sign in there;
+  a device that never visits a site would never be introduced, and a
+  household whose devices were all replaced in a recovery could not be
+  introduced at all;
+- revocation would be no better (6.3.8.8): a revoked device's own key
+  would stay live at each relying party until the household removed it
+  there, which also takes a sign-in.
+
+The price of sharing is that every device's copy of the root is as good
+as any other's. A device that leaves takes its copy with it; the next
+generation is what stops that copy from counting (6.3.8.4, 6.3.8.8).
+
+##### 6.3.8.4 Generations, rotation and the chain
+
+A **root** is 32 random bytes with a generation number `g >= 1`. It is
+made by a device leading a re-share (11.3) and dealt to every device of
+the new epoch inside `EnrollSecrets` (field `pq`), so only inside suite-2
+envelopes (6.3.4). In a suite-1 log no root is dealt and the proof is not
+offered: a root sent in an HPKE envelope could be read later by whoever
+breaks X25519 and P-256 (A11). A root is never derived from the chain
+code or the vault key, since both crossed the sync service under suite 1
+in a log that was migrated (6.3.6).
+
+The leader draws a new generation, keeping the older ones, when:
+
+- **a device leaves the quorum** (removal, a lost device, a recovery's
+  new parties replacing the old, 11.2, 11.4, 13): always, with no choice;
+- **it is asked** (`symbolon device pq rotate DIR`): for the first
+  generation, and after a copy may have leaked without the device leaving
+  (the end of a duress, 14.3; a suspected compromise).
+
+A device keeps the current generation and the two before it, in
+`subset.enc` beside the duress subset (sealed under the DEK, one size
+whatever it holds). A device that joins a re-share keeps the dealt roots
+aside with its new share and takes both into use together (MR-9), so
+it never signs with a share of one epoch and roots of another. It takes
+no older generation than it holds. The kit's sealed secrets (10.6) carry
+the roots too, so a recovery from the kit continues the chain; the
+re-share that follows a recovery always draws a new generation.
+
+**The chain.** While a device holds an older generation, every proof it
+makes carries a link from each older generation's key of that credential
+to the next one's, each signed by the older key. A relying party that
+still holds generation `g`'s key finds the link that starts at it, checks
+each link with the key before it, and moves to the newest key. **A
+relying party moves from one post-quantum key to another only along
+links signed by the key it holds: never on ES256 alone.** A relying party
+three or more generations behind finds no link from its key and refuses;
+it re-enrolls the credential through its own account recovery.
+
+##### 6.3.8.5 Duress
+
+The duress profile holds no suite-2 keys (6.3.2): no LK, no KK, nothing
+that signs a log event or opens an envelope. Without more, a relying party
+that asks for the proof would get none under the duress PIN, or a key it
+does not know, and the sign-in would fail where the real one succeeds. A
+coercer watching would learn that the duress PIN was used, which 14.2
+exists to prevent.
+
+So the duress profile holds, for the kept generations, the **subset
+roots** `HKDF(root_g, "symbolon v2 passkey pq subset")`, which the real
+profile writes to the duress update slot (9.2) with the subset tweaks
+whenever either changes. A credential registered into the duress subset
+takes its key from the subset root on every device and under either PIN.
+Under the duress PIN, a sign-in to a subset credential gives the same
+key, the same chain, the same sizes and the same work (a key generation
+and a signature per kept generation) as under the real PIN. A credential
+outside the subset fails under the duress PIN as it always has (A-12), the
+proof asked for or not. A relying party sees one key per credential either
+way, so it cannot tell which credentials are in the subset.
+
+**The leak that remains.** Whoever holds the duress PIN holds the subset
+roots of the kept generations, and can copy them. With them alone they
+can do nothing: every sign-in still needs ES256, which needs the cosigner,
+and the cosigner signs duress requests only as 14.3 allows. With a
+quantum computer as well, they could sign in to the subset's relying
+parties without the cosigner, forging ES256 from `P`, until the household
+rotates and each relying party follows at the household's next sign-in
+there (6.3.8.8). Ending a duress therefore includes `device pq rotate`.
+Two smaller differences remain:
+
+- the two profiles read their roots from different files (`subset.enc`
+  under the DEK, the slot under HPKE), a difference of milliseconds in a
+  sign-in of seconds, as for the tweaks already (14.2);
+- a credential moved into the subset after it was registered keeps its
+  key from the household root, so the duress profile cannot make its proof.
+  Registration is the only way into the subset today, so this does not
+  arise.
+
+##### 6.3.8.6 The relying party's verification
+
+An independent verifier needs the composite signature of 6.3.1, ECDSA
+P-256, SHA-256 and a CBOR decoder, and keeps for each credential a record
+of its ES256 key `P`, its current post-quantum key `S`, the keys it has
+retired (each with the SHA-256 of its successor), and a frozen flag.
+`symbolon-resid/rp/pqverify.resid` is a reference implementation that
+shares no code with the agent.
+
+Registration (`create`, attestation `none`):
+
+1. WebAuthn Level 3 §7.1 as the relying party does today, up to the
+   authenticator data.
+2. The flags have UP, AT and ED; the extensions are one CBOR map that
+   ends the authenticator data exactly; its last key is `symbolon-pq`; its
+   value is a four-element array with version 1, `pk` of 2624 bytes, an
+   empty chain and `sig` of 4691 bytes; the authenticator data ends with
+   `59 12 53 || sig`.
+3. `Composite.Verify(pk, pq-tbs, "symbolon v2 passkey registration", sig)`
+   with the credential ID from the attested credential data.
+4. Record `P` (from the attested COSE key), `S = pk`, no retired keys.
+
+Assertion (`get`):
+
+1. WebAuthn Level 3 §7.2 as the relying party does today, including the
+   challenge (which it issued with the prefix), the origin, `rpIdHash`, the
+   flags it requires, and **the ES256 signature over the whole
+   authenticator data and the client data hash**. Stop on any failure.
+2. If the record is frozen, refuse.
+3. Parse as in registration step 2, with AT clear.
+4. If `SHA-256(pk)` is a retired key's hash: if step 8's signature does
+   not verify under `pk`, refuse; otherwise **freeze** the record (only a
+   holder of an old root signs with a retired key) and refuse. Retired
+   keys are public, so the signature comes first: anyone who forges ES256
+   could otherwise freeze any credential by naming one.
+5. For each link whose `prev` is a retired key's hash and whose `next` is
+   not that key's recorded successor: if the retired key verifies the
+   link's signature, **freeze** the record (a fork: two holders of one key
+   went separate ways) and refuse.
+6. If `pk = S`, go to step 8.
+7. Find the link with `prev = SHA-256(S)`; none: refuse. From it to the
+   last link, check `prev` is the hash of the key before (first `S`) and
+   `Composite.Verify(key before, pq-link-tbs, "symbolon v2 passkey
+   rotate", link sig)`; the last link's `next` must be `pk`.
+8. `Composite.Verify(pk, pq-tbs, "symbolon v2 passkey assertion", sig)`.
+9. Accept. If step 7 ran, record each key left behind as retired with its
+   successor, and set `S = pk`.
+
+A credential registered before the relying party asked has no `S`. The
+relying party may take `pk` from an assertion that passes steps 1, 3 and
+8, trusting ES256 once. It must do so only while it still trusts P-256,
+and must never do so for a credential that already has an `S`.
+
+A frozen credential is the relying party's to recover, through the same
+account recovery it uses for a lost passkey.
+
+##### 6.3.8.7 Test vectors
+
+`symbolon-resid/tests/vectors/pq-passkey.txt` holds deterministic
+vectors: ML-DSA-87's deterministic signing and RFC 6979 for ES256, from
+fixed roots and a fixed ES256 key that each case lists. Each case gives
+the relying party's record before it, the authenticator data, the client
+data hash, the credential ID and the signature, and the expected answer:
+a registration, sign-ins with and without a rotation, and refusals
+(the proof stripped, a proof replayed under another client data hash,
+an adversary's own key, a fork, a retired key, a relying party too far
+behind). `symbolon-pqvectors` writes them again byte for byte, and
+`tests/pq_passkey_vectors.sh` runs the reference verifier against them.
+
+##### 6.3.8.8 Revocation, and how fast
+
+**Against an adversary without a quantum computer**, a removed device is
+useless at every relying party as soon as its removal is in the log. Its
+root copy makes proofs, but a proof is accepted only beside ES256, and
+ES256 needs the cosigner, which refuses a party that is not in the
+verified quorum (11.2, 12.3).
+
+**Against an adversary who also breaks P-256**, the removed device's copy
+of the root is what counts, since ES256 then stands in the way of nobody.
+The re-share that removes the device draws a new generation (6.3.8.4),
+and the household's devices hold it within that re-share. Each relying
+party moves to it at the household's next sign-in there (6.3.8.4, the
+chain). From then on, at that relying party, the old key is retired:
+presenting it, or a link from it to any other key, freezes the
+credential. Before then, at that relying party, the old key is still the
+current one. The adversary can sign in there, and can even sign a link to
+a key of its own; the household's next sign-in then presents a second
+link from the same key, and the relying party freezes the credential.
+
+So the revocation takes effect:
+
+- **immediately**, at every relying party, against a classical adversary;
+- against a quantum one, **at the household's first sign-in after the
+  rotation**, separately at each relying party. A race until then ends in
+  a frozen credential, never in the adversary holding it unnoticed.
+- **Never** at a relying party the household does not visit again.
+
+**Immediate revocation at every relying party against a quantum
+adversary is not possible under this design's constraints**, and is
+stated rather than worked around. It needs one of:
+
+- the relying party learning of the revocation without a sign-in, from a
+  list it consults: that list would link a household's credentials across
+  relying parties, which G12 rules out;
+- the proof needing a party that refuses removed devices, as ES256 needs
+  the cosigner: that is a threshold post-quantum signature, which neither
+  Resid nor the literature offers ready to use, and which this change may
+  not add as a new primitive.
+
+##### 6.3.8.9 Limits
+
+- The proof protects sign-ins, not the account: a relying party that also
+  accepts passwords, recovery codes or another passkey without a proof is
+  as weak as those.
+- Synced passkeys brought in by an import (`synced.resid`) have no proof;
+  asked for one, they answer without it, and a relying party that
+  requires it refuses them.
+- Enrolling a proof key on an existing credential trusts ES256 once
+  (6.3.8.6). A relying party that waits until it no longer trusts P-256
+  can only re-register the credential.
+- The proof is not bound to the device that signed (it cannot be: the key
+  is shared, 6.3.8.3). Who signed is the cosigner's to know, as before.
 
 ---
 
@@ -1276,7 +1629,9 @@ random content, so the pair is always present.
 
 The duress blob holds the device's share, the duress DK sub-key, the duress
 vault key, and the per-credential tweaks `τ` of the duress subset only --
-**never the chain code**. Without `cc` the duress profile cannot derive the
+**never the chain code**. Its update slot also carries the subset roots
+of the post-quantum passkey proof (6.3.8.5), from which only the subset's
+credentials take their keys. Without `cc` the duress profile cannot derive the
 tweak of any other credential, and so cannot sign for it even with the
 cosigner's help (A-06). The real profile keeps the duress blob current
 (new shares at each epoch, new subset tweaks) by encrypting updates to a
@@ -1723,6 +2078,9 @@ Guardian shares (Section 13.3) are offline material of the same kind.
 
 `remove-party(D)` followed by a re-share without D. D's share belongs to
 an old epoch and is useless for every credential at every RP (G4). The
+re-share also deals a new generation of the post-quantum roots, so D's
+copy stops counting at each relying party that asks for the proof, from
+the household's next sign-in there (6.3.8.8). The
 chain code is not secret from D, so after removing a *device* the quorum
 MUST also rotate the chain code for *new* credentials and SHOULD mark
 existing credentials for re-registration at the next sign-in (Section
@@ -2328,6 +2686,10 @@ signatures over `["symbolon v1 end-duress", log_id, started_at]` from
 least one: an identity with two devices ends a window from the second
 alone. The agent sends it as `device duress end DIR` (the app's "I'm
 safe" button), from any device but the one that opened the window.
+
+After a duress window ends, the principal SHOULD run `device pq rotate`
+(Section 6.3.8.4): whoever held the duress PIN may have copied the duress
+subset's post-quantum roots (6.3.8.5).
 
 ### 14.4 Duress alerts
 
@@ -5080,6 +5442,7 @@ compromise rules under which the lemma must hold.
 | L-21 | **Protected-item containment (G19).** An adversary holding one device's DK, share and `vault_key` obtains `pitem_key` for at most as many protected items as evaluations the quorum answered for that device; the kit before a recovery takes effect, and the cosigner, obtain none. | `RevealDK` + `RevealShare` of one device, `StealKit`, sync service | 1, Tamarin (the OPRF as an ideal functionality that answers only `t` parties of one epoch) |
 | L-22 | **Evaluation blindness (G12).** An evaluating party cannot distinguish two evaluations of one item from evaluations of two items. | `CorruptCosigner` | 1, ProVerif (equivalence) |
 | C-05 | **Threshold OPRF.** 2HashTDH over P-256 with RFC 9497's hashing, per-party batched DLEQ proofs and a joint Feldman key, combined as `HKDF(vault_key ‖ y)`, gives keys that are pseudorandom to any party lacking `vault_key` or `t` shares, and the culprit named on a failed proof is the party that cheated. | -- | 2, the published proof for 2HashTDH, plus a paper argument for the Feldman key and the combiner |
+| L-23 | **Post-quantum passkey proof (6.3.8).** With ES256 given to the adversary: an accepted proof under a household key was made by the household for that RP, credential and challenge; an RP's post-quantum key changes only along a link signed by the key it holds; an RP that followed the household to a new generation accepts no key of the old one; an adversary's move at an RP is never followed by an accepted sign-in of the household there. | `RevealRoot` of any generation not named in the lemma | 1, Tamarin (`pq_passkey.spthy`; two generations; revocation per ceremony, see the model) |
 
 ### 27.4 Abstractions
 
@@ -6019,6 +6382,28 @@ Not changed, accepted as residual (24.2): cosigner plus one compromised
 unlocked device meets `t = 2`; threshold-ECDSA implementation risk;
 timing correlation by a colluding cosigner and relying party; recipes as
 a supply chain; inferable duress.
+
+### Additions, 2026-12-10: the post-quantum passkey proof (6.3.8)
+
+Adversarial review of Section 6.3.8, written with its first
+implementation. The adversary is the one 6.3.8 is for: it breaks P-256
+(A11), so it forges ES256 for any credential whose `P` it knows, and it
+may also hold a removed device's files or the duress PIN.
+
+| ID | Sev. | Finding | Fix |
+|---|---|---|---|
+| A-22 | High | A proof outside what ES256 signs (a client extension output, a second message) can be paired with another assertion by whoever sits between the authenticator and the relying party. | The proof is an authenticator extension output inside the authenticator data, which ES256 covers; the proof covers the rest of the authenticator data, the client data hash, the credential ID and the relying party (6.3.8.2). |
+| A-23 | High | A relying party that took a new post-quantum key on ES256's word would hand the credential to anyone who breaks P-256. | A relying party moves only along links signed by the post-quantum key it holds; a key with no link from its own is refused (6.3.8.4, 6.3.8.6 step 7). |
+| A-24 | High | A removed device's copy of a shared root, with a quantum computer, signs in wherever the relying party has not moved on. | A device leaving always brings a new generation; a retired key presented, or a second successor of one, freezes the credential (6.3.8.6 steps 4, 5). Residual, stated: until the household's next sign-in at each relying party (6.3.8.8). |
+| A-25 | High | Under the duress PIN a relying party that asks for the proof would get none, and the failed sign-in would tell the coercer the duress PIN was used. | The duress slot carries the subset roots; a subset credential's key comes from them under either PIN, with the same key, chain, sizes and work (6.3.8.5). |
+| A-26 | Medium | Whoever holds the duress PIN can copy the subset roots, and with a quantum computer later sign in to the subset's relying parties without the cosigner. | Ending a duress includes `device pq rotate` (14.3). Residual, stated: until the rotation reaches each relying party (6.3.8.5). |
+| A-27 | Medium | One post-quantum key across relying parties, or one per device, would let relying parties link credentials or count and tell apart the household's devices. | One key per relying party and credential, from a root all the household's devices share (6.3.8.3). |
+| A-28 | Medium | A root derived from the chain code or vault key, or dealt in a suite-1 envelope, could be read from harvested traffic by whoever breaks X25519 and P-256. | Roots are random, dealt only in suite-2 envelopes; no proof in a suite-1 log (6.3.8.4). |
+| A-29 | Medium | A device holding a share of one epoch and roots of another would present a key its relying parties have retired, and freeze the household's credentials. | A joining device keeps the dealt roots aside with its new share and takes both into use together, and takes no older generation; the leader keeps its own before it deals (6.3.8.4). |
+| A-30 | Medium | A recovery from the kit would start without the roots and break every chain. | The kit's sealed secrets carry the roots; the recovery's re-share draws a new generation (6.3.8.4). |
+| A-31 | Low | If the signature were not the last bytes of the authenticator data, what it covers would depend on how a verifier re-encodes the rest. | The output is the last extension, the signature its last element, and the verifier checks the data ends with its exact encoding (6.3.8.2, 6.3.8.6 step 3). |
+| A-32 | Low | A forged fork, or a retired key named without its signature, could be used to freeze someone else's credential. | A freeze needs the retired key itself to have signed: the conflicting link (step 5) or the proof (step 4). A retired key is public, and ES256 is no bar to an adversary who breaks P-256 (6.3.8.6 steps 4, 5). |
+| A-33 | Low | Enrolling a post-quantum key on an existing credential trusts ES256 once. | Only while the relying party still trusts P-256, and never over an existing key (6.3.8.6). |
 
 
 ## Appendix B. Red-team note on suite 2 and the application API
