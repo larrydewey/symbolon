@@ -76,3 +76,46 @@ async function fillTab(tab) {
 chrome.action.onClicked.addListener((tab) => {
   fillTab(tab).catch((e) => badge(tab.id, '!', 'Symbolon: ' + e.message));
 });
+
+// Passkeys (SPEC 22.5.1): a request from the page's top frame, with the
+// origin the browser reports for that frame (never what the page says),
+// goes to the agent, which shows the Symbolon window. The badge says a
+// passkey is waiting there until it is answered. A frame inside another
+// site's page, or an answer that is not a passkey, leaves the request to
+// the browser's own dialog.
+async function passkey(msg, sender) {
+  const tabId = sender.tab && sender.tab.id;
+  if (sender.frameId !== 0 || !sender.tab) return { type: 'fallback' };
+  const origin = originOf(sender.url);
+  if (!origin || (sender.origin && sender.origin !== origin) || originOf(sender.tab.url) !== origin) return { type: 'fallback' };
+  const id = nextId++;
+  await badge(tabId, '…', msg.op === 'create' ? 'Symbolon: create the passkey in the Symbolon window' : 'Symbolon: sign in in the Symbolon window');
+  let reply;
+  try {
+    reply = await chrome.runtime.sendNativeMessage(HOST, { type: 'passkey', id, op: msg.op, origin, request: msg.request });
+  } catch (e) {
+    await badge(tabId, '', '');
+    return { type: 'fallback' };
+  }
+  if (!reply || reply.id !== id) {
+    await badge(tabId, '!', 'Symbolon: no answer');
+    return { type: 'fallback' };
+  }
+  if (reply.type === 'passkey') {
+    await badge(tabId, '✓', '');
+    return { type: 'passkey', response: reply.response };
+  }
+  if (reply.type === 'cancel') {
+    await badge(tabId, '', '');
+    return { type: 'cancel' };
+  }
+  if (reply.type === 'error') await badge(tabId, '!', 'Symbolon: ' + reply.error);
+  else await badge(tabId, '', '');
+  return { type: 'fallback' };
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || msg.type !== 'passkey' || (msg.op !== 'get' && msg.op !== 'create') || typeof msg.request !== 'string') return false;
+  passkey(msg, sender).then(sendResponse, () => sendResponse({ type: 'fallback' }));
+  return true;
+});

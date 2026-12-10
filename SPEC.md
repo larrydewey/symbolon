@@ -2005,6 +2005,127 @@ BE = 1 and BS = 1 (the credential survives the loss of a device); UV = 1
 only if the PIN or biometric was verified in this ceremony; UP = 1 only
 after the gesture of step 1 (A-08).
 
+#### 10.4.1 What the person sees while it signs
+
+A signature takes seconds: the unlock's key stretching, the log's check
+against the relay and the witnesses, and the threshold protocol's rounds
+through the relay with the cosigner (measured in the pull request that
+added this section; on a phone on mobile data, most of it is waiting for
+the relay). The interface MUST show that work is happening, MUST say where
+it is only from the work itself, and MUST let the person stop it.
+
+**Progress lines.** The agent writes one line to standard error at each
+stage of a signature, `progress STAGE MS` (MS the monotonic clock in
+milliseconds): `start`, `pin`, `unlocked`, `settled`, `share`, `log`,
+`request`, `relay-session`, `mailbox`, `invite`, `context`, then
+`round-N` as each round of the protocol completes (with `wait` and `mail`
+around each wait for the relay), `rounds-done`, `saved` and `signed`. The
+cosigner writes `cos-invite`, `cos-log` and `cos-policy` and its own
+rounds. The lines carry no secret and nothing about the credential; the
+same lines serve timing runs (`symbolon-resid/tests/timing/`).
+
+**Stages shown.** The app maps the lines to three words and a fourth at
+the end: "Unlocking…" (`start`, `pin`), "Checking with your devices…"
+(`unlocked` to `invite`), "Signing in…" (`context` and the rounds),
+"Done" (`signed`). It shows a stage only when its line arrives; there is
+no timed progress bar. Within 100 ms of the person's confirmation the
+place they acted shows a spinner (a still icon when the platform asks for
+reduced motion) and the first stage, and every change of stage is
+announced to screen readers.
+
+**Duress.** Under the duress PIN the agent writes the same lines in the
+same order (`duress_sign` writes `request` and `relay-session` itself,
+where `run_sign` does real work), and the app does not know which PIN it
+was given, so what is shown, its stages and its timing are those of a
+real signature (14.2 item 3). What remains is what 14.2 already states:
+the timing of the work behind the stages.
+
+**Cancel.** The app may stop a signature at any time. It creates the file
+`DIR/cancel-PID` (PID the agent's process id, which only the app that
+started the agent knows):
+
+- before the request leaves the device, the agent sees the file just
+  before it would send the invitation and ends there: nothing was sent,
+  so no one is told;
+- after, the agent's session loop (`run_session_stop`) waits for the relay
+  at most a second at a time while a stop file is named, sees the file,
+  sends what it owed the other parties, then a `WRefused` for the session
+  to every other party, and ends with "cancelled". The cosigner's session
+  ends on that refusal at once (a refusal already among the messages that
+  came with the invitation ends it before it starts), so a cancelled
+  signature never holds the cosigner for its two-minute round wait, and a
+  Retry right after is served.
+
+The app ends the agent only if it has not exited six seconds later. It
+never ends it first: an agent ended without telling, once its request
+went out, would leave the cosigner waiting out the session's round time,
+and the next sign-in with it.
+
+Nothing is left half done. The session's presignature lives in memory
+only and is never answered for again; the mailbox position is saved at
+the end of every session, a cancelled one too, and the next session reads
+on from there, passing over the cancelled session's late mail by its
+session identifier; the stop file is removed. A cancelled session is not an abort (6.2): it identifies no
+one and no check failed, so it counts as a timeout does and never moves
+the parties toward "stop and alert". A party cannot use cancels to learn
+more than it could by going silent, which the protocol already allows.
+
+**Time.** After 10 seconds the interface adds, without a timer's
+progress, "This is taking longer than usual. Waiting for your other
+devices or Symbolon Home." with Retry (which cancels as above and starts
+again) and Cancel. After 60 seconds it cancels and shows that the sign-in
+failed and what to try (that Symbolon Home is on and the device online),
+with Try again and Close. A sign-in in flight takes no second
+confirmation: the confirm controls are disabled until it ends.
+
+#### 10.4.2 Speed
+
+Where a signature's time goes was measured before anything changed
+(`symbolon-resid/tests/timing/`: a test household on loopback, network
+profiles through a delaying proxy, the agent's and the cosigner's progress
+lines of 10.4.1 on one clock). On a phone's mobile link most of it was
+waiting for the relay, and most of that waiting was connection setup: each
+wait for the next round opened a TLS connection of its own. What changed,
+none of it touching what is checked or who must sign:
+
+1. *One connection per signature.* The device opens one TLS connection to
+   the relay for the signature: it reads where its mailbox ends, posts the
+   invitation, and carries the same connection through the rounds' posts
+   and waits. A connection is still replaced once it is a second old, as a
+   burst's is: the relay serves connections in batches, and one kept
+   longer would hold up the next batch and with it the other parties.
+2. *Reads every 25 ms within a session* instead of every 100 ms (on that
+   connection for a device; the cosigner's session waits keep a connection
+   per wait, as its process runs for a minute). A round's mail was read on
+   average 50 ms after it came; a signature has about eight.
+3. *No second read of the mailbox at the end.* The position the session
+   read to is saved; the next signature reads on from there to the end
+   before it begins, as it always did.
+4. *The device report is sent once a day again* (30.2). Relays answered a
+   report's `204` with a `Content-Length` and no body, so the device took
+   every report for failed and sent it again after each signature. Relays
+   now answer `204` with an empty body, and the device reads a `204` as
+   bodiless from any relay.
+5. *The cosigner reads its mail before its periodic refresh.* Each of the
+   cosigner's child processes (a minute each) refreshed the quorum
+   from the log before reading its mailbox, so a sign-in that arrived as a
+   child started waited for the log's round trips to the relay and the
+   witnesses. The refresh now follows the mail. A signing request checks
+   the log itself as before, and takes a re-share that log decided into
+   effect before it looks for the epoch's share; mail from a party not
+   known yet still refreshes the quorum at once.
+
+Not changed: the unlock's Argon2id (9.1), the device's check of the log
+against the relay and the witnesses, the cosigner's own check of the log
+and its policy, and the protocol's rounds. A pool of presignatures was
+considered and not added: the credential's tweak enters during presigning
+(10.3), so a presignature is bound to one credential; it needs the
+device's share, which only the PIN opens; and a pool made while the device
+is unlocked would have to outlive the unlock to save anything at the next
+sign-in, which 9.1 forbids. Nine tenths of the remaining compute is the
+Paillier arithmetic (2048-bit modular exponentiation) of the presigning
+rounds, which is the place to speed it up further.
+
 ### 10.5 Availability
 
 If fewer than `t` parties are reachable, signing fails with a clear
@@ -4345,7 +4466,8 @@ authenticator (hybrid transport, USB/HID emulation where permitted)
 elsewhere. The browser extension, where needed, holds nothing and forwards
 requests over native messaging.
 
-On Android 14+ the app is a Credential Manager provider. The system asks
+On Linux there is no such interface for browsers; the browser extension
+carries passkeys there (22.5.1). On Android 14+ the app is a Credential Manager provider. The system asks
 it which passkeys it holds for an RP, answered from public data without
 the PIN; choosing one opens the agent-owned passkey screen, which shows
 the RP ID, the account and the requester's origin as Android reports it
@@ -4685,8 +4807,9 @@ is encapsulated to the kit's KK, which the kit seed derives (Section
 ### 22.5 Browser extension
 
 The extension holds nothing (no vault data, no PIN, no keys, no cache of
-values between fills) and runs no code in pages until the principal asks.
-Its parts:
+values between fills). For fills it runs no code in pages until the
+principal asks; for passkeys one small script runs in every page from the
+start (22.5.1), and it only passes the page's own requests on. Its parts:
 
 1. **Trigger.** The toolbar button or its shortcut (Ctrl+Shift+L). Both
    belong to the browser's own interface, so a page cannot synthesize
@@ -4775,6 +4898,56 @@ instead. The extension is for desktop browsers. Every fill also follows
 22.7. A page can still read values once they are in its fields: the
 guarantees above are about which page gets them and whether the
 principal approved it, not about what the page then does.
+
+#### 22.5.1 Passkeys in the browser
+
+On a desktop, where no operating system interface lets a passkey provider
+serve the browser (22.1), the extension carries passkeys, as other
+password managers' extensions do:
+
+1. **In the page.** `webauthn.js` runs in every https page's top frame
+   (and loopback http), in the page's own world, from document start. It
+   wraps `navigator.credentials.create` and `.get`: a modal request with
+   `publicKey` options is passed, in WebAuthn's JSON form, to
+   `bridge.js` (the extension's world) and on to `background.js`; a
+   conditional request (the browser's autofill list), any other kind and
+   any request from a frame inside another page stay the browser's. The
+   script keeps nothing and decides nothing: a page can read or replace it,
+   and gains only what it could already do, asking for a passkey for
+   itself. It answers with an object the page uses as a
+   `PublicKeyCredential`, rejects with `NotAllowedError` when the person
+   cancels, and otherwise calls the browser's own function, so a security
+   key or another manager still works.
+2. **The origin.** `background.js` takes the page's origin from the
+   browser (`sender.url`, and `sender.origin` where the browser gives it,
+   which must agree, and the tab's own URL), never from the page, and
+   answers "fallback" for a frame that is not the tab's top frame. It sends
+   the agent `{type: "passkey", id, op, origin, request}` over native
+   messaging and sets the toolbar badge while the Symbolon window has it.
+3. **The host.** The agent's host (`nmhost.resid`) refuses an origin that
+   G14 would refuse for a fill (it answers "fallback" before showing
+   anything), takes the same one-at-a-time lock as a fill (22.7 item 3),
+   and opens the consent window, the app run as `--passkey-consent
+   REQUEST`, with the same request file, port and one-time token as 22.5
+   item 5.
+4. **The window.** It is the Android passkey screen (22.1) with another
+   way in: it checks that the origin may use the RP ID (the RP ID is the
+   origin's host or a suffix of it, over https or localhost), forms the
+   client data itself from the browser's origin (`type`, the page's
+   `challenge`, `origin`, `crossOrigin: false`), offers the Symbolon
+   passkeys for that RP ID the page allows (a choice when there are
+   several), takes the PIN, has the agent sign
+   with the cosigner, and shows the signature's progress, Cancel, Retry and
+   failures as 10.4.1 says. When Symbolon has no passkey the page may use,
+   it answers "fallback" without showing anything; it also offers "Use
+   another passkey or security key". It sends `ok passkey` and the
+   response's JSON in hex, `ok fallback`, or `cancel`.
+5. **The answer.** The host checks that the answer is one of those and
+   returns it. A response holds nothing secret (an assertion, or a new
+   credential's public key and attestation of format `none`).
+
+Registration works the same way: the window makes the credential (10.3)
+and records the account, as on Android.
 
 ### 22.6 Android autofill
 
@@ -6466,3 +6639,27 @@ Not changed, accepted as residual (24.2, 6.3.7): passkeys, CGGMP21 and the
 threshold OPRF stay classical; material sent before a migrate stays
 exposed; LK and KK seeds live in software; B-01 for untimed suite-1 logs
 until their first timed event or the dated point.
+
+
+## Appendix C. Red-team note on sign-in progress, cancel, speed and browser passkeys
+
+Adversarial review of 10.4.1, 10.4.2 and 22.5.1, 2026-12-10, with the same
+severities as Appendix A.
+
+| ID | Sev. | Finding | Fix |
+|---|---|---|---|
+| C-01 | High | The progress shown could tell a coercer that the duress PIN was used: `duress_sign` skipped the steps `run_sign` reports (the relay session, the request), so its stages would come in another order and sooner. | The duress path writes the same lines in the same order; the app maps lines, not PINs, to what it shows; no stage is shown by a timer (10.4.1). The timing of the work behind the stages stays as 14.2 states it. |
+| C-02 | Medium | A cancelled session counted as an abort would let a person who cancels three times in a row trip "stop and alert" (6.2) against their own household, and would blame no one. | A cancel is not an abort: it identifies no one and moves no counter (`record_run`); tested. |
+| C-03 | Medium | Cancel by ending the agent leaves the cosigner waiting two minutes for a round, holding its one session; a Retry right after then finds the cosigner busy. | The agent sees the stop file within a second, posts what it owed, then a `WRefused` for the session to every party; the cosigner ends its session on it (10.4.1). The agent is ended only when it has not exited six seconds later. |
+| C-04 | Low | The stop file `DIR/cancel-PID` can be created by any process of the same user. | Such a process can already end the agent or read its directory; it gains nothing new. The file only ends a session, and only that agent's. |
+| C-05 | High | A script in every page could be used by a page to obtain a passkey for another site: the page controls what the script sends. | The origin comes from the browser (`sender.url`, `sender.origin`, the tab's URL, which must agree); the host refuses origins as G14 does; the window forms the client data itself from that origin and offers only passkeys whose RP ID the origin may use; credential IDs are bound to their RP (A-12). A frame inside another site's page is handed back to the browser (22.5.1). Tested end to end. |
+| C-06 | Medium | A page could open the Symbolon window over and over. | One request at a time, the fill's lock (22.7); the window is the person's to refuse, and the page only learns "cancelled". |
+| C-07 | Low | A page can tell that the extension is installed (the wrapped functions are not the browser's), and whether Symbolon had a passkey for that page (an immediate hand-back versus the window). | The script marks nothing on page objects; what remains is visible only to the site the passkey is for, about itself. Accepted. |
+| C-08 | Medium | Keeping a session's connection to the relay for the whole session would hold up the relay's next batch of connections, the cosigner's among them, until the session ended. | The connection is replaced once a second old, as before (10.4.2). |
+| C-09 | Low | Faster reads in a session mean more requests to the relay. | Only within a session (seconds), on one connection for a device; idle waits keep 100 ms. |
+
+No presignature pool was added (10.4.2), so there is no presignature to
+reuse, delete or bind; the rules for one would be: single use, bound to
+the key, the quorum and the credential, held in secret types, deleted when
+used, and discarded on a change of quorum, a revocation, a re-share, a
+lock or the duress PIN.

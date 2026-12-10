@@ -68,7 +68,7 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
           out="$RUNNER_TEMP/out" && mkdir -p "$out"
-          (cd symbolon-extension && zip -q -X "$out/symbolon-extension-$TAG.zip" manifest.json background.js fields.js install.sh README.md)
+          (cd symbolon-extension && zip -q -X "$out/symbolon-extension-$TAG.zip" manifest.json background.js fields.js webauthn.js bridge.js install.sh README.md)
           (cd "$out" && sha256sum "symbolon-extension-$TAG.zip" > SHA256SUMS)
           gh release create "$TAG" -R "$REPO" --target "$GITHUB_SHA" --title "Symbolon $TAG" \
             --notes-file "release-notes/$TAG.md" "$out/symbolon-extension-$TAG.zip" "$out/SHA256SUMS"

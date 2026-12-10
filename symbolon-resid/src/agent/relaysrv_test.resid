@@ -4,6 +4,7 @@
 // one writes another person's or another folder's records.
 
 import "relaysrv.resid";
+import "scim.resid";
 import "../types.resid";
 import "../core/log.resid";
 import "../core/event.resid";
@@ -1491,4 +1492,17 @@ test "a relay sends no request to a witness whose name resolves to a loopback ad
         expect(-1 - end.state).toEqual(2);
         expect(stopped >= 0).toBeTrue();
     }
+}
+
+// A device took a report's 204 for a failure, and sent the report again
+// after every signature (SPEC 10.4.2 item 4): the reply declared its reason
+// text's length and sent no body.
+test "a 204 says its body is empty, and is one" {
+    HttpReply r = no_content();
+    expect(r.status).toEqual(204);
+    expect(r.body.len()).toEqual(0);
+    List(Int) w = http_reply_wire(r, false, false);
+    Str t = http_text(w, 0, w.len());
+    expect(str_contains(t, "\r\nContent-Length: 0\r\n")).toBeTrue();
+    expect(str_ends_with(t, "\r\n\r\n")).toBeTrue();
 }

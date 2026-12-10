@@ -97,6 +97,10 @@ test "a session's end goes into the book: a failed check is an abort, a timeout 
     expect(run_said(named, [idn(1), idn(3)])).toEqual("a signer was identified in an abort");
     AbortBook t = record_run(record_run(record_run(abort_book(), q, "timed out waiting for a round", []), q, "the cosigner is unreachable", []), q, "timed out waiting for a round", []);
     expect(t.unidentified).toEqual(0);
+    // A cancelled session (SPEC 10.4.1), however often, is no abort.
+    AbortBook cn = record_run(record_run(record_run(record_run(abort_book(), q, "cancelled", []), q, "cancelled", []), q, "cancelled", []), q, "cancelled", []);
+    expect(cn.unidentified).toEqual(0);
+    expect(run_said(cn, [idn(1), idn(3)])).toEqual("ok");
     AbortBook u = record_run(record_run(record_run(abort_book(), q, "Delta shares are inconsistent", []), q, "x", []), q, "y", []);
     expect(run_said(u, [idn(1), idn(3)])).toEqual("repeated unidentified aborts: stop and alert");
     expect(record_run(u, q, "", []).unidentified).toEqual(0);

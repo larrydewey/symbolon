@@ -2105,7 +2105,7 @@ pub HttpReply report_reply(Store root, Who w, Str body, Int now) {
     if (!w.on) { return http_reply_status(401); }
     Str line = report_line(body, now);
     if (str_len(line) == 0) { return http_reply_status(400); }
-    return if (st_text(root, report_key(w.log, w.party), line)) { http_reply_status(204) } else { http_reply_status(503) };
+    return if (st_text(root, report_key(w.log, w.party), line)) { no_content() } else { http_reply_status(503) };
 }
 
 // A device's name, as its person calls it ("Pixel 8a", "laptop"; SPEC
@@ -2117,7 +2117,7 @@ pub HttpReply name_reply(Store root, Who w, Str body) {
     if (!w.on) { return http_reply_status(401); }
     Str h = str_trim(body);
     if (str_len(h) == 0 || str_len(h) > 128 || str_len(h) % 2 != 0 || !hex_ok(h, 0) || !name_bytes_ok(cose_hex_decode(h))) { return http_reply_status(400); }
-    return if (st_text(root, "name/" + hex_encode(w.log) + "/" + hex_encode(w.party), h)) { http_reply_status(204) } else { http_reply_status(503) };
+    return if (st_text(root, "name/" + hex_encode(w.log) + "/" + hex_encode(w.party), h)) { no_content() } else { http_reply_status(503) };
 }
 
 // One line per device of the log that has a name: "PARTY NAME-HEX".

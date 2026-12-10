@@ -50,6 +50,7 @@ import "clock.resid";
 import "epochfiles.resid";
 import "unlockorder.resid";
 import "reportwire.resid";
+import "progress.resid";
 
 Int srk_handle() { return 0x81000110; }
 Int dk_handle() { return 0x81000111; }
@@ -1190,11 +1191,14 @@ pub Result(List(Int), Str) sign_unlocked_raw(Str dir, DeviceConfig c, Unlocked u
     // 9.2: it needs none, so the duress PIN must not tell by skipping it);
     // one file check when there is none.
     _ = settle_pending(dir);
+    _ = progress("settled");
     if (u.kind == 2) { return duress_sign(dir, c, u, cid, m); }
     if (u.kind != 1) { return Err("wrong PIN"); }
     Option(List(Int)) nonce = credential_nonce(u.real.cc, rp, cid);
     Option(CgConfig) cg = load_share(dir, u.real.dek);
+    _ = progress("share");
     Result(VerifiedHead, SymbolonError) v = verified_log_dir(dir, relay_ep(c), c.log_id);
+    _ = progress("log");
     return match nonce {
         None => Err("that credential ID is not for this relying party (A-12)"),
         Some(n) => match cg {
@@ -1218,7 +1222,9 @@ Result(List(Int), Str) duress_sign(Str dir, DeviceConfig c, Unlocked u, List(Int
     Option(List(Secret(UInt(8)))) tau = subset_tweak(DuressFull {.share = u.duress.share, .subkey = u.duress.subkey, .vault_key = u.duress.vault_key,
                                                                 .hpke_priv = u.duress.hpke_priv, .tweaks = duress_tweaks(dir, u.duress), .pq = u.duress.pq}, cid, 0);
     Option(CgConfig) cg = load_dshare(dir, u.duress.hpke_priv);
+    _ = progress("share");
     Result(VerifiedHead, SymbolonError) v = verified_log_dir(dir, relay_ep(c), c.log_id);
+    _ = progress("log");
     return match tau {
         None => Err("that credential ID is not for this relying party (A-12)"),
         Some(t) => match cg {
@@ -1238,6 +1244,10 @@ Result(List(Int), Str) duress_sign(Str dir, DeviceConfig c, Unlocked u, List(Int
 Result(List(Int), Str) run_sign_as(Str dir, DeviceConfig c, List(Secret(UInt(8))) hpke_ikm, List(Secret(UInt(8))) rkey, CgConfig x, VerifiedHead vh, List(UInt(64)) tau, List(Int) m) {
     List(Int) sid = random_bytes(32);
     List(Int) rsig = sw_sign(rkey, request_tbs(sid, m, vh.head.quorum.epoch, c.party, request_sign()));
+    // The same stages as run_sign's, so that the app shows a duress
+    // signature as it shows a real one (SPEC 14.2 item 3).
+    _ = progress("request");
+    _ = progress("relay-session");
     return run_sign_core(dir, c, hpkeg_derive_keypair(16, hpke_ikm).sk, no_pq(), x, vh, tau, m, sid, rsig);
 }
 
@@ -1257,7 +1267,9 @@ Result(List(Int), Str) run_sign(Str dir, DeviceConfig c, Unlocked u, CgConfig x,
     List(List(Int)) signers = [c.party, cos.id];
     Result(List(Int), Str) rs = dk_sign(c, u.real, u.st, request_tbs(sid, m, q.epoch, c.party, request_sign()));
     List(Int) rsig = match rs { Ok(s) => s, Err(_) => [] };
+    _ = progress("request");
     _ = mail_ep(dir, c, u);
+    _ = progress("relay-session");
     return run_sign_core(dir, c, device_transport(c, u.real.dek).sk, device_pq(u), x, vh, tau, m, sid, rsig);
 }
 
@@ -1274,38 +1286,70 @@ Result(List(Int), Str) run_sign_core(Str dir, DeviceConfig c, List(Secret(UInt(8
     // aborts that identified no one, until a re-share (SPEC 6.2).
     Result(Int, SymbolonError) mr = may_run(load_aborts(dir, q), signers);
     if (match mr { Err(_) => true, Ok(_) => false }) { return Err("signing stopped after an abort: " + match mr { Err(e) => err_text(e), Ok(_) => "" }); }
+    // A stop asked for before the invitation (SPEC 10.4.1): nothing has
+    // left the device, so nothing is to be told; the request ends here.
+    Str stop = sign_stop_file(dir);
+    if (str_len(stop) > 0 && filesystem.exists(stop)) { _ = filesystem.remove(stop); _ = progress("cancelled"); return Err("cancelled"); }
     Endpoint relay = mail_relay(dir, c);
     Local dev = Local {.party = c.party, .cg = cg_id_of(q, c.party, 0), .hpke_sk = hpke_sk, .pq = pq, .log_id = c.log_id};
     Remote cr = Remote {.party = cos.id, .cg = cg_id_of(q, cos.id, 0), .hpke_pub = cos.hpke_key, .lk = cos.sig2_key, .kk = cos.kem2_key};
-    Int start = mailbox_end(relay, c.party, c.mbox_next);
+    // One connection to the relay for the whole signature (SPEC 10.4.2):
+    // where this device's mailbox ends, the invitation, then the rounds.
+    RelayWaited at = relay_read_kept(relay_link(relay), c.party, [c.mbox_next]);
+    Int start = at.f.nexts[0];
+    _ = progress("mailbox");
     SignInvite inv = SignInvite {.session_id = sid, .message = m, .epoch = (Int)q.epoch, .requester = c.party, .kind = (Int)request_sign(), .sig = rsig, .signers = signers, .proto = session_proto()};
-    if (!send_to(relay, dev, cr, WSign(inv))) { return Err("cannot reach the relay"); }
+    Option(List(Int)) env = seal_to(dev, cr, WSign(inv));
+    List(Int) eb = env else { [] };
+    RelayPosted sent = relay_post_kept(at.rl, Post {.to = cr.party, .envelope = eb});
+    if (eb.len() == 0 || !sent.ok) { _ = relay_link_end(sent.rl, []); return Err("cannot reach the relay"); }
+    _ = progress("invite");
     Option(CgCtx) octx = th_ctx(x, q, signers, c.party, tau, sid, m, random_bytes(32));
+    _ = progress("context");
     return match octx {
         None => Err("no session context"),
-        Some(ctx) => run_sign_ctx(dir, c, q, tau, m, relay, sid, dev, cr, start, ctx)
+        Some(ctx) => run_sign_ctx(dir, c, q, tau, m, relay, sent.rl, sid, dev, cr, start, ctx)
     };
 }
 
+// The file whose existence stops this process's signing session (SPEC
+// 10.4.1): DIR/cancel-PID. The app that started the agent knows its PID and
+// makes the file when the person taps Cancel; the agent removes it when
+// the session ends either way. Only this process's session reads it.
+@requires(filesystem)
+pub Str sign_stop_file(Str dir) {
+    List(Str) id = str_split(proc_self_id(), " ");
+    return if (id.len() == 2) { dir + "/cancel-" + id[0] } else { "" };
+}
+
 @requires(filesystem, network, declassify, clock)
-Result(List(Int), Str) run_sign_ctx(Str dir, DeviceConfig c, Quorum q, List(UInt(64)) tau, List(Int) m, Endpoint relay, List(Int) sid, Local dev, Remote cr, Int start, CgCtx ctx) {
+Result(List(Int), Str) run_sign_ctx(Str dir, DeviceConfig c, Quorum q, List(UInt(64)) tau, List(Int) m, Endpoint relay, RelayLink rl, List(Int) sid, Local dev, Remote cr, Int start, CgCtx ctx) {
     ThStep st = th_start(ctx, th_role(ctx, q, c.party, tau));
-    if (th_no_nonce(st.state)) { return Err("signing: " + nonce_one_exhausted()); }
-    return finish_sign(dir, c, q, tau, m, run_session(relay, sid, [Seat {.me = dev, .st = st.state, .round = 1, .out = st.out, .done = false}],
-        [cr], [Cursor {.party = c.party, .next = start}], [], lambda(t, msgs) { sign_adapt(t, msgs) }, 120));
+    _ = progress("round-1");
+    if (th_no_nonce(st.state)) { _ = relay_link_end(rl, []); return Err("signing: " + nonce_one_exhausted()); }
+    return finish_sign(dir, c, q, tau, m, run_session_on(relay, rl, sid, [Seat {.me = dev, .st = st.state, .round = 1, .out = st.out, .done = false}],
+        [cr], [Cursor {.party = c.party, .next = start}], [], lambda(t, msgs) { sign_adapt(t, msgs) }, 120, sign_stop_file(dir)));
 }
 
 @requires(filesystem, network, clock(readonly), declassify)
 Result(List(Int), Str) finish_sign(Str dir, DeviceConfig c, Quorum q, List(UInt(64)) tau, List(Int) m, Run(ThState) r) {
     // The mailbox is read on from where the session stopped, not again from
     // where it started: every round's envelope would be fetched twice.
+    _ = progress("rounds-done");
+    Str stop = sign_stop_file(dir);
+    _ = if (str_len(stop) > 0 && filesystem.exists(stop)) { filesystem.remove(stop) } else { true };
+    // Where the session stopped reading; the next signature reads on from
+    // there to the mailbox's end before it begins (run_sign_core), so a
+    // second pass here, a connection of its own, is not needed.
     Int from = if (r.cursors.len() > 0 && r.cursors[0].next > c.mbox_next) { r.cursors[0].next } else { c.mbox_next };
-    _ = save_config(dir, with_log(c, c.witnesses, c.log_id, mailbox_end(relay_ep(c), c.party, from), c.peers));
+    _ = save_config(dir, with_log(c, c.witnesses, c.log_id, from, c.peers));
     _ = save_aborts(dir, record_run(load_aborts(dir, q), q, r.fail, r.culprits), q);
     if (str_len(r.fail) > 0) { return Err("signing: " + r.fail + if (r.culprits.len() > 0) { f" (blames {r.culprits})" } else { "" }); }
     ThState st = r.seats[0].st;
     List(Int) sig = match st { ThSigned(s) => th_sig_raw(s), _ => [] };
+    _ = progress("saved");
     if (sig.len() != 64 || !ecdsa_verify_digest(P256, credential_pubkey(q.root_pubkey, tau), m, ecdsa_sig_raw(P256, sig))) { return Err("no valid signature"); }
+    _ = progress("signed");
     return Ok(sig);
 }
 

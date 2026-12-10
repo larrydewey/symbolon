@@ -18,6 +18,15 @@ Card fields may also go into a payment processor's frame (Stripe,
 Braintree, Adyen, Square) on another site's checkout. Login fields go only
 to the site they were saved for.
 
+Passkeys: when a site asks for a passkey, the Symbolon window opens
+with the site and the account, takes your PIN, and shows the sign-in's
+progress while your devices and Symbolon Home sign together; Cancel stops
+it everywhere. If Symbolon has no passkey for the site, or you choose
+"Use another passkey or security key", the browser's own dialog runs as
+usual. A small script in each page passes the page's own request on and
+keeps nothing; the extension takes the page's origin from the browser,
+never from the page. See SPEC sections 10.4.1 and 22.5.1.
+
 ## Install (development)
 
 1. Build the agent (`symbolon-resid`: `target/symbolon`) and the app
@@ -43,4 +52,8 @@ stand-in plays the Symbolon window. The tests check that the card goes into
 the processor's frame and the cardholder name onto the page, that the ad
 frame and every password field get nothing, that a login fills only on its
 own site, and that cancel, a login for another site and an answer without
-the token are refused.
+the token are refused. For passkeys it checks, against a virtual authenticator, that a
+sign-in and a new passkey answered by the window reach the page as a
+`PublicKeyCredential` with client data for the page's own origin, that
+cancel is `NotAllowedError`, that a hand-back reaches the browser's own
+authenticator, and that another site's frame never opens the window.

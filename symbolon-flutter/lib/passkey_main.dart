@@ -14,6 +14,7 @@ import 'biometric.dart';
 import 'cli.dart';
 import 'main.dart' show loadSettings;
 import 'settings.dart';
+import 'signing.dart';
 import 'webauthn.dart';
 import 'widgets.dart';
 
@@ -28,11 +29,34 @@ Future<void> runPasskeyScreen() async {
   runApp(PasskeyApp(settings: settings, request: request, channel: _channel));
 }
 
+/// Where the passkey screen's answer goes: Android's Credential Manager
+/// (the activity, over a method channel), or on Linux the extension's
+/// native messaging host (lib/passkey_consent.dart).
+abstract class PasskeyHost {
+  /// The response, as WebAuthn's JSON.
+  Future<void> finish(String json);
+  Future<void> cancel();
+
+  /// Leave the request to the browser's own dialog (another authenticator);
+  /// null where there is none to go back to.
+  Future<void> Function()? get fallback => null;
+}
+
+class ChannelHost extends PasskeyHost {
+  final MethodChannel channel;
+  ChannelHost(this.channel);
+  @override
+  Future<void> finish(String json) => channel.invokeMethod('finish', {'json': json});
+  @override
+  Future<void> cancel() => channel.invokeMethod('cancel');
+}
+
 class PasskeyApp extends StatelessWidget {
   final Settings settings;
   final Map<String, dynamic> request;
-  final MethodChannel channel;
-  const PasskeyApp({super.key, required this.settings, required this.request, required this.channel});
+  final PasskeyHost host;
+  PasskeyApp({super.key, required this.settings, required this.request, MethodChannel? channel, PasskeyHost? host})
+      : host = host ?? ChannelHost(channel!);
 
   @override
   Widget build(BuildContext context) {
@@ -41,7 +65,7 @@ class PasskeyApp extends StatelessWidget {
       theme: Brand.theme(Brightness.light),
       darkTheme: Brand.dark(settings.darkStyle),
       themeMode: Brand.mode(settings.themeMode),
-      home: PasskeyPage(settings: settings, request: request, channel: channel),
+      home: PasskeyPage(settings: settings, request: request, host: host),
     );
   }
 }
@@ -49,8 +73,8 @@ class PasskeyApp extends StatelessWidget {
 class PasskeyPage extends StatefulWidget {
   final Settings settings;
   final Map<String, dynamic> request;
-  final MethodChannel channel;
-  const PasskeyPage({super.key, required this.settings, required this.request, required this.channel});
+  final PasskeyHost host;
+  const PasskeyPage({super.key, required this.settings, required this.request, required this.host});
 
   @override
   State<PasskeyPage> createState() => _PasskeyPageState();
@@ -131,7 +155,7 @@ class _PasskeyPageState extends State<PasskeyPage> {
     return origin;
   }
 
-  Future<void> cancel() => widget.channel.invokeMethod('cancel');
+  Future<void> cancel() => widget.host.cancel();
 
   Future<void> go() async {
     if (pin.text.isEmpty || busy || problem != null) return;
@@ -145,12 +169,22 @@ class _PasskeyPageState extends State<PasskeyPage> {
     // The relying party's challenge asks for the post-quantum proof (SPEC
     // 6.3.8.1); a synced (imported) passkey has none to give.
     final pq = asksPqProof(cdj);
-    final r = create
-        ? await runTask(context, 'Creating a passkey for $rpId', () => cli.waRegister(dir, rpId, p, replaces: replacing?.id ?? '', pqCdh: pq ? cdh : ''),
-            detail: 'Its key is split between this device and the cosigner.', usually: 'a few seconds')
-        : await runTask(context, 'Signing in to $rpId', () => cli.waAssert(dir, rpId, cred!.id, cdh, p, pq: pq && !cred!.synced),
-            detail: cred!.synced ? 'An imported passkey: this device signs alone.' : 'This device and the cosigner sign together.',
-            usually: cred!.synced ? 'a few seconds' : '10-30 seconds');
+    final CliResult r;
+    if (create) {
+      r = await runTask(context, 'Creating a passkey for $rpId', () => cli.waRegister(dir, rpId, p, replaces: replacing?.id ?? '', pqCdh: pq ? cdh : ''),
+          detail: 'Its key is split between this device and the cosigner.', usually: 'a few seconds');
+    } else {
+      // The sign-in's own progress (SPEC 10.4.1): its stages as the agent
+      // reaches them, Cancel, and Retry when it is slow.
+      final (end, res) = await showSigning(context, 'Signing in to $rpId', () => waAssertRun(cli, dir, rpId, cred!.id, cdh, p, pq: pq && !cred!.synced),
+          explain: friendlyError, handBack: (x) => x.problem.toLowerCase().contains('wrong pin'));
+      if (end == SignEnd.cancelled) {
+        pin.clear();
+        if (mounted) setState(() => busy = false);
+        return;
+      }
+      r = res ?? const CliResult(1, '', 'device: the sign-in did not finish');
+    }
     pin.clear();
     if (!mounted) return;
     if (!r.ok) {
@@ -168,13 +202,11 @@ class _PasskeyPageState extends State<PasskeyPage> {
           Credential(c.rpId, id, pub, userName: c.userName, displayName: c.displayName, userHandle: toHex(c.userId)));
       final old = replacing;
       if (old != null) await widget.settings.addCredential(old.replaced(id));
-      await widget.channel.invokeMethod('finish', {
-        'json': registrationResponse(cidHex: id, publicKeyHex: pub, authDataHex: ad, attestationHex: r.field('attestation-object') ?? '', clientDataJSON: cdj),
-      });
+      await widget.host.finish(
+          registrationResponse(cidHex: id, publicKeyHex: pub, authDataHex: ad, attestationHex: r.field('attestation-object') ?? '', clientDataJSON: cdj));
     } else {
-      await widget.channel.invokeMethod('finish', {
-        'json': assertionResponse(cidHex: cred!.id, authDataHex: ad, signatureDerHex: r.field('signature-der') ?? '', userHandleHex: cred!.userHandle, clientDataJSON: cdj),
-      });
+      await widget.host.finish(
+          assertionResponse(cidHex: cred!.id, authDataHex: ad, signatureDerHex: r.field('signature-der') ?? '', userHandleHex: cred!.userHandle, clientDataJSON: cdj));
     }
   }
 
@@ -219,7 +251,7 @@ class _PasskeyPageState extends State<PasskeyPage> {
           if (problem != null) ...[
             Text(problem!, key: const Key('pk-problem'), style: TextStyle(color: Theme.of(context).colorScheme.error)),
             const SizedBox(height: 16),
-            WideButton('Close', onPressed: cancel),
+            WideButton('Close', onPressed: widget.host.fallback ?? cancel),
           ] else ...[
             if (error != null)
               Padding(padding: const EdgeInsets.only(bottom: 12), child: Text(error!, style: TextStyle(color: Theme.of(context).colorScheme.error))),
@@ -233,6 +265,11 @@ class _PasskeyPageState extends State<PasskeyPage> {
             WideButton(create ? 'Create passkey' : 'Sign in', key: const Key('pk-go'), icon: Icons.check, onPressed: busy ? null : go),
             const SizedBox(height: 8),
             TextButton(onPressed: busy ? null : cancel, child: const Text('Cancel')),
+            if (widget.host.fallback != null)
+              TextButton(
+                  key: const Key('pk-other'),
+                  onPressed: busy ? null : widget.host.fallback,
+                  child: const Text('Use another passkey or security key')),
           ],
         ]),
       ),

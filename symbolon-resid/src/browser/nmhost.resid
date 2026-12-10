@@ -431,6 +431,14 @@ List(Int) read_answer(Int fd, List(Int) acc) {
 // shown or did not answer, a Chosen with kind "" if the user cancelled.
 @requires(filesystem, network, clock, process, environment)
 pub Option(Chosen) ask_consent(Str top, Str want, List(FrameAsk) fs) {
+    return ask_window("--fill-consent", "{\"top\":" + json_quote(top) + ",\"want\":" + json_quote(want) + ",\"frames\":[" + frames_json(fs, 0, StrBuf()).finish() + "]");
+}
+
+// Starts the window as `UI FLAG REQUEST` with the request `head` (an open
+// JSON object, its members so far) completed by the port and the token,
+// and returns its answer as ask_consent does.
+@requires(filesystem, network, clock, process, environment)
+Option(Chosen) ask_window(Str flag, Str head) {
     Str ui = environment.get("SYMBOLON_CONSENT");
     // The per-user runtime directory (0700); never a shared /tmp.
     Str rt = environment.get("XDG_RUNTIME_DIR");
@@ -441,10 +449,10 @@ pub Option(Chosen) ask_consent(Str top, Str want, List(FrameAsk) fs) {
     Str base = rt + "/symbolon-fill-" + hex_encode(random_bytes(8));
     Str req = base + ".json";
     Str sh = base + ".sh";
-    _ = filesystem.write_secret(req, json_utf8(consent_request(top, want, fs, resid_tcp_bound_port(lfd), token)));
+    _ = filesystem.write_secret(req, json_utf8(head + ",\"port\":" + f"{resid_tcp_bound_port(lfd)}" + ",\"token\":" + json_quote(token) + "}"));
     // process.run splits on spaces and runs no shell: the window is started
     // by a script, with stdin and stdout off the browser's pipe.
-    _ = filesystem.write_secret(sh, json_utf8("exec '" + ui + "' --fill-consent '" + req + "' </dev/null >/dev/null 2>&1\n"));
+    _ = filesystem.write_secret(sh, json_utf8("exec '" + ui + "' " + flag + " '" + req + "' </dev/null >/dev/null 2>&1\n"));
     Int started = process.run("setsid -f sh " + sh);
     if (started != 0) {
         _ = process.run("rm -f " + req + " " + sh);
@@ -481,7 +489,8 @@ pub Str handle(List(Int) body) {
 
 @requires(filesystem, network, clock, process, environment, declassify)
 Str handle_msg(Jv m) {
-    if (jstr(jget(m, "type")) == "hello") { return "{\"type\":\"hello\",\"version\":1}"; }
+    if (jstr(jget(m, "type")) == "hello") { return "{\"type\":\"hello\",\"version\":2}"; }
+    if (jstr(jget(m, "type")) == "passkey") { return handle_passkey(jint(jget(m, "id")), jstr(jget(m, "op")), jstr(jget(m, "origin")), jstr(jget(m, "request"))); }
     Option(FillAsk) oa = fill_ask_of(m);
     return match oa { None => error_reply(jint(jget(m, "id")), "unknown request"), Some(a) => handle_fill(a) };
 }
@@ -556,4 +565,42 @@ pub Bool caller_ok(List(Str) a) {
 pub Int browser_host(List(Str) caller) {
     if (!caller_ok(caller)) { eprintln("browser host: started by the browser for the Symbolon extension only"); return 2; }
     return host_loop(0);
+}
+
+// ============================================================================
+// Passkeys (SPEC 22.5.1)
+// ============================================================================
+
+// A passkey request from a page's top frame: `op` "get" or "create", the
+// page's origin as the browser reported it, and the request's options in
+// WebAuthn's JSON form. The window (the app run with --passkey-consent)
+// shows the site and the account, takes the PIN, has the agent sign with
+// the cosigner while it shows the signature's progress (SPEC 10.4.1), and
+// answers with the response's JSON; or "fallback" when Symbolon has no
+// passkey for the site or the person chose another authenticator, which
+// leaves the request to the browser. One at a time, with fills (22.7 item 3).
+@requires(filesystem, network, clock, process, environment, declassify)
+pub Str handle_passkey(Int id, Str op, Str origin, Str request) {
+    if (op != "get" && op != "create") { return error_reply(id, "unknown passkey request"); }
+    if (!origin_ok(origin)) { return fallback_reply(id); }
+    if (str_len(request) == 0 || str_len(request) > 262144) { return error_reply(id, "the request is too large"); }
+    Str lock = fill_lock();
+    if (str_len(lock) > 0 && !take_lock(lock)) { return error_reply(id, "another request is waiting for an answer in the Symbolon window"); }
+    Option(Chosen) oc = ask_window("--passkey-consent", "{\"op\":" + json_quote(op) + ",\"origin\":" + json_quote(origin) + ",\"request\":" + json_quote(request));
+    if (str_len(lock) > 0) { _ = process.run("rmdir " + lock); }
+    return match oc { None => error_reply(id, "the Symbolon window did not answer"), Some(c) => passkey_answer(id, c) };
+}
+
+pub Str fallback_reply(Int id) { return "{\"type\":\"fallback\",\"id\":" + f"{id}" + "}"; }
+
+// The window's answer as the extension's reply: "ok passkey" with the
+// response's JSON (field "response"), "ok fallback", or cancel. The
+// response holds nothing secret (an assertion or a new public key).
+@requires(declassify)
+pub Str passkey_answer(Int id, Chosen c) {
+    if (str_len(c.kind) == 0) { return cancel_reply(id); }
+    if (c.kind == "fallback") { return fallback_reply(id); }
+    if (c.kind != "passkey" || c.fields.len() != 1 || c.fields[0].name != "response") { return error_reply(id, "the Symbolon window answered something else"); }
+    List(UInt(8)) b = declassify(secret_join(c.fields[0].value), "a WebAuthn response (public: an assertion or a new public key) for the page that asked (SPEC 22.5.1)");
+    return "{\"type\":\"passkey\",\"id\":" + f"{id}" + ",\"response\":" + json_quote(http_text(ints8(b, 0, ListBuf()), 0, b.len())) + "}";
 }

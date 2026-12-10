@@ -56,6 +56,7 @@ import "hpkeg.resid";
 import "word.resid";
 import "crypto.resid";
 import "clock.resid";
+import "progress.resid";
 
 // `mail`: the cosigner's mail session at the relay (dir/relay.mtoken, read
 // at the start of each turn by cos_mail_ready), "" for none (SPEC 20.2).
@@ -344,8 +345,12 @@ Int serve_turn(Str dir, Str primes_file, Int n) {
 
 @requires(network, filesystem, declassify, clock, process, environment)
 Int serve_once(Cosigner c0, List(List(UInt(64))) primes, List(List(UInt(64))) primes2, Int n) {
-    Cosigner cp = if (n % 25 == 0) { refresh_peers(c0) } else { c0 };
-    Cosigner c = cos_mail_ready(cp);
+    // The quorum is refreshed every 25 turns, after the mail is handled
+    // (below): done first, it held up a sign-in that arrived as a child
+    // started by the log's round trips to the relay and the witnesses (SPEC
+    // 10.4.2). Mail from a party not known yet refreshes it at once, and
+    // each signing request checks the log itself (on_sign).
+    Cosigner c = cos_mail_ready(c0);
     Endpoint relay = mail_of(c);
     List(Remote) known = known_of(c);
     Cursor cur = Cursor {.party = c.cfg.party, .next = c.cfg.mbox_next};
@@ -361,7 +366,8 @@ Int serve_once(Cosigner c0, List(List(UInt(64))) primes, List(List(UInt(64))) pr
     Int next = d.cur.next;
     Cosigner c2 = Cosigner {.dir = c1.dir, .cfg = with_log(c1.cfg, c1.cfg.log_id, next), .root = c1.root, .mail = c1.mail};
     _ = save_cfg(c.dir, c2.cfg);
-    Cosigner hc = handle_all(c2, gs, 0, primes, primes2);
+    Cosigner hc0 = handle_all(c2, gs, 0, primes, primes2);
+    Cosigner hc = if (n % 25 == 0 && !again) { refresh_peers(hc0) } else { hc0 };
     _ = save_cfg(c.dir, hc.cfg);
     // Duress alerts (SPEC 14.4): a window that ran out, the queue, and
     // alerts other people's cosigners left for this person.
@@ -794,13 +800,20 @@ Str local_host(Str dir) { return str_trim(filesystem.read_all(dir + "/local_host
 @requires(network, filesystem, declassify, clock)
 Cosigner on_sign(Cosigner c, List(Int) from, List(Int) via, SignInvite inv, List(Got) early) {
     if (c.cfg.log_id.len() == 0) { return cos_fail(c, "no log yet"); }
-    Result(VerifiedHead, SymbolonError) rv = cos_log(c);
+    _ = progress("cos-invite");
+    Result(LogView, SymbolonError) rv = cos_view(c);
+    _ = progress("cos-log");
+    // A re-share this log decided takes effect before its epoch's share is
+    // looked for, from the log just verified: the periodic refresh comes
+    // after the mail (serve_once), so a request is never answered from a
+    // re-share's outcome the log already passed on.
+    _ = match rv { Err(_) => 0, Ok(v) => promote_reshares(c.dir, v.events, (Int)v.vh.head.quorum.epoch, c.cfg.party) };
     // Every answer goes to the key the request came under: the device's
     // transport key, or its duress profile's (SPEC 14.2).
     Remote back = back_of(c, from, via);
     return match rv {
         Err(_) => refuse_to(c, back, inv.session_id),
-        Ok(vh) => decide(c, back, inv, vh, early)
+        Ok(v) => decide(c, back, inv, v.vh, early)
     };
 }
 
@@ -849,6 +862,7 @@ Cosigner decide(Cosigner c, Remote back, SignInvite inv, VerifiedHead vh, List(G
     CosignRequest req = CosignRequest {.session_id = inv.session_id, .message = inv.message, .epoch = (UInt(32))inv.epoch,
                                        .requester = inv.requester, .kind = (UInt(8))inv.kind, .sig = inv.sig};
     CosignOutcome o = cosign_decide(st, req, policy_now(c, vh));
+    _ = progress("cos-policy");
     return match o {
         Refuse(s, e) => refused_saved_to(c, back, inv.session_id, s),
         Proceed(s) => cosign(c, inv, vh, s, early, back.hpke_pub)
@@ -903,7 +917,7 @@ Cosigner run_cosign(Cosigner c, SignInvite inv, Quorum q, CgCtx ctx, List(Got) e
     List(Remote) rs = keyed(quorum_remotes(q, inv.signers, c.cfg.party, 0, []), inv.requester, via, 0, []);
     Local me = Local {.party = c.cfg.party, .cg = ctx.self, .hpke_sk = cos_hpke(c.root).sk, .pq = cos_pq(c.root), .log_id = c.cfg.log_id};
     Seat(ThState) seat = Seat {.me = me, .st = st.state, .round = 1, .out = st.out, .done = false};
-    Run(ThState) r = run_session(mail_of(c), inv.session_id, [seat], rs, [Cursor {.party = c.cfg.party, .next = c.cfg.mbox_next}], early,
+    Run(ThState) r = run_session_quick(mail_of(c), inv.session_id, [seat], rs, [Cursor {.party = c.cfg.party, .next = c.cfg.mbox_next}], early,
         lambda(t, msgs) { sign_adapt(t, msgs) }, 120);
     // An "abort" verdict answered with openings is an abort here too, one
     // that names no one: the cosigner cannot check the S points itself.

@@ -1,0 +1,15 @@
+// Progress of a signature as it happens (SPEC 10.4.1): one line on
+// standard error per stage, `progress STAGE MS`, MS the monotonic clock in
+// milliseconds. The app shows the stage it last read (its words, not
+// these) and nothing else, so what it shows follows the work and never a
+// timer; a timing run reads the same lines to say where the time went.
+// The stages and their order are the same under either PIN: a duress
+// signature (SPEC 14.2) passes the same stages as a real one.
+
+import "clock.resid";
+
+@requires(clock(readonly))
+pub Int progress(Str stage) {
+    eprintln("progress " + stage + " " + f"{clock_monotonic_ns() / 1000000}");
+    return 0;
+}

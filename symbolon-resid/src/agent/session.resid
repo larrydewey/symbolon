@@ -17,6 +17,7 @@ import "../core/log.resid";
 import "clock.resid";
 import "crypto.resid";
 import "pqkeys.resid";
+import "progress.resid";
 
 // A party this process speaks for: its id, CGGMP id and HPKE secret key.
 // pq and log_id: its suite-2 keys and the log, for suite-2 envelopes (SPEC 6.3.4).
@@ -285,14 +286,69 @@ Bool all_done(List(Seat(T)) ss, Int i) {
 // often arrives with the first round's batches).
 // `step` advances one seat on one round's inbox. Waits at most `wait_s`
 // seconds for any one round.
-@requires(network, declassify, clock)
+@requires(network, declassify, clock, filesystem)
 pub Run(T) run_session(Endpoint relay, List(Int) sid, List(Seat(T)) seats, List(Remote) remotes, List(Cursor) cursors, List(Got) early,
                        Result(Stepped(T), CgFail) closure(T, List(ThMsg)) step, Int wait_s) {
+    return run_session_mode(relay, sid, seats, remotes, cursors, early, step, wait_s, "", 0);
+}
+
+// As run_session, and the person can stop it (SPEC 10.4.1): once the file
+// `stop` exists, every remote party is told the session is over (WRefused,
+// which ends its side of the session at once, as a refusal ends ours) and
+// the session ends "cancelled". Nothing is kept: the presignature lives in
+// memory only and is never answered for again. With `stop` set, the wait
+// for mail returns at least once a second, so a stop is seen within about
+// two. A refusal already among `early` (a party that stopped before this
+// side began) ends the session before it starts.
+@requires(network, declassify, clock, filesystem)
+pub Run(T) run_session_stop(Endpoint relay, List(Int) sid, List(Seat(T)) seats, List(Remote) remotes, List(Cursor) cursors, List(Got) early,
+                            Result(Stepped(T), CgFail) closure(T, List(ThMsg)) step, Int wait_s, Str stop) {
+    return run_session_on(relay, relay_link(relay), sid, seats, remotes, cursors, early, step, wait_s, stop);
+}
+
+// As run_session_stop, on a connection the caller opened (and used for the
+// invitation): mode 2.
+@requires(network, declassify, clock, filesystem)
+pub Run(T) run_session_on(Endpoint relay, RelayLink rl, List(Int) sid, List(Seat(T)) seats, List(Remote) remotes, List(Cursor) cursors, List(Got) early,
+                          Result(Stepped(T), CgFail) closure(T, List(ThMsg)) step, Int wait_s, Str stop) {
+    return run_session_link(relay, rl, sid, seats, remotes, cursors, early, step, wait_s, stop, 2);
+}
+
+// A signing session at the cosigner: reads every poll_ms() (SPEC 10.4.2),
+// each wait on a connection of its own as before (its loop frees each
+// wait's garbage; a cosigner child runs for a minute).
+@requires(network, declassify, clock, filesystem)
+pub Run(T) run_session_quick(Endpoint relay, List(Int) sid, List(Seat(T)) seats, List(Remote) remotes, List(Cursor) cursors, List(Got) early,
+                             Result(Stepped(T), CgFail) closure(T, List(ThMsg)) step, Int wait_s) {
+    return run_session_mode(relay, sid, seats, remotes, cursors, early, step, wait_s, "", 1);
+}
+
+// `mode` 0: waits as relay_wait does (every 100 ms, a connection per
+// wait); 1: every poll_ms(); 2: every poll_ms() on one connection kept for
+// the session (a device's signature: short, and its process exits).
+@requires(network, declassify, clock, filesystem)
+Run(T) run_session_mode(Endpoint relay, List(Int) sid, List(Seat(T)) seats, List(Remote) remotes, List(Cursor) cursors, List(Got) early,
+                        Result(Stepped(T), CgFail) closure(T, List(ThMsg)) step, Int wait_s, Str stop, Int mode) {
+    return run_session_link(relay, relay_link(relay), sid, seats, remotes, cursors, early, step, wait_s, stop, mode);
+}
+
+@requires(network, declassify, clock, filesystem)
+Run(T) run_session_link(Endpoint relay, RelayLink rl, List(Int) sid, List(Seat(T)) seats, List(Remote) remotes, List(Cursor) cursors, List(Got) early,
+                        Result(Stepped(T), CgFail) closure(T, List(ThMsg)) step, Int wait_s, Str stop, Int mode) {
     List(Local) ls = locals_of(seats, 0, []);
+    if (refused_in(early, sid, 0)) { _ = relay_link_end(rl, []); return Run {.seats = seats, .fail = "the cosigner is unreachable", .culprits = [], .cursors = cursors}; }
     Option(Got) old = old_batch(early, sid, 0);
-    if (match old { Some(_) => true, None => false }) { return refuse_old(relay, sid, seats, ls, remotes, old, cursors); }
+    if (match old { Some(_) => true, None => false }) { _ = relay_link_end(rl, []); return refuse_old(relay, sid, seats, ls, remotes, old, cursors); }
     Outs o = outs_all(sid, seats, remotes, ls, 0, no_outs());
-    return rs_loop(relay, sid, seats, remotes, ls, cursors, batches_of(early, sid, 0, []).concat(o.local), o.posts, step, wait_s, clock_now_seconds());
+    return rs_loop(relay, rl, mode, sid, seats, remotes, ls, cursors, batches_of(early, sid, 0, []).concat(o.local), o.posts, step, wait_s, clock_now_seconds(), stop);
+}
+
+// Tells every remote party that session `sid` is over.
+@requires(network, declassify, clock(readonly))
+Bool tell_stopped(Endpoint relay, List(Int) sid, Local me, List(Remote) remotes, Int i) {
+    if (i >= remotes.len()) { return true; }
+    Bool ok = send_to(relay, me, remotes[i], WRefused(sid));
+    return tell_stopped(relay, sid, me, remotes, i + 1) && ok;
 }
 
 // What local seats said in a round: envelopes for the parties behind the
@@ -351,35 +407,59 @@ Bool refused_in(List(Got) gs, List(Int) sid, Int i) {
 // they say is kept in `posts` until they can go no further, and then goes
 // out at the start of the wait for the next mail, on the connection that
 // waits.
-@requires(network, declassify, clock)
-Run(T) rs_loop(Endpoint relay, List(Int) sid, List(Seat(T)) seats, List(Remote) remotes, List(Local) ls, List(Cursor) cs, List(Batch) buf, List(Post) posts,
-               Result(Stepped(T), CgFail) closure(T, List(ThMsg)) step, Int wait_s, Int since) {
-    if (all_done(seats, 0)) { return rs_end(relay, posts, Run {.seats = seats, .fail = "", .culprits = [], .cursors = cs}); }
+@requires(network, declassify, clock, filesystem)
+Run(T) rs_loop(Endpoint relay, RelayLink rl, Int mode, List(Int) sid, List(Seat(T)) seats, List(Remote) remotes, List(Local) ls, List(Cursor) cs, List(Batch) buf, List(Post) posts,
+               Result(Stepped(T), CgFail) closure(T, List(ThMsg)) step, Int wait_s, Int since, Str stop) {
+    if (all_done(seats, 0)) { return rs_end_kept(rl, posts, Run {.seats = seats, .fail = "", .culprits = [], .cursors = cs}); }
     List(List(Int)) everyone = parties_of(remotes, ls, 0, []);
     Adv(T) a = advance_seats(seats, buf, everyone, cgs_of(remotes, ls, 0, ListBuf()), step, 0, [], false);
-    if (str_len(a.fail) > 0) { return rs_end(relay, posts, Run {.seats = a.seats, .fail = a.fail, .culprits = a.culprits, .cursors = cs}); }
+    if (str_len(a.fail) > 0) { return rs_end_kept(rl, posts, Run {.seats = a.seats, .fail = a.fail, .culprits = a.culprits, .cursors = cs}); }
     if (a.moved) {
+        // The progress lines (SPEC 10.4.1) of a device's signature only:
+        // the cosigner's log is not the place for a line per round.
+        _ = mode == 2 && progress(f"round-{a.seats[0].round}") == 0;
         Outs o = outs_moved(sid, seats, a.seats, remotes, ls, 0, no_outs());
-        return rs_loop(relay, sid, a.seats, remotes, ls, cs, buf.concat(o.local), posts.concat(o.posts), step, wait_s, clock_now_seconds());
+        return rs_loop(relay, rl, mode, sid, a.seats, remotes, ls, cs, buf.concat(o.local), posts.concat(o.posts), step, wait_s, clock_now_seconds(), stop);
     }
-    if (clock_now_seconds() - since > wait_s) { return rs_end(relay, posts, Run {.seats = seats, .fail = "timed out waiting for a round", .culprits = [], .cursors = cs}); }
+    if (clock_now_seconds() - since > wait_s) { return rs_end_kept(rl, posts, Run {.seats = seats, .fail = "timed out waiting for a round", .culprits = [], .cursors = cs}); }
     // Nothing to do until a mailbox grows. relay_wait waits in a loop that
     // carries only plain values, so each burst's garbage (its connection,
     // its replies) is freed; this loop's own state is not, and polling
     // here every 100 ms once kept a gigabyte alive over a key generation's
-    // minutes of waiting.
-    Fetched f = relay_wait(relay, posts, flat_parties(cs, 0, ListBuf()), nexts_of(cs, 0, ListBuf()), since + wait_s);
+    // minutes of waiting. Only a device's signature (mode 2: seconds, in a
+    // process that then exits) keeps its connection across waits here.
+    if (str_len(stop) > 0 && filesystem.exists(stop)) {
+        // What this side would have sent goes out first, so no party waits
+        // on a round it was promised, then the end.
+        _ = rs_end_kept(rl, posts, Run {.seats = seats, .fail = "", .culprits = [], .cursors = cs});
+        _ = tell_stopped(relay, sid, ls[0], remotes, 0);
+        _ = progress("cancelled");
+        return Run {.seats = seats, .fail = "cancelled", .culprits = [], .cursors = cs};
+    }
+    _ = mode == 2 && progress("wait") == 0;
+    // On the session's one connection (SPEC 10.4.2); back here at least once
+    // a second, which is also when a stop is seen.
+    RelayWaited wd = if (mode == 2) { relay_wait_kept(rl, posts, flat_parties(cs, 0, ListBuf()), nexts_of(cs, 0, ListBuf()), since + wait_s) }
+                else { RelayWaited {.f = session_wait(relay, posts, flat_parties(cs, 0, ListBuf()), nexts_of(cs, 0, ListBuf()), since + wait_s, mode), .rl = rl} };
+    Fetched f = wd.f;
+    _ = mode == 2 && progress("mail") == 0;
     List(Got) gs = opened(seats, remotes, f, 0, ListBuf());
     List(Cursor) cs2 = cursors_at(cs, f.nexts, 0, ListBuf());
     // A party that refuses the session (the cosigner's policy; during
     // duress, SPEC 14.3) ends it, with the face of an outage.
-    if (refused_in(gs, sid, 0)) { return Run {.seats = seats, .fail = "the cosigner is unreachable", .culprits = [], .cursors = cs2}; }
+    if (refused_in(gs, sid, 0)) { _ = relay_link_end(wd.rl, []); return Run {.seats = seats, .fail = "the cosigner is unreachable", .culprits = [], .cursors = cs2}; }
     // A batch from a build before the Paillier nonce fix ends the session
     // before anything is built on it (SPEC 6.2.1).
     Option(Got) old = old_batch(gs, sid, 0);
-    if (match old { Some(_) => true, None => false }) { return rs_end(relay, posts, refuse_old(relay, sid, seats, ls, remotes, old, cs2)); }
+    if (match old { Some(_) => true, None => false }) { _ = relay_link_end(wd.rl, []); return refuse_old(relay, sid, seats, ls, remotes, old, cs2); }
     List(Post) none = [];
-    return rs_loop(relay, sid, seats, remotes, ls, cs2, buf.concat(batches_of(gs, sid, 0, [])), none, step, wait_s, since);
+    return rs_loop(relay, wd.rl, mode, sid, seats, remotes, ls, cs2, buf.concat(batches_of(gs, sid, 0, [])), none, step, wait_s, since, stop);
+}
+
+// One wait for mail in a session of `mode` 0 or 1 (run_session_mode).
+@requires(network, declassify, clock)
+Fetched session_wait(Endpoint relay, List(Post) posts, List(Int) parties, List(Int) nexts, Int until, Int mode) {
+    return if (mode == 1) { relay_burst_poll(relay, posts, parties, nexts, until, poll_ms()) } else { relay_wait(relay, posts, parties, nexts, until) };
 }
 
 // The first batch of session `sid` in `gs` whose sender's build is below
@@ -422,6 +502,12 @@ Option(Local) local_by_party(List(Local) ls, List(Int) p, Int i) {
 
 // A session's end: what the seats said last still goes out.
 @requires(network, declassify, clock(readonly))
+Run(T) rs_end_kept(RelayLink rl, List(Post) posts, Run(T) r) {
+    _ = relay_link_end(rl, posts);
+    return r;
+}
+
+@requires(network, clock(readonly), declassify)
 Run(T) rs_end(Endpoint relay, List(Post) posts, Run(T) r) {
     if (posts.len() > 0) { _ = relay_read(relay, posts, [], []); }
     return r;

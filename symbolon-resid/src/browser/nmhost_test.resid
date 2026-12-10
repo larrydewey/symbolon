@@ -247,3 +247,28 @@ test "connections that fail at once do not end the wait for the window (K-8)" {
     _ = close_all(junk.concat(win).concat(late), 0);
     _ = resid_tcp_close(lfd);
 }
+
+@requires(declassify)
+test "a passkey answer: the response's JSON for the page, fallback, cancel, or nothing else (SPEC 22.5.1)" {
+    Str t = "00ff";
+    Str json = "{\"id\":\"abc\",\"response\":{\"signature\":\"MEU\"}}";
+    Chosen ok = chosen_of(utf8(t + "\nok passkey\nresponse " + hex_encode(utf8(json)) + "\nend\n"), t) else { Chosen {.kind = "none", .fields = []} };
+    expect(passkey_answer(7, ok)).toEqual("{\"type\":\"passkey\",\"id\":7,\"response\":" + json_quote(json) + "}");
+    Chosen fb = chosen_of(utf8(t + "\nok fallback\nend\n"), t) else { Chosen {.kind = "none", .fields = []} };
+    expect(passkey_answer(7, fb)).toEqual("{\"type\":\"fallback\",\"id\":7}");
+    Chosen cn = chosen_of(utf8(t + "\ncancel\n"), t) else { Chosen {.kind = "none", .fields = []} };
+    expect(passkey_answer(7, cn)).toEqual("{\"type\":\"cancel\",\"id\":7}");
+    // A fill's answer, or a passkey answer with other fields, is no passkey.
+    Chosen card = chosen_of(utf8(t + "\nok card\nnumber 3431\nend\n"), t) else { Chosen {.kind = "none", .fields = []} };
+    expect(str_contains(passkey_answer(7, card), "\"type\":\"error\"")).toBeTrue();
+    Chosen two = chosen_of(utf8(t + "\nok passkey\nresponse 7b7d\nnumber 3431\nend\n"), t) else { Chosen {.kind = "none", .fields = []} };
+    expect(str_contains(passkey_answer(7, two), "\"type\":\"error\"")).toBeTrue();
+}
+
+@requires(process, environment, network, filesystem, clock, declassify)
+test "a passkey request from a page that may not have one is left to the browser, before any window" {
+    expect(handle_passkey(3, "get", "http://bank.example", "{}")).toEqual("{\"type\":\"fallback\",\"id\":3}");
+    expect(handle_passkey(3, "get", "", "{}")).toEqual("{\"type\":\"fallback\",\"id\":3}");
+    expect(str_contains(handle_passkey(3, "delete", "https://bank.example", "{}"), "unknown passkey request")).toBeTrue();
+    expect(str_contains(handle_passkey(3, "get", "https://bank.example", ""), "too large")).toBeTrue();
+}

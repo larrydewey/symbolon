@@ -75,10 +75,31 @@ check "$R" "d['frames']['js.stripe.com']['num'] == '' and 'did not answer' in d[
 R=$(fill squat https://shop.example/checkout)
 check "$R" "d['frames']['js.stripe.com']['num'] == '4111111111111111'" "a connection without the token does not block the window"
 
+# Passkeys (SPEC 22.5.1). ANSWER is what the passkey window does.
+passkey() {
+    STUB_ANSWER="$1" STUB_LOG="$W/passkey.log" NODE_PATH="$PW" XDG_RUNTIME_DIR="$W" \
+        timeout 120 node tests/browser/passkey.cjs "$W/profile" "$EXT" "$PORT" "$2" "$3" ${4:-} 2> "$W/node.log"
+}
+ZID=$(python3 -c 'import base64; print(base64.urlsafe_b64encode(b"\x5a" * 16).rstrip(b"=").decode())')
+R=$(passkey pk-ok https://shop.example/passkey get)
+check "$R" "d['ok'] and d['isCredential'] and d['assertion'] and d['id'] == '$ZID' and d['signature'] == '30020101' and d['authData'] == 37" "a passkey sign-in answered by the Symbolon window"
+check "$R" "d['clientData'] == {'type': 'webauthn.get', 'challenge': 'AQIDBAUGBwg', 'origin': 'https://shop.example', 'crossOrigin': False}" "the page got client data for its own origin and challenge"
+check "$(tail -1 "$W/passkey.log")" "d['window'] == '--passkey-consent' and d['op'] == 'get' and d['origin'] == 'https://shop.example' and json.loads(d['request'])['rpId'] == 'shop.example'" "the window was given the browser's origin and the page's request"
+R=$(passkey pk-ok https://shop.example/passkey create)
+check "$R" "d['ok'] and d['isCredential'] and not d['assertion'] and d['id'] == '$ZID' and d['clientData']['type'] == 'webauthn.create'" "a passkey created in the Symbolon window"
+R=$(passkey cancel https://shop.example/passkey get)
+check "$R" "not d['ok'] and d['name'] == 'NotAllowedError'" "cancel in the window is NotAllowedError in the page"
+R=$(passkey fallback https://shop.example/passkey create)
+check "$R" "d['ok'] and d['id'] != '$ZID'" "a request handed back goes to the browser's own authenticator"
+N=$(wc -l < "$W/passkey.log")
+R=$(passkey pk-ok https://shop.example/passkey-framed get ads.example)
+check "$R" "d.get('id') != '$ZID'" "another site's frame gets no Symbolon passkey"
+[ "$(wc -l < "$W/passkey.log")" = "$N" ] || fail "the window was opened for another site's frame"
+
 # Run directly, not by the browser for the extension: refused before reading anything.
 printf '\x10\x00\x00\x00{"type":"hello"}' | timeout 10 "$BIN" browser host > "$W/direct.out" 2>&1
 [ $? -eq 2 ] && grep -q "Symbolon extension only" "$W/direct.out" || fail "a direct run of the host was not refused"
-printf '\x10\x00\x00\x00{"type":"hello"}' | timeout 10 "$BIN" browser host chrome-extension://kkhginlcfndkhicoihlaccmmahljipjp/ | tail -c +5 | grep -q '"version":1' || fail "hello"
+printf '\x10\x00\x00\x00{"type":"hello"}' | timeout 10 "$BIN" browser host chrome-extension://kkhginlcfndkhicoihlaccmmahljipjp/ | tail -c +5 | grep -q '"version":2' || fail "hello"
 # No per-user runtime directory: no request file in a shared place, no window.
 M='{"type":"fill","id":1,"top":"https://shop.example","frames":[{"frame":0,"origin":"https://shop.example","fields":["username"]}]}'
 python3 -I -c "import struct,sys; m=sys.argv[1].encode(); sys.stdout.buffer.write(struct.pack('<I',len(m))+m)" "$M" \

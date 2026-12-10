@@ -22,9 +22,12 @@ import 'package:symbolon_ui/brand.dart';
 import 'package:symbolon_ui/hardware.dart';
 import 'package:symbolon_ui/links.dart';
 import 'package:symbolon_ui/passkey_main.dart';
+import 'package:symbolon_ui/passkey_consent.dart';
 import 'package:symbolon_ui/recovery_sheet.dart';
 import 'package:symbolon_ui/ssh_consent.dart';
 import 'package:symbolon_ui/settings.dart';
+import 'package:symbolon_ui/cli.dart';
+import 'package:symbolon_ui/signing.dart';
 
 import '../fake_agent.dart';
 
@@ -345,6 +348,58 @@ void main() {
       caller: (exe: '/usr/bin/ssh', cmdline: 'ssh git@github.com'),
       done: () {}));
 
+  // A sign-in's progress (SPEC 10.4.1): the stages as the agent reports
+  // them, the slow notice with Retry, Cancel, and the failure after the
+  // time limit. The same sheet serves Android, Linux and the browser.
+  scenario('signin', (u) async {
+    final d = u.agent.dir.path;
+    Directory('$d/dev').createSync(recursive: true);
+    File('$d/hold-checking').writeAsStringSync('');
+    await u.key('sign-demo');
+    await u.settle(10);
+    await u.snap('checking');
+    File('$d/hold-signing').writeAsStringSync('');
+    File('$d/hold-checking').deleteSync();
+    await u.settle(10);
+    await u.snap('signing');
+    await u.settle(40);
+    await u.snap('slow');
+    await u.key('sign-cancel');
+    await u.t.pump(const Duration(milliseconds: 50));
+    await u.snap('cancelling');
+    await u.settle(40);
+    File('$d/hold-signing').deleteSync();
+  }, size: const Size(420, 760), root: (s) => _SignDemo(settings: s, timing: const SignTiming(slow: Duration(seconds: 2), giveUp: Duration(minutes: 5))));
+
+  scenario('signin-failed', (u) async {
+    final d = u.agent.dir.path;
+    Directory('$d/dev').createSync(recursive: true);
+    File('$d/hold-signing').writeAsStringSync('');
+    await u.key('sign-demo');
+    await u.settle(120);
+    await u.snap('failed');
+    File('$d/hold-signing').deleteSync();
+  }, size: const Size(420, 760), root: (s) => _SignDemo(settings: s, timing: const SignTiming(slow: Duration(seconds: 1), giveUp: Duration(seconds: 3))));
+
+  // The Linux browser's passkey window (SPEC 22.5.1), as the extension
+  // opens it: creating one, and choosing among two for a sign-in.
+  scenario('browser-passkey', (u) async {
+    await u.snap('create');
+  }, size: const Size(460, 700), root: (s) => PasskeyConsentApp(
+      settings: s,
+      ask: PasskeyAsk.parse('{"op":"create","origin":"https://login.example.com","port":1,"token":"t","request":"{\\"rp\\":{\\"id\\":\\"example.com\\",\\"name\\":\\"Example\\"},\\"user\\":{\\"id\\":\\"Bwc\\",\\"name\\":\\"alice\\",\\"displayName\\":\\"Alice\\"},\\"challenge\\":\\"AAAA\\",\\"pubKeyCredParams\\":[{\\"type\\":\\"public-key\\",\\"alg\\":-7}]}"}')!,
+      host: _Host()));
+
+  scenario('browser-passkey-choose', (u) async {
+    await u.snap('choose');
+  }, size: const Size(460, 700), settings: (a) => Settings(File('${a.dir.path}/settings.json'), binary: a.path, deviceDir: '${a.dir.path}/dev', tutorialSeen: true, credentials: const [
+        Credential('example.com', 'aa01', '04', userName: 'alice', displayName: 'Alice'),
+        Credential('example.com', 'aa02', '04', userName: 'alice.work', displayName: 'Alice (work)'),
+      ])..siteIcons = false, root: (s) => PasskeyConsentApp(
+      settings: s,
+      ask: PasskeyAsk.parse('{"op":"get","origin":"https://login.example.com","port":1,"token":"t","request":"{\\"rpId\\":\\"example.com\\",\\"challenge\\":\\"AAAA\\"}"}')!,
+      host: _Host()));
+
   scenario('passkey', (u) async {
     await u.snap('create');
   }, size: const Size(420, 760), root: (s) => PasskeyApp(settings: s, channel: const MethodChannel('symbolon/passkey'), request: {
@@ -356,4 +411,45 @@ void main() {
         'clientDataJSON': null,
         'requestJson': '{"rp":{"id":"example.com"},"user":{"id":"Bwc","name":"alice","displayName":"Alice"},"challenge":"AAAA","pubKeyCredParams":[{"type":"public-key","alg":-7}]}',
       }));
+}
+
+/// A screen that starts a passkey sign-in the way the passkey screen does,
+/// for the tour.
+class _SignDemo extends StatelessWidget {
+  final Settings settings;
+  final SignTiming timing;
+  const _SignDemo({required this.settings, required this.timing});
+
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: Brand.theme(Brightness.light),
+        darkTheme: Brand.theme(Brightness.dark),
+        home: Builder(
+          builder: (context) => Scaffold(
+            appBar: AppBar(title: const Text('Sign in with a passkey')),
+            body: Center(
+              child: FilledButton(
+                key: const Key('sign-demo'),
+                onPressed: () => showSigning(
+                    context,
+                    'Signing in to login.example.com',
+                    () => waAssertRun(SymbolonCli(settings.binary), settings.deviceDir, 'login.example.com', 'aa', '00' * 32, '2468'),
+                    explain: (r) => r.problem,
+                    timing: timing),
+                child: const Text('Sign in'),
+              ),
+            ),
+          ),
+        ),
+      );
+}
+
+class _Host extends PasskeyHost {
+  @override
+  Future<void> finish(String json) async {}
+  @override
+  Future<void> cancel() async {}
+  @override
+  Future<void> Function()? get fallback => () async {};
 }

@@ -18,6 +18,7 @@ import "cose.resid";
 import "synced.resid";
 import "duresscli.resid";
 import "pqpasskey.resid";
+import "progress.resid";
 
 // Symbolon's AAGUID (random, fixed).
 pub List(Int) symbolon_aaguid() { return cose_hex_decode("5e7b0c1f4a2d4c8e9b316a0d2f87c4e1"); }
@@ -136,6 +137,7 @@ Int wa_print_attestation(Str rp, Bool uv, List(Int) cid, List(Int) pub65, List(P
 // is not offered under the duress PIN.
 @requires(filesystem, network, device, declassify, clock, provision, environment)
 pub Int device_wa_assert(Str dir, Str rp, Str cid_hex, Str cdh_hex, Bool uv, Bool pq) {
+    _ = progress("start");
     List(Int) cdh = cose_hex_decode(cdh_hex);
     if (cdh.len() != 32) { return dfail("the client data hash is 32 bytes"); }
     Option(DeviceConfig) oc = load_config(dir);
@@ -147,7 +149,9 @@ pub Int device_wa_assert(Str dir, Str rp, Str cid_hex, Str cdh_hex, Bool uv, Boo
 
 @requires(filesystem, network, device, declassify, clock, provision, environment)
 Int wa_assert_with(Str dir, DeviceConfig c, Str rp, List(Int) cid, List(Int) cdh, Bool uv, Bool pq, Str pin) {
+    _ = progress("pin");
     Unlocked u = unlock_dir(dir, c, pin);
+    _ = progress("unlocked");
     Bool threshold = u.kind != 1 || match credential_nonce(u.real.cc, rp, cid) { Some(_) => true, None => false };
     if (!threshold) { return synced_assert(dir, c, u, rp, cid, cdh, wa_flags(uv, false)); }
     List(Int) ad0 = wa_auth_data(rp, wa_flags(uv, false), []);

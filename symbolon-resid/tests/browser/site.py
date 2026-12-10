@@ -31,6 +31,12 @@ PAGES = {
 <input id=pw type=password>""",
     ("ads.example", "/frame"): """<!doctype html><title>ad</title>
 <input id=num name=cardnumber><input id=pw type=password>""",
+    # Passkeys (SPEC 22.5.1): a sign-in page, and the same page with another
+    # site's frame that asks for a passkey too.
+    ("shop.example", "/passkey"): """<!doctype html><title>passkey</title><button>Sign in with a passkey</button>""",
+    ("shop.example", "/passkey-framed"): """<!doctype html><title>passkey</title>
+<iframe id=ad src="https://ads.example/passkey" width=400 height=200 allow="publickey-credentials-get *"></iframe>""",
+    ("ads.example", "/passkey"): """<!doctype html><title>ad</title>""",
 }
 
 class H(http.server.BaseHTTPRequestHandler):

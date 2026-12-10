@@ -572,13 +572,15 @@ pub AbortBook after_reshare(AbortBook book, Quorum q) {
 // What a session's end does to the book: a success resets the count of
 // unidentified aborts; a session that failed a protocol check is an abort
 // (identified when it names a party); a session that only timed out or was
-// refused is no abort, since no check failed.
+// refused is no abort, since no check failed. A session the person
+// cancelled (SPEC 10.4.1) is none either: it is a timeout the person chose,
+// and its end tells the other party at once.
 // A party refused for an old build (a ciphertext with the nonce 1, or a
 // protocol version below session_proto_min, SPEC 6.2.1) is no abort either:
 // no protocol check failed against an honest party of the current build.
 pub AbortBook record_run(AbortBook book, Quorum q, Str fail, List(Int) culprits) {
     if (str_len(fail) == 0) { return record_success(book); }
-    if (fail == "timed out waiting for a round" || fail == "the cosigner is unreachable") { return book; }
+    if (fail == "timed out waiting for a round" || fail == "the cosigner is unreachable" || fail == "cancelled") { return book; }
     if (str_starts_with(fail, nonce_one_prefix()) || str_starts_with(fail, old_build_prefix())) { return book; }
     return record_abort(book, q, cg_fail(fail, culprits));
 }

@@ -120,6 +120,16 @@ case "$1 $2" in
         echo "retired $(printf example.com | od -An -tx1 | tr -d ' \n')"
         echo "note 00" ;;
       assert)
+        # The progress lines of a signature (SPEC 10.4.1). "$D/hold-checking"
+        # or "$D/hold-signing" holds it at that stage while the file is there;
+        # DIR/cancel-PID ends it as the agent does.
+        pg() { echo "progress $1 0" >&2; }
+        held() { while [ -f "$D/$1" ]; do [ -e "$5/cancel-$$" ] && { rm -f "$5/cancel-$$"; pg cancelled; echo "device: signing: cancelled" >&2; exit 1; }; sleep 0.05; done; }
+        for s in start pin unlocked settled share log request relay-session mailbox invite; do pg $s; done
+        held hold-checking "$@"
+        for s in context round-1 round-2; do pg $s; done
+        held hold-signing "$@"
+        for s in round-3 rounds-done saved signed; do pg $s; done
         echo "authenticator-data 0304"
         echo "signature-der 3006020101020101"
         echo "aaaa" ;;

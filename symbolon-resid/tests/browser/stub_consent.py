@@ -4,13 +4,41 @@
 # the item named by STUB_ANSWER (card, login, other-login, otp, create,
 # cancel, wrong-token, silent, slow: a login after STUB_DELAY seconds) over
 # the host's loopback connection.
-import json, os, socket, sys, time
+import base64, json, os, socket, sys, time
 
-assert sys.argv[1] == "--fill-consent"
+assert sys.argv[1] in ("--fill-consent", "--passkey-consent")
 req = json.load(open(sys.argv[2]))
 with open(os.environ["STUB_LOG"], "a") as f:
-    f.write(json.dumps(req) + "\n")
+    f.write(json.dumps(dict(req, window=sys.argv[1])) + "\n")
 mode = os.environ.get("STUB_ANSWER", "card")
+
+def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+def answer(body):
+    s = socket.create_connection(("127.0.0.1", req["port"]))
+    s.sendall((req["token"] + "\n" + body).encode())
+    s.close()
+
+# The passkey window (SPEC 22.5.1): pk-ok answers with a response built as
+# the app builds one (client data from the origin the host passed, the
+# page's challenge), fallback hands the request back, cancel refuses.
+if sys.argv[1] == "--passkey-consent":
+    pk = json.loads(req["request"])
+    cd = json.dumps({"type": "webauthn." + req["op"], "challenge": pk["challenge"], "origin": req["origin"], "crossOrigin": False}).encode()
+    cid = b"\x5a" * 16
+    if req["op"] == "get":
+        resp = {"authenticatorData": b64u(b"\x01" * 37), "signature": b64u(b"\x30\x02\x01\x01"), "userHandle": None}
+    else:
+        resp = {"attestationObject": b64u(b"\xa0"), "authenticatorData": b64u(b"\x02" * 37), "publicKey": b64u(b"\x04" * 65)}
+    resp["clientDataJSON"] = b64u(cd)
+    full = {"id": b64u(cid), "rawId": b64u(cid), "type": "public-key", "response": resp, "clientExtensionResults": {}}
+    if mode == "pk-ok":
+        answer("ok passkey\nresponse " + json.dumps(full).encode().hex() + "\nend\n")
+    elif mode == "fallback":
+        answer("ok fallback\nend\n")
+    else:
+        answer("cancel\n")
+    sys.exit(0)
 if mode == "slow":
     time.sleep(float(os.environ.get("STUB_DELAY", "4")))
     mode = "login"

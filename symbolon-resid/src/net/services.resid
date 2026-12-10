@@ -345,6 +345,16 @@ pub Bool ipv4_private(Int a, Int b, Int c, Int d) {
 
 Bool bytes_zero(List(Int) a, Int i, Int end) { return i >= end || (a[i] == 0 && bytes_zero(a, i + 1, end)); }
 
+// One request on a connection of its own, read as a session's requests
+// are (link_exchange): a 204 is a 204 from any relay.
+@requires(network, clock(readonly), declassify)
+pub HttpOut http_call_once(Endpoint e, Str method, Str path, List(Int) body) {
+    if (str_len(e.ca) == 0) { return http_call_ep(e, method, path, body); }
+    LinkOut r = link_try(link_dial(e), method, path, body);
+    _ = link_close(r.l);
+    return HttpOut {.status = r.status, .body = r.body};
+}
+
 // One request to `e`: HTTPS under e.ca when it is set, else plain HTTP.
 @requires(network, clock(readonly), declassify)
 pub HttpOut http_call_ep(Endpoint e, Str method, Str path, List(Int) body) {
@@ -491,7 +501,12 @@ LinkOut link_exchange(Link l, TlsClient c, Str method, Str path, List(Int) body)
         _ = wire_close(cb.conn);
         return LinkOut {.l = link_closed(l), .status = if (cb.ok) { status } else { 0 }, .body = if (cb.ok) { cb.data } else { [] }};
     }
-    Str cl = link_header(lines, "content-length", 1);
+    // 1xx, 204 and 304 answers have no body, whatever Content-Length says
+    // (RFC 9112 6.3): relays before 0.16 sent "Content-Length: 15" on a
+    // 204 and no body, which a reader that waited for 15 bytes counted as a
+    // failure.
+    Bool bodyless = status == 204 || status == 304 || (status >= 100 && status < 200);
+    Str cl = if (bodyless) { "0" } else { link_header(lines, "content-length", 1) };
     if (status <= 0 || !dec_name(cl, 0) || str_len(cl) > 9) { return link_broken(l, h.conn); }
     Int want = str_parse_int(cl);
     if (want > https_max_body()) { return link_broken(l, h.conn); }
@@ -617,19 +632,86 @@ pub Fetched relay_read(Endpoint e, List(Post) posts, List(Int) parties, List(Int
 // passes `until` (seconds), or the burst has lasted burst_ms().
 @requires(network, clock, declassify)
 pub Fetched relay_burst(Endpoint e, List(Post) posts, List(Int) parties, List(Int) nexts, Bool wait, Int until) {
-    return burst_loop(link_posts(link_new(e), posts, 0), parties, nexts, wait, until, clock_monotonic_ns());
+    return burst_loop(link_posts(link_new(e), posts, 0), parties, nexts, wait, until, clock_monotonic_ns(), 100);
+}
+
+// As relay_burst, reading every `poll` ms while nothing comes.
+@requires(network, clock, declassify)
+pub Fetched relay_burst_poll(Endpoint e, List(Post) posts, List(Int) parties, List(Int) nexts, Int until, Int poll) {
+    return burst_loop(link_posts(link_new(e), posts, 0), parties, nexts, true, until, clock_monotonic_ns(), poll);
 }
 
 @requires(network, clock, declassify)
-Fetched burst_loop(Link l, List(Int) parties, List(Int) nexts, Bool wait, Int until, Int start) {
+Fetched burst_loop(Link l, List(Int) parties, List(Int) nexts, Bool wait, Int until, Int start, Int poll) {
     BurstRead r = link_read(l, parties, nexts, 0, ListBuf(), ListBuf(), ListBuf());
     Bool over = !wait || r.envs.len() > 0 || clock_now_seconds() > until || clock_monotonic_ns() - start > burst_ms() * 1000000;
     if (over) {
         _ = link_close(r.l);
         return Fetched {.which = r.which, .envs = r.envs, .nexts = r.nexts};
     }
-    _ = clock_sleep_ms(100);
-    return burst_loop(r.l, parties, r.nexts, wait, until, start);
+    _ = clock_sleep_ms(poll);
+    return burst_loop(r.l, parties, r.nexts, wait, until, start, poll);
+}
+
+// Between two reads of a mailbox that had nothing new, inside a signing
+// session (SPEC 10.4.2). Each read is one small request on a kept
+// connection; at 100 ms a round waited 50 ms on average after its mail had
+// come, and a signature has several. Idle waits (the cosigner between
+// requests) and long sessions (key generation, re-share) keep 100 ms.
+pub Int poll_ms() { return 25; }
+
+// A signing session's connection to the relay (SPEC 10.4.2): one TLS
+// connection carried from the session's first request through its posts
+// and its waits, instead of a new one for each wait, replaced when it is
+// burst_ms() old as any burst's is (a connection kept longer would hold
+// up the relay's next child, and with it the other parties). A round's
+// wait is usually shorter than that, so on a phone's mobile link most waits
+// no longer pay two round trips of handshake before their first read.
+pub type RelayLink = { Link l; };
+
+pub RelayLink relay_link(Endpoint e) { return RelayLink {.l = link_new(e)}; }
+
+pub type RelayWaited = { Fetched f; RelayLink rl; };
+
+// As relay_wait, on the session's connection, and for at most a burst
+// (burst_ms()) or until `until` (seconds): the session's loop calls again.
+// The connection stays open for the next call.
+@requires(network, clock, declassify)
+pub RelayWaited relay_wait_kept(RelayLink rl, List(Post) posts, List(Int) parties, List(Int) nexts, Int until) {
+    return wait_kept(link_posts(rl.l, posts, 0), parties, nexts, until, clock_monotonic_ns());
+}
+
+@requires(network, clock, declassify)
+RelayWaited wait_kept(Link l, List(Int) parties, List(Int) nexts, Int until, Int start) {
+    BurstRead r = link_read(l, parties, nexts, 0, ListBuf(), ListBuf(), ListBuf());
+    Bool over = r.envs.len() > 0 || clock_now_seconds() > until || clock_monotonic_ns() - start > burst_ms() * 1000000;
+    if (over) { return RelayWaited {.f = Fetched {.which = r.which, .envs = r.envs, .nexts = r.nexts}, .rl = RelayLink {.l = r.l}}; }
+    _ = clock_sleep_ms(poll_ms());
+    return wait_kept(r.l, parties, r.nexts, until, start);
+}
+
+// Reads the mailboxes of `parties` from `nexts` on once, on the session's
+// connection, without waiting.
+@requires(network, clock(readonly), declassify)
+pub RelayWaited relay_read_kept(RelayLink rl, List(Int) parties, List(Int) nexts) {
+    BurstRead r = link_read(rl.l, parties, nexts, 0, ListBuf(), ListBuf(), ListBuf());
+    return RelayWaited {.f = Fetched {.which = r.which, .envs = r.envs, .nexts = r.nexts}, .rl = RelayLink {.l = r.l}};
+}
+
+pub type RelayPosted = { Bool ok; RelayLink rl; };
+
+// Posts one envelope on the session's connection; ok when the relay stored it.
+@requires(network, clock(readonly), declassify)
+pub RelayPosted relay_post_kept(RelayLink rl, Post p) {
+    LinkOut r = link_call(rl.l, "POST", "/mbox/" + hex_encode(p.to), p.envelope);
+    return RelayPosted {.ok = r.status == 200, .rl = RelayLink {.l = r.l}};
+}
+
+// Posts on the session's connection, then closes it.
+@requires(network, clock(readonly), declassify)
+pub Bool relay_link_end(RelayLink rl, List(Post) posts) {
+    Link l = link_posts(rl.l, posts, 0);
+    return link_close(l);
 }
 
 // Posts `posts`, then waits until a mailbox of `parties` holds its next
