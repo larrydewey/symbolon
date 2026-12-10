@@ -22,12 +22,13 @@ access carry much of the design's enforcement.
 
 ## Status
 
-v0.15.1: the agent, relay, witnesses and cosigner, Symbolon Home (a
+v0.16.0: the agent, relay, witnesses and cosigner, Symbolon Home (a
 self-hosted box for a household) and organizations for companies, with an
 Android and Linux app, Android autofill and a browser extension for logins,
 cards and one-time codes, an SSH agent, security keys (YubiKey and other
-FIDO2 keys) as a second factor, new devices added by scanning a QR code, and
-signed updates offered in the app.
+FIDO2 keys) as a second factor, new devices added by scanning a QR code,
+signed updates offered in the app, and an opt-in post-quantum proof for
+passkeys.
 See the
 [releases](https://github.com/larrydewey/symbolon/releases).
 
@@ -39,6 +40,7 @@ the mobile app, the desktop app, Symbolon Home, organizations, and moving in.
 
 - [SPEC.md](SPEC.md) -- the specification, with its red-team audit in Appendix A.
 - [symbolon-resid](symbolon-resid) -- the agent and servers, in Resid.
+- [symbolon-resid/rp](symbolon-resid/rp) -- a relying party's reference verifier for the post-quantum passkey proof (SPEC 6.3.8), independent of the agent, and its test vectors' generator.
 - [symbolon-flutter](symbolon-flutter) -- the app (Android, Linux).
 - [symbolon-extension](symbolon-extension) -- the browser extension (Chromium, Firefox); fills logins and cards through the agent.
 - [symbolon-home](symbolon-home) -- Symbolon Home's container build.
