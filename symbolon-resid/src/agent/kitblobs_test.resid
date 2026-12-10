@@ -51,14 +51,14 @@ test "kit recovery passes over an epoch blob that does not open and uses the one
     List(UInt(64)) xk = sc_of_bytes(rep(77, 32));
     List(Int) kk = rep(5, 32);
     KitHalves h = kit_split(xk, kk, rep(19, 32), rep(200, 32));
-    List(Int) sealed = kit_secrets_seal(secret_bytes(kk), log_id, 4, secret_bytes(rep(11, 32)), secret_bytes(rep(12, 32)));
+    List(Int) sealed = kit_secrets_seal(secret_bytes(kk), log_id, 4, secret_bytes(rep(11, 32)), secret_bytes(rep(12, 32)), secret_bytes([]));
     List(Int) real_a = a_blob(kit, half_bytes(h.a, h.ka), 21);
     Half theirs = half_of(half_bytes(h.b, h.kb)) else { none_half() };
     // What a stolen device can write under the free epoch name: garbage,
     // a junk half wrapped to the kit's public key, secrets under its own key.
     List(Int) garbage = [1, 2, 3];
     List(Int) forged_a = a_blob(kit, rep(33, 64), 23);
-    List(Int) forged_s = kit_secrets_seal(secret_bytes(rep(44, 32)), log_id, 4, secret_bytes(rep(1, 32)), secret_bytes(rep(1, 32)));
+    List(Int) forged_s = kit_secrets_seal(secret_bytes(rep(44, 32)), log_id, 4, secret_bytes(rep(1, 32)), secret_bytes(rep(1, 32)), secret_bytes([]));
     Str want = hx(rep(11, 32));
     // The normal cases: only the epoch's blobs, or only the old ones.
     expect(cc_of(kit_open_blobs(kit.hpke_priv, log_id, 4, rep(8, 32), theirs, kit_candidates(Some(real_a), None), kit_candidates(Some(sealed), None), 0))).toEqual(want);
