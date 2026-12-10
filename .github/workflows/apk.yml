@@ -165,6 +165,25 @@ jobs:
           flutter-version: 3.50.1
           channel: stable
 
+      # Flutter's own Gradle build (flutter_tools/gradle, which
+      # settings.gradle.kts includes) declares no plugin repositories, so
+      # its Kotlin plugins came from the Gradle Plugin Portal alone. On
+      # 2026-12-10 the portal failed to serve kotlin-stdlib 2.4.21 and the
+      # v0.16.0 APK did not build. An init script applies to every build,
+      # included ones too: Maven Central and Google first, the portal last.
+      - name: Gradle repositories
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/repositories.gradle <<'EOF'
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  mavenCentral()
+                  google()
+                  gradlePluginPortal()
+              }
+          }
+          EOF
+
       - name: Test and build the APK
         working-directory: symbolon/symbolon-flutter
         env:
@@ -175,7 +194,9 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
-          flutter build apk --release
+          # Once more after a minute if it fails: a repository's hiccup
+          # should not cost the release its APK.
+          flutter build apk --release || { echo "the build failed; trying once more in 60 s"; sleep 60; flutter build apk --release; }
           # The release asset is symbolon-vX.Y.Z.apk, the name Obtainium follows.
           name="symbolon-${{ inputs.tag || (github.event_name == 'release' && github.event.release.tag_name) || github.sha }}"
           [ "$SIGNED" = release ] || name="$name-debug-signed"
