@@ -22,13 +22,13 @@ access carry much of the design's enforcement.
 
 ## Status
 
-v0.16.0: the agent, relay, witnesses and cosigner, Symbolon Home (a
+v0.17.0: the agent, relay, witnesses and cosigner, Symbolon Home (a
 self-hosted box for a household) and organizations for companies, with an
 Android and Linux app, Android autofill and a browser extension for logins,
 cards and one-time codes, an SSH agent, security keys (YubiKey and other
 FIDO2 keys) as a second factor, new devices added by scanning a QR code,
-signed updates offered in the app, and an opt-in post-quantum proof for
-passkeys.
+signed updates offered in the app, an opt-in post-quantum proof for
+passkeys, and passkeys in Linux browsers through the extension.
 See the
 [releases](https://github.com/larrydewey/symbolon/releases).
 

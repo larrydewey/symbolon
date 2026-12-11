@@ -1,7 +1,7 @@
 // The release this agent belongs to (SPEC 30.1): the same as the app's
 // pubspec.yaml version and the extension's manifest, which the release
 // workflow checks. Raised with them for every release.
-pub Str agent_version() { return "0.16.0"; }
+pub Str agent_version() { return "0.17.0"; }
 
 // Whether version `a` is older than `b` ("X.Y.Z", compared part by part as
 // numbers). Anything not of that form counts as older than every version.
