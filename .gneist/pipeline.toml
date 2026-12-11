@@ -99,7 +99,15 @@ steps = [
     tar --no-same-owner -xzf tamarin.tgz && unzip -q maude.zip && rm tamarin.tgz maude.zip
   fi
   """,
-  "cd models && PATH=/work/.tools/tamarin-1.12.0-maude-3.5.1:$PATH LANG=C.UTF-8 ./run.sh",
+  # Tamarin's derivation (wellformedness) checks give up after 5 s, which
+  # this runner is too slow for, and run.sh counts the warning as a failure:
+  # a wrapper on PATH gives them 300 s.
+  """
+  mkdir -p /tmp/ci/bin
+  printf '#!/bin/sh\\nexec /work/.tools/tamarin-1.12.0-maude-3.5.1/tamarin-prover --derivcheck-timeout=300 "$@"\\n' > /tmp/ci/bin/tamarin-prover
+  chmod +x /tmp/ci/bin/tamarin-prover
+  cd models && PATH=/tmp/ci/bin:/work/.tools/tamarin-1.12.0-maude-3.5.1:$PATH LANG=C.UTF-8 ./run.sh
+  """,
 ]
 
 # sign.yml. Deviations: no tag input (it signs v<the branch's app version>)
