@@ -32,14 +32,19 @@ if [ "$mode" = release ] && [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
 fi
 
 echo "== sources"
-# Beside the checkout, as resid.toml's paths expect (../../resid-json from
-# /work/symbolon-resid is /resid-json).
-git -c advice.detachedHead=false clone -q --depth 1 --branch "$RESID_REF" "$FORGE/resid.git" /resid
+# In /tmp/ci: the image's / is read-only to the job, and resid.toml's
+# paths (../../resid-json from /work/symbolon-resid) point there. The CI
+# checkout's resid.toml is pointed at /tmp/ci instead (relative paths, as
+# before).
+git -c advice.detachedHead=false clone -q --depth 1 --branch "$RESID_REF" "$FORGE/resid.git" /tmp/ci/resid
 for p in "resid-json $RESID_JSON" "resid-csv $RESID_CSV" "resid-serial $RESID_SERIAL"; do
   set -- $p
-  git clone -q "$FORGE/$1.git" "/$1"
-  git -C "/$1" -c advice.detachedHead=false checkout -q "$2"
+  git clone -q "$FORGE/$1.git" "/tmp/ci/$1"
+  git -C "/tmp/ci/$1" -c advice.detachedHead=false checkout -q "$2"
 done
+
+sed -i 's#"\.\./\.\./resid-#"../../tmp/ci/resid-#' /work/symbolon-resid/resid.toml
+grep -q '"../../tmp/ci/resid-json"' /work/symbolon-resid/resid.toml
 
 echo "== toolchain"
 yes | sdkmanager --install "ndk;$NDK" > /tmp/sdkmanager.log 2>&1 || { tail -n 40 /tmp/sdkmanager.log; exit 1; }
@@ -47,16 +52,16 @@ NDK_HOME="$ANDROID_HOME/ndk/$NDK"
 RESID_AARCH64_BUILTINS=$(find "$NDK_HOME" -name 'libclang_rt.builtins-aarch64-android.a' | head -1)
 test -n "$RESID_AARCH64_BUILTINS"
 export RESID_AARCH64_BUILTINS
-export RESID_HOME=/resid/build/boot
+export RESID_HOME=/tmp/ci/resid/build/boot
 # Resid commits the compiler (stage2.bin), not the residc wrapper.
-mkdir -p /ci/bin
-printf '#!/bin/sh\nexec /resid/build/boot/stage2.bin "$@"\n' > /ci/bin/residc
-chmod +x /ci/bin/residc
-PATH_BASE="/ci/bin:$PATH"
+mkdir -p /tmp/ci/bin
+printf '#!/bin/sh\nexec /tmp/ci/resid/build/boot/stage2.bin "$@"\n' > /tmp/ci/bin/residc
+chmod +x /tmp/ci/bin/residc
+PATH_BASE="/tmp/ci/bin:$PATH"
 export PATH="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH_BASE"
-mkdir -p /resid/target
-/resid/build/boot/stage2.bin /resid/tools/resid-manifest.resid -o /resid/target/resid-manifest --profile debug
-export MANIFEST=/resid/target/resid-manifest
+mkdir -p /tmp/ci/resid/target
+/tmp/ci/resid/build/boot/stage2.bin /tmp/ci/resid/tools/resid-manifest.resid -o /tmp/ci/resid/target/resid-manifest --profile debug
+export MANIFEST=/tmp/ci/resid/target/resid-manifest
 
 echo "== signing material"
 keys=/tmp/keys
@@ -78,7 +83,7 @@ fi
 unset ANDROID_KEYSTORE_BASE64
 
 echo "== agent for Android"
-(cd /work/symbolon-flutter && RESIDC=residc RESID_MEM_LIMIT=14000 RESID_LIB=/resid/lib bash tools/bundle-agent.sh)
+(cd /work/symbolon-flutter && RESIDC=residc RESID_MEM_LIMIT=14000 RESID_LIB=/tmp/ci/resid/lib bash tools/bundle-agent.sh)
 export PATH="$PATH_BASE"
 
 if [ -n "${PYLON_CERT_SHA256:-}" ]; then
@@ -100,16 +105,16 @@ if [ -n "${PYLON_CERT_SHA256:-}" ]; then
 fi
 
 echo "== Java 25 and Flutter $FLUTTER"
-mkdir -p /ci/jdk
+mkdir -p /tmp/ci/jdk
 curl -fsSL https://api.adoptium.net/v3/binary/latest/25/ga/linux/x64/jdk/hotspot/normal/eclipse |
-  tar --no-same-owner -xz -C /ci/jdk --strip-components=1
-test -x /ci/jdk/bin/java
-export JAVA_HOME=/ci/jdk
-git -c advice.detachedHead=false clone -q --depth 1 --branch "$FLUTTER" https://github.com/flutter/flutter.git /ci/flutter
+  tar --no-same-owner -xz -C /tmp/ci/jdk --strip-components=1
+test -x /tmp/ci/jdk/bin/java
+export JAVA_HOME=/tmp/ci/jdk
+git -c advice.detachedHead=false clone -q --depth 1 --branch "$FLUTTER" https://github.com/flutter/flutter.git /tmp/ci/flutter
 # Flutter unpacks its downloads with tar, which as root would chown them:
 # not allowed without capabilities.
 export TAR_OPTIONS=--no-same-owner
-export PATH="/ci/flutter/bin:$JAVA_HOME/bin:$PATH"
+export PATH="/tmp/ci/flutter/bin:$JAVA_HOME/bin:$PATH"
 flutter config --no-analytics > /dev/null
 flutter --version
 
