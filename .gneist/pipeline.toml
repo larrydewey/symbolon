@@ -1,0 +1,121 @@
+# From .github/workflows: apk, release (+ its call of apk), docs, models,
+# sign. GitHub `paths:` filters have no equivalent here: these jobs run on
+# every matching push.
+
+[defaults]
+# Android SDK and JDK 21 (Ubuntu 24.04, gcc, git, curl, jq, zip, openssl).
+image = "ghcr.io/cirruslabs/android-sdk:36@sha256:f9b3ea9ed2b5fc9522adae82c7b4622ab7aa54207ef532c8e615a347dca08f31"
+network = false
+timeout_minutes = 60
+runner = ["linux"]
+
+# apk.yml on pushes and pull requests. Without the keystore (pull requests
+# never get secrets) the APK is debug-signed and says so in its name.
+# Deviations: no `manual` (the Run button also runs `sign`, and this build
+# takes hours); `keep = "latest"` replaces the `prune` job.
+[[job]]
+name = "apk"
+on = ["push:master", "pr"]
+runner = ["linux", "android"]
+network = true
+timeout_minutes = 240
+secrets = ["ANDROID_KEYSTORE_BASE64", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD", "RESID_SIGNING_KEY", "PYLON_CERT_SHA256"]
+steps = [".gneist/apk.sh"]
+artifacts = [{ path = "out/*", keep = "latest" }]
+
+# release.yml's `publish`. Deviation: a job cannot create tags, so a release
+# starts from its tag (push vX.Y.Z, or Releases > New release), not from a
+# version change on master; the tag must match the app's version.
+[[job]]
+name = "publish"
+on = ["tag:v*"]
+steps = [
+  """
+  tag="$GNEIST_TAG"
+  v=$(sed -n 's/^version: *\\([0-9][0-9.]*\\)+[0-9]*$/\\1/p' symbolon-flutter/pubspec.yaml)
+  test -n "$v" || { echo "no version in symbolon-flutter/pubspec.yaml"; exit 1; }
+  [ "$tag" = "v$v" ] || { echo "the tag is $tag, the app v$v"; exit 1; }
+  test -s "release-notes/$tag.md" || { echo "release-notes/$tag.md is missing: $tag needs its notes to be released"; exit 1; }
+  ext=$(jq -r .version symbolon-extension/manifest.json)
+  [ "$ext" = "$v" ] || { echo "the extension is $ext, the app $v"; exit 1; }
+  agent=$(sed -n 's/^pub Str agent_version() { return "\\(.*\\)"; }$/\\1/p' symbolon-resid/src/agent/version.resid)
+  [ "$agent" = "$v" ] || { echo "the agent (symbolon-resid/src/agent/version.resid) is $agent, the app $v"; exit 1; }
+  """,
+  """
+  out=/work/out && mkdir -p "$out"
+  (cd symbolon-extension && zip -q -X "$out/symbolon-extension-$GNEIST_TAG.zip" manifest.json background.js fields.js install.sh README.md)
+  (cd "$out" && sha256sum "symbolon-extension-$GNEIST_TAG.zip" > SHA256SUMS && cat SHA256SUMS)
+  """,
+]
+artifacts = [
+  { path = "out/symbolon-extension-*.zip", keep = "release" },
+  { path = "out/SHA256SUMS", keep = "release" },
+]
+
+# release.yml's `apk` (apk.yml for a tag): release-signed only; its
+# SHA256SUMS (the extension's line plus the APK's) replaces publish's.
+[[job]]
+name = "apk-release"
+on = ["tag:v*"]
+needs = ["publish"]
+runner = ["linux", "android"]
+network = true
+timeout_minutes = 240
+secrets = ["ANDROID_KEYSTORE_BASE64", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD", "RESID_SIGNING_KEY", "PYLON_CERT_SHA256"]
+steps = [".gneist/apk.sh release"]
+artifacts = [
+  { path = "out/*.apk", keep = "release" },
+  { path = "out/SHA256SUMS", keep = "release" },
+]
+
+# docs.yml: build + deploy-pages. book.toml's base "/symbolon" fits
+# pages.deweyfamily.synology.me/symbolon/.
+[[job]]
+name = "docs"
+on = ["push:master", "manual"]
+network = true
+steps = [".gneist/docs.sh"]
+pages = "website/dist"
+
+# models.yml. Deviation: nix cannot fill /nix/store in a container without
+# capabilities, so the flake's two tools the models use come from their
+# releases at the flake's versions (tamarin-prover 1.12.0, maude 3.5.1).
+# run.sh's ProVerif, CryptoVerif and EasyCrypt branches have no models yet
+# and would need those tools added here.
+[[job]]
+name = "models"
+on = ["push", "pr"]
+image = "docker.io/library/rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2"
+network = true
+timeout_minutes = 360
+cache = [".tools"]
+steps = [
+  """
+  T=/work/.tools/tamarin-1.12.0-maude-3.5.1
+  if [ ! -x "$T/tamarin-prover" ] || [ ! -x "$T/maude" ]; then
+    rm -rf /work/.tools && mkdir -p "$T" && cd "$T"
+    curl -fsSL -o tamarin.tgz https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz
+    curl -fsSL -o maude.zip https://github.com/maude-lang/Maude/releases/download/Maude3.5.1/Maude-3.5.1-linux-x86_64.zip
+    tar --no-same-owner -xzf tamarin.tgz && unzip -q maude.zip && rm tamarin.tgz maude.zip
+  fi
+  """,
+  # Tamarin's derivation (wellformedness) checks give up after 5 s, which
+  # this runner is too slow for, and run.sh counts the warning as a failure:
+  # a wrapper on PATH gives them 300 s.
+  """
+  mkdir -p /tmp/ci/bin
+  printf '#!/bin/sh\\nexec /work/.tools/tamarin-1.12.0-maude-3.5.1/tamarin-prover --derivcheck-timeout=300 "$@"\\n' > /tmp/ci/bin/tamarin-prover
+  chmod +x /tmp/ci/bin/tamarin-prover
+  cd models && PATH=/tmp/ci/bin:/work/.tools/tamarin-1.12.0-maude-3.5.1:$PATH LANG=C.UTF-8 ./run.sh
+  """,
+]
+
+# sign.yml. Deviations: no tag input (it signs v<the branch's app version>)
+# and no upload: attach out/SHA256SUMS.sig to the release by hand.
+[[job]]
+name = "sign"
+on = ["manual"]
+network = true
+secrets = ["SYMBOLON_RELEASE_KEY"]
+steps = [".gneist/sign.sh"]
+artifacts = [{ path = "out/SHA256SUMS.sig", keep = "days:30" }]
