@@ -71,6 +71,22 @@ class SymbolonCredentialService : CredentialProviderService() {
                 entries.add(PublicKeyCredentialEntry.Builder(this, c.userName.ifEmpty { c.rp }, pi, option)
                     .setDisplayName(if (c.synced) "$name (imported)" else name).build())
             }
+            // An ID the site names that this phone has not heard of, but that
+            // has a Symbolon credential ID's form (32 bytes): another device
+            // of the household may have made it before this one synced
+            // (SPEC 10.3.1). The agent signs only if it is the household's.
+            val knownIds = known.map { b64url(hex(it.id)) }.toSet()
+            val removed = removedIds()
+            for (id in allowed.orEmpty()) {
+                if (id in knownIds) continue
+                val raw = try { Base64.decode(id, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP) } catch (e: IllegalArgumentException) { continue }
+                if (raw.size != 32) continue
+                val hexId = raw.joinToString("") { "%02x".format(it) }
+                if (hexId in removed) continue
+                val pi = PasskeyActivity.pending(this, PasskeyActivity.GET, rp, hexId, requestCode = code++)
+                entries.add(PublicKeyCredentialEntry.Builder(this, rp, pi, option)
+                    .setDisplayName("$rp (from another of your devices)").build())
+            }
         }
         callback.onResult(BeginGetCredentialResponse(entries))
     }
@@ -82,6 +98,18 @@ class SymbolonCredentialService : CredentialProviderService() {
     ) = callback.onResult(null)
 
     private data class Known(val rp: String, val id: String, val userName: String, val displayName: String, val synced: Boolean, val replacedBy: String)
+
+    // The Symbolon passkeys a device removed for the household: never offered.
+    private fun removedIds(): Set<String> {
+        val f = File(filesDir, "settings.json")
+        if (!f.exists()) return emptySet()
+        return try {
+            val a = JSONObject(f.readText()).optJSONArray("removedPasskeys") ?: return emptySet()
+            (0 until a.length()).map { a.getString(it) }.toSet()
+        } catch (e: Exception) {
+            emptySet()
+        }
+    }
 
     private fun credentials(): List<Known> {
         val f = File(filesDir, "settings.json")

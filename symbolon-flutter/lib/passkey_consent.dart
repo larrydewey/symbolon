@@ -59,14 +59,33 @@ class PasskeyAsk {
       });
 
   /// The Symbolon passkeys the page may use: for its RP ID, among those it
-  /// allows when it names any.
+  /// allows when it names any. A credential ID the page names that this
+  /// device has not heard of, but that has a Symbolon ID's form (32 bytes),
+  /// is offered too: another device of the household may have made it and
+  /// this one not yet synced (SPEC 10.3.1). Any device of the household
+  /// signs for it, and the agent refuses one that is not the household's.
   List<Credential> usable(Settings s) {
     if (op != 'get' || !originMayUse(origin, rpId)) return const [];
     final allow = {for (final c in (options['allowCredentials'] as List?) ?? const []) (c as Map)['id'] as String};
-    return [
+    final known = [
       for (final c in s.credentials)
         if (c.rp == rpId && c.replacedBy.isEmpty && (allow.isEmpty || allow.contains(b64u(fromHex(c.id))))) c,
     ];
+    final ids = {for (final c in s.credentials) b64u(fromHex(c.id))};
+    return [
+      ...known,
+      for (final id in allow)
+        if (!ids.contains(id))
+          if (_unb64u(id) case final b? when b.length == 32 && !s.removedPasskeys.contains(toHex(b))) Credential(rpId, toHex(b), ''),
+    ];
+  }
+
+  static List<int>? _unb64u(String s) {
+    try {
+      return base64Url.decode(s + '=' * ((4 - s.length % 4) % 4));
+    } on FormatException {
+      return null;
+    }
   }
 
   /// The request as the passkey screen takes it (Android's form).
@@ -194,8 +213,8 @@ class _Choose extends StatelessWidget {
             child: ListTile(
               key: Key('pk-choose-${c.id}'),
               leading: const Icon(Icons.person_outline),
-              title: Text(c.userName.isNotEmpty ? c.userName : c.displayName),
-              subtitle: Text(c.synced ? 'Imported passkey' : 'Symbolon passkey'),
+              title: Text(c.userName.isNotEmpty ? c.userName : (c.displayName.isNotEmpty ? c.displayName : 'An account at ${ask.rpId}')),
+              subtitle: Text(c.synced ? 'Imported passkey' : (c.publicKey.isEmpty ? 'Symbolon passkey from another of your devices' : 'Symbolon passkey')),
               onTap: () => chosen(c.id),
             ),
           ),

@@ -1984,6 +1984,71 @@ assembled, together with `cc`, would reveal `x`.** Therefore:
   transferred, including by credential exchange (Section 22.3);
 - `cc` is a secret of the same rank as a share.
 
+#### 10.3.1 The household's list of its passkeys
+
+A credential needs no stored state to sign: any device of the household
+recomputes `τ` from `cc`, the RP ID and the credential ID's nonce. What a
+device cannot recompute is that a credential exists, which account it is
+for, and whether it is in the duress subset (14.2). Before 0.18.0 only the
+app of the device that made a credential knew those, so the household's
+other devices neither listed it nor offered it to the browser or the
+operating system.
+
+The vault therefore holds the household's list: one item per credential,
+named `webauthn ` + the credential ID in hex (a fixed item ID, so two
+devices that record one credential write the same item and a write that
+loses a race merges, 18.4), of type `webauthn`, with the RP ID, the
+credential ID, `P`, the site's user handle, user name and display name,
+`duress` when it is in the duress subset, when it was recorded, and
+`removed` when a device removed it. A removed credential's item stays, so
+that a device still listing it drops it rather than recording it again.
+Everything in it is public data except the duress flag, and the vault
+seals it as any item (18.2).
+
+- `device webauthn record` takes credentials the app knows and records
+  those not yet recorded. It records only a credential whose `tag` checks
+  under `cc` for the RP ID given (A-12), and derives `P` itself; nothing
+  from the caller becomes a key. Under the duress PIN it fails as any
+  vault change does (14.3).
+- `device webauthn list` prints the list. Under the real PIN it also puts
+  each live credential marked `duress` that this device's subset lacks
+  into the subset, with `τ` derived here, so a device that did not make
+  it signs for it under its own duress PIN as the one that made it does.
+  Under the duress PIN it prints nothing: the duress view of the vault has
+  no items (18.5).
+- `device webauthn forget` marks a credential removed for every device.
+
+The app syncs after each unlock: the list is merged into the device's own
+(entries added and completed, removed ones dropped; an entry missing from
+the list stays, since under the duress PIN the list is empty), the
+imported passkeys are read again, and entries not yet offered are
+recorded. The same commands run under either PIN on the same local
+state, so a sync does not tell the PINs apart; under the duress PIN it
+changes nothing. A new credential is recorded as it is made, waiting at
+most ten seconds before the site gets its answer.
+
+Where the device has not synced yet, the browser's consent window (22.5.1)
+and the Android provider (22.1) also offer a credential ID that the page
+names and that has a Symbolon credential ID's form (32 bytes); the agent
+signs for it only if its `tag` checks, and a device that signed for one
+keeps it and records it at its next sync.
+
+A device remembers the credentials removed for the household and never
+offers one again, even when a page names it. `record` and `forget` refuse
+to touch an item under a record's name that is not a record (another
+type, or protected).
+
+Residuals: adding a credential to the subset rewrites the duress slot
+under the real PIN only, once per duress credential another device made;
+a duress unlock writes no subset. Removing a credential from the list
+does not remove it from a duress subset it is in, or from the site. A
+`record` and a `forget` of one credential that race at the relay merge
+with the later writer winning (R3D-2), so the record can come back live;
+the device that removed it still never offers it. The device's own list
+is public data that its passkey screens read without the PIN (22.1), so
+after a sync it names, on every device, the sites and accounts of the
+household's passkeys, also while the duress PIN is in use.
+
 ### 10.4 Signing an assertion
 
 1. The browser or OS passes the request to the agent; the agent shows the
@@ -4936,7 +5001,8 @@ password managers' extensions do:
    client data itself from the browser's origin (`type`, the page's
    `challenge`, `origin`, `crossOrigin: false`), offers the Symbolon
    passkeys for that RP ID the page allows (a choice when there are
-   several), takes the PIN, has the agent sign
+   several; an allowed ID of Symbolon's form that this device has not
+   synced yet is offered too, 10.3.1), takes the PIN, has the agent sign
    with the cosigner, and shows the signature's progress, Cancel, Retry and
    failures as 10.4.1 says. When Symbolon has no passkey the page may use,
    it answers "fallback" without showing anything; it also offers "Use

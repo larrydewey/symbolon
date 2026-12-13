@@ -151,6 +151,12 @@
 //   symbolon device pq rotate DIR [PRIMES]     PIN on stdin; a refresh that deals a new generation
 //   symbolon device webauthn synced DIR        PIN on stdin; the Synced passkeys an import brought:
 //                                              "passkey CID RP USER USERNAME DISPLAY PUBLIC-KEY REPLACED-BY" (hex)
+//   symbolon device webauthn record DIR        PIN, then "RP CID USER USERNAME DISPLAY DURESS" lines (hex, "-" when empty; see
+//                                              src/agent/passkeys.resid) up to an empty line: the household's Symbolon passkeys
+//                                              into the vault's list (SPEC 10.3.1); "recorded|known|removed CID" or "refused CID WHY"
+//   symbolon device webauthn list DIR          PIN on stdin; that list: "passkey CID RP USER USERNAME DISPLAY PUBLIC-KEY FLAGS";
+//                                              also adds the ones marked for the duress PIN to this device's duress subset
+//   symbolon device webauthn forget DIR CID    PIN on stdin; removes the passkey from the list for every device
 //   symbolon device enroll DIR NEW_KEYS [PRIMES]   PIN on stdin; adds the device NEW_KEYS (re-share)
 //   symbolon device join DIR ENROLLER_KEYS [PRIMES] PIN on stdin; joins when that device enrolls this one
 //   symbolon device recover DIR KIT LOG_ID    a new device starts a kit recovery (SPEC 13.2); stdin: the
@@ -220,6 +226,7 @@ import "agent/relaysrv.resid";
 import "agent/witnesssrv.resid";
 import "agent/scim.resid";
 import "agent/webauthn.resid";
+import "agent/passkeys.resid";
 import "agent/pqcli.resid";
 import "agent/secupdate.resid";
 import "agent/migrate.resid";
@@ -664,6 +671,9 @@ Int main_cmd() {
     if (a1 == "device" && a2 == "webauthn" && args.get(3) == "register" && n >= 6) { return device_wa_register(args.get(4), args.get(5), has_flag("--uv", 6), has_flag("--duress", 6), flag_arg("--replaces", 1, 6), flag_arg("--pq", 1, 6)); }
     if (a1 == "device" && a2 == "webauthn" && args.get(3) == "retire" && n >= 6) { return device_wa_retire(args.get(4), args.get(5), has_flag("--force", 6)); }
     if (a1 == "device" && a2 == "webauthn" && args.get(3) == "synced" && n == 5) { return device_wa_synced(args.get(4)); }
+    if (a1 == "device" && a2 == "webauthn" && args.get(3) == "record" && n == 5) { return device_wa_record(args.get(4)); }
+    if (a1 == "device" && a2 == "webauthn" && args.get(3) == "list" && n == 5) { return device_wa_list(args.get(4)); }
+    if (a1 == "device" && a2 == "webauthn" && args.get(3) == "forget" && n == 6) { return device_wa_forget(args.get(4), args.get(5)); }
     if (a1 == "device" && a2 == "pq" && args.get(3) == "status" && n == 5) { return device_pq_status(args.get(4)); }
     if (a1 == "device" && a2 == "pq" && args.get(3) == "rotate" && (n == 5 || n == 6)) { return device_pq_rotate(args.get(4), if (n == 6) { args.get(5) } else { "" }); }
     if (a1 == "device" && a2 == "webauthn" && args.get(3) == "assert" && n >= 8) { return device_wa_assert(args.get(4), args.get(5), args.get(6), args.get(7), has_flag("--uv", 8), has_flag("--pq", 8)); }

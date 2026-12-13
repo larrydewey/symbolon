@@ -287,8 +287,23 @@ class SymbolonCli {
           input: [pin], timeout: const Duration(minutes: 5));
 
   /// The passkeys imported from another manager (Synced): "passkey ..." lines.
-  Future<CliResult> waSynced(String dir, String pin) =>
-      run(['device', 'webauthn', 'synced', dir], input: [pin], timeout: const Duration(minutes: 5));
+  Future<CliResult> waSynced(String dir, String pin, {Duration timeout = const Duration(minutes: 5)}) =>
+      run(['device', 'webauthn', 'synced', dir], input: [pin], timeout: timeout);
+
+  /// The household's Symbolon passkeys as the vault lists them (SPEC
+  /// 10.3.1): "passkey CID RP USER USERNAME DISPLAY PUBLIC-KEY FLAGS", text
+  /// in hex, "-" for none, FLAGS "duress", "removed", both or "-".
+  Future<CliResult> waList(String dir, String pin, {Duration timeout = const Duration(minutes: 5)}) =>
+      run(['device', 'webauthn', 'list', dir], input: [pin], timeout: timeout);
+
+  /// Records passkeys this device knows in the household's list: per one
+  /// "recorded CID", "known CID", "removed CID" or "refused CID WHY".
+  Future<CliResult> waRecord(String dir, String pin, List<String> lines, {Duration timeout = const Duration(minutes: 5)}) =>
+      run(['device', 'webauthn', 'record', dir], input: [pin, ...lines, ''], timeout: timeout);
+
+  /// Removes a Symbolon passkey from the household's list, for every device.
+  Future<CliResult> waForget(String dir, String cid, String pin) =>
+      run(['device', 'webauthn', 'forget', dir, cid], input: [pin], timeout: const Duration(minutes: 5));
 
   /// Deletes an imported passkey that a Symbolon passkey replaced.
   Future<CliResult> waRetire(String dir, String cid, String pin, {bool force = false}) =>

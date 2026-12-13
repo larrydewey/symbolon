@@ -97,8 +97,10 @@ void main() {
       await t.pumpWidget(PasskeyApp(settings: settings, request: rq, channel: channel));
     }
 
+    // A new passkey is also recorded in the household's list before the
+    // answer goes back (lib/passkey_sync.dart): one more agent run.
     Future<void> settle(WidgetTester t) async {
-      for (var i = 0; i < 20; i++) {
+      for (var i = 0; i < 50; i++) {
         await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
         await t.pump(const Duration(milliseconds: 50));
       }

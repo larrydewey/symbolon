@@ -176,6 +176,8 @@ class VaultItem {
   static VaultItem? parse(String line) {
     final p = line.trim().split(' ');
     if (p.length < 3 || p.length > 6) return null;
+    // The household's passkey list (SPEC 10.3.1) is the Passkeys page's.
+    if (p[0] == 'webauthn') return null;
     final flags = p.length == 6 ? p[5].split(',') : const <String>[];
     if (flags.any((f) => f != 'protected' && f != 'newer')) return null;
     final newer = flags.contains('newer');

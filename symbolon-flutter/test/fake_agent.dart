@@ -115,10 +115,23 @@ case "$1 $2" in
         echo "attestation-object a3" ;;
       synced)
         # an imported passkey for example.com, account alice (user handle 0707)
-        echo "passkey dddd $(printf example.com | od -An -tx1 | tr -d ' \n') 0707 $(printf alice | od -An -tx1 | tr -d ' \n') - 04ee -" ;;
+        [ -f "$D/retired-dddd" ] || echo "passkey dddd $(printf example.com | od -An -tx1 | tr -d ' \n') 0707 $(printf alice | od -An -tx1 | tr -d ' \n') - 04ee -" ;;
       retire)
+        touch "$D/retired-$5"
         echo "retired $(printf example.com | od -An -tx1 | tr -d ' \n')"
         echo "note 00" ;;
+      list)
+        # The household's passkey list: "$D/household" as the agent prints it.
+        [ -f "$D/household" ] && cat "$D/household"; true ;;
+      record)
+        # Each line after the PIN: recorded, or removed when "$D/removed-CID" is there.
+        printf '%s\n' "$IN" | tail -n +2 | while read -r RPH CID REST; do
+          [ -n "$CID" ] || continue
+          if [ -f "$D/removed-$CID" ]; then echo "removed $CID"; else echo "recorded $CID"; fi
+        done ;;
+      forget)
+        [ -f "$D/forget-fails" ] && { echo "device: cannot reach the relay" >&2; exit 1; }
+        touch "$D/removed-$5"; echo "removed $5" ;;
       assert)
         # The progress lines of a signature (SPEC 10.4.1). "$D/hold-checking"
         # or "$D/hold-signing" holds it at that stage while the file is there;

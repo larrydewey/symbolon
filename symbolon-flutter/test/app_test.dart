@@ -80,7 +80,8 @@ void main() {
     await registerPasskey(t, 'bank.example.org');
     await pin(t, '2468');
     expect(find.byKey(const Key('passkey-bank.example.org')), findsOneWidget);
-    expect(settings.credentials.single.id, hasLength(64));
+    // The unlock also synced the imported passkeys (lib/passkey_sync.dart).
+    expect(settings.credentials.where((c) => !c.synced).single.id, hasLength(64));
     final saved = (await t.runAsync(() => settings.file.readAsString()))!;
     expect(saved, contains('bank.example.org'));
     expect(saved, isNot(contains('2468')));

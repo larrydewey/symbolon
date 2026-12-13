@@ -13,6 +13,7 @@ import 'applinks.dart';
 import 'biometric.dart';
 import 'cli.dart';
 import 'main.dart' show loadSettings;
+import 'passkey_sync.dart';
 import 'settings.dart';
 import 'signing.dart';
 import 'webauthn.dart';
@@ -93,7 +94,16 @@ class _PasskeyPageState extends State<PasskeyPage> {
   String get dir => widget.settings.deviceDir;
 
   late final CreateRequest? cr = create ? CreateRequest.parse(rq['requestJson'] as String, origin) : null;
-  late final Credential? cred = create ? null : widget.settings.credentials.where((c) => c.id == rq['cid']).firstOrNull;
+  // A credential ID this device has not heard of but that has a Symbolon
+  // ID's form: another device of the household made it (SPEC 10.3.1). The
+  // agent signs for it if it is the household's, and refuses it if not.
+  late final Credential? cred = create
+      ? null
+      : (widget.settings.credentials.where((c) => c.id == rq['cid']).firstOrNull ??
+          (symbolonShaped('${rq['cid'] ?? ''}') && rpId.isNotEmpty && !widget.settings.removedPasskeys.contains((rq['cid'] as String).toLowerCase())
+              ? Credential(rpId, (rq['cid'] as String).toLowerCase(), '')
+              : null));
+  bool get fromElsewhere => cred != null && !widget.settings.credentials.any((c) => c.id == cred!.id);
   String get rpId => create ? cr!.rpId : ((rq['rp'] as String?) ?? '');
 
   // A new passkey for an account whose passkey was imported from another
@@ -202,9 +212,20 @@ class _PasskeyPageState extends State<PasskeyPage> {
           Credential(c.rpId, id, pub, userName: c.userName, displayName: c.displayName, userHandle: toHex(c.userId)));
       final old = replacing;
       if (old != null) await widget.settings.addCredential(old.replaced(id));
+      // Into the household's list before the answer goes back (this screen
+      // closes with it), so the other devices know it; ten seconds at most,
+      // or it is offered at the app's next unlock.
+      try {
+        await offerNew(cli, widget.settings, dir, p, timeout: const Duration(seconds: 10));
+      } on Object {
+        // Offered at the next sync instead.
+      }
       await widget.host.finish(
           registrationResponse(cidHex: id, publicKeyHex: pub, authDataHex: ad, attestationHex: r.field('attestation-object') ?? '', clientDataJSON: cdj));
     } else {
+      // A passkey this device learned of by using it: kept, so it is offered
+      // here next time; the next sync completes it and records it.
+      if (fromElsewhere) await widget.settings.addCredential(cred!);
       await widget.host.finish(
           assertionResponse(cidHex: cred!.id, authDataHex: ad, signatureDerHex: r.field('signature-der') ?? '', userHandleHex: cred!.userHandle, clientDataJSON: cdj));
     }

@@ -27,6 +27,7 @@ echo "tests/app_e2e.sh: $(tests/app_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)
 echo "tests/pq_e2e.sh: $(tests/pq_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/pq_passkey_vectors.sh: $(tests/pq_passkey_vectors.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/pq_passkey_e2e.sh: $(tests/pq_passkey_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
+echo "tests/passkeysync_e2e.sh: $(tests/passkeysync_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/cli_e2e.sh (TLS): $(TLS=1 tests/cli_e2e.sh 2>&1 | grep -E "PASS|FAIL" | head -1)"
 echo "tests/tpm_e2e.sh: $(tests/tpm_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"
 echo "tests/tpm_da_e2e.sh: $(tests/tpm_da_e2e.sh 2>&1 | grep -E "PASS|FAIL|SKIP" | head -1)"

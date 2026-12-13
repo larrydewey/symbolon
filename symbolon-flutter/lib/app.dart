@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'biometric.dart';
 import 'cli.dart';
 import 'favicons.dart';
+import 'passkey_sync.dart';
 import 'session.dart';
 import 'settings.dart';
 
@@ -16,7 +17,10 @@ class App {
   final PinSession session;
   App(this.settings) : session = PinSession(keepMinutes: settings.keepUnlockedMinutes) {
     session.unlocker = () => Bio.unlock('Unlock Symbolon');
-    session.onUnlock = beacon;
+    session.onUnlock = (pin) async {
+      await beacon(pin);
+      await syncPasskeys(cli, settings, dir, pin);
+    };
   }
 
   /// The unlock beacon (SPEC 14.4): after every unlock, under either PIN,

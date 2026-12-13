@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
 import '../favicons.dart';
+import '../passkey_sync.dart';
 import '../settings.dart';
 import '../validate.dart' as v;
 import '../widgets.dart';
@@ -28,15 +30,48 @@ class _PasskeysPageState extends State<PasskeysPage> {
   void initState() {
     super.initState();
     query.addListener(() => setState(() {}));
+    // A sync after an unlock (lib/passkey_sync.dart) changes the list while
+    // this page shows it.
+    app.settings.addListener(_changed);
     // Passkeys the system made through the passkey screen are added to the
     // settings file apart from this app.
     app.settings.reloadCredentials();
   }
 
+  void _changed() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    app.settings.removeListener(_changed);
     query.dispose();
     super.dispose();
+  }
+
+  /// The household's list now (SPEC 10.3.1): passkeys made on the other
+  /// devices come in, and this device's go out.
+  Future<void> syncNow() async {
+    final r = await app.withPin(context, (p) => runTask(context, 'Looking for passkeys from your other devices', () => syncPasskeys(app.cli, app.settings, app.dir, p, force: true), usually: 'a few seconds'),
+        note: 'Unlock to look for passkeys from your other devices.');
+    if (!mounted || r == null) return;
+    if (!r.ok) return;   // runTask said why
+    final n = app.settings.credentials.where((c) => !c.synced).length;
+    toast(context, r.localCopy != null ? 'Your box could not be reached: showing what this device last saw.' : '$n passkey${n == 1 ? '' : 's'} across your devices');
+  }
+
+  /// Removes [c] from every device (the household's list marks it removed);
+  /// a passkey that is not a Symbolon one (no such list for it) only here.
+  Future<bool> removeEverywhere(Credential c) async {
+    if (!symbolonShaped(c.id)) {
+      await app.settings.removeCredential(c.id);
+      return true;
+    }
+    final r = await app.withPin(context, (p) => runTask(context, 'Removing the passkey for ${c.rp}', () => app.cli.waForget(app.dir, c.id, p), usually: 'a few seconds'));
+    if (r == null) return false;
+    if (!r.ok) return false;   // runTask said why; it stays on every device
+    await app.settings.addRemoved([c.id]);
+    return true;
   }
 
   Future<void> register() async {
@@ -71,11 +106,18 @@ class _PasskeysPageState extends State<PasskeysPage> {
     );
     final name = rp.text.trim().toLowerCase();
     if (go != true || name.isEmpty || !mounted) return;
-    final r = await app.withPin(context, (p) => runTask(context, 'Creating a passkey for $name', () => app.cli.register(app.dir, name, p, duress: duress), usually: 'a few seconds'));
+    String? used;
+    final r = await app.withPin(context, (p) {
+      used = p;
+      return runTask(context, 'Creating a passkey for $name', () => app.cli.register(app.dir, name, p, duress: duress), usually: 'a few seconds');
+    });
     final id = r?.field('credential-id');
     final pub = r?.field('public-key');
     if (r == null || !r.ok || id == null || pub == null) return;
     await app.settings.addCredential(Credential(name, id, pub, duress: duress));
+    // The other devices learn of it now, not at this app's next unlock.
+    final pin = used;
+    if (pin != null) unawaited(offerNew(app.cli, app.settings, app.dir, pin));
     if (mounted) {
       setState(() {});
       toast(context, 'Passkey for $name created');
@@ -171,8 +213,8 @@ class _PasskeysPageState extends State<PasskeysPage> {
                 final sure = await showDialog<bool>(
                   context: ctx,
                   builder: (d) => AlertDialog(
-                    title: Text('Remove ${c.rp} from this list?'),
-                    content: Text('This device will no longer offer it when you sign in to ${c.rp}. The site still lists the passkey: '
+                    title: Text('Remove ${c.rp} from your devices?'),
+                    content: Text('None of your devices will offer it when you sign in to ${c.rp}. The site still lists the passkey: '
                         'remove it in the site\'s security settings too if you no longer use it.'),
                     actions: [
                       TextButton(onPressed: () => Navigator.of(d).pop(false), child: const Text('Cancel')),
@@ -182,7 +224,7 @@ class _PasskeysPageState extends State<PasskeysPage> {
                 );
                 if (sure != true || !ctx.mounted) return;
                 Navigator.of(ctx).pop();
-                await app.settings.removeCredential(c.id);
+                await removeEverywhere(c);
                 if (mounted) setState(() {});
               },
             ),
@@ -306,8 +348,14 @@ class _PasskeysPageState extends State<PasskeysPage> {
                 'so a stolen device alone cannot use it.'),
             SizedBox(height: 12),
             Text('To get one, sign up or open a site\'s security settings and choose to create a passkey: Symbolon offers to keep it. '
-                'It then shows up here.'),
+                'It then shows up here, and on your other devices.'),
           ]),
+        // The list fills from the household's after each unlock; this looks now.
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+              key: const Key('passkeys-sync'), onPressed: syncNow, icon: const Icon(Icons.sync), label: const Text('Look for passkeys from your other devices')),
+        ),
         if (cs.isNotEmpty) ...[
           FilterBar(
             query: query,

@@ -1,0 +1,330 @@
+// The household's list of its Symbolon passkeys (SPEC 10.3.1), kept in the
+// vault so that every device knows them. A Threshold passkey needs no
+// stored record to sign: its credential ID carries the nonce and a tag
+// under the household's chain code, and any device of the household
+// derives its key from the site and that ID (threshold.resid). What a
+// device cannot derive is that the passkey exists, which account it is
+// for, and whether it is usable under the duress PIN. Before this list
+// only the app of the device that made a passkey knew those, so the other
+// devices could not offer it.
+//
+// A record is a vault item named "webauthn " + the credential ID in hex,
+// of type "webauthn", with the fields
+//   rp_id          the relying party's ID
+//   credential_id  the credential ID, lowercase hex (32 bytes)
+//   public_key     its point, SEC1 uncompressed, hex: derived here from the
+//                  household key, never taken from the caller
+//   user_handle    the site's user handle, hex
+//   username, display_name   the account, as the site named it
+//   duress         "1": usable under the duress PIN
+//   created        when it was recorded (Unix seconds)
+//   removed        when a device removed it (Unix seconds); the record
+//                  stays, so that a device that still lists it drops it
+//                  and does not record it again
+// Its name gives it a fixed item ID, so two devices that record the same
+// passkey write the same item, and a write that loses a race merges
+// (publish_items).
+//
+//   symbolon device webauthn record DIR
+//     PIN, then one line per passkey, up to an empty line:
+//     "RP-HEX CID-HEX USER-HEX USERNAME-HEX DISPLAY-HEX DURESS" (text hex of
+//     UTF-8, "-" when empty; DURESS 1 or 0). Prints per line "recorded CID",
+//     "known CID" (recorded before), "removed CID" (a device removed it:
+//     drop it) or "refused CID REASON-HEX". One vault version for all.
+//   symbolon device webauthn list DIR
+//     PIN; "passkey CID RP-HEX USER-HEX USERNAME-HEX DISPLAY-HEX PUBLIC-HEX
+//     FLAGS" per record, FLAGS "duress", "removed", both comma-separated,
+//     or "-". Under the real PIN it also puts the passkeys marked for the
+//     duress PIN into this device's duress subset (duresscli.resid) when
+//     they are not there yet: a device that did not make the passkey then
+//     signs for it under the duress PIN as the one that made it does.
+//   symbolon device webauthn forget DIR CID
+//     PIN; marks the passkey removed for every device.
+
+import "../types.resid";
+import "../vault/vault.resid";
+import "../threshold/threshold.resid";
+import "state.resid";
+import "common.resid";
+import "device.resid";
+import "vaultcli.resid";
+import "protect.resid";
+import "crypto.resid";
+import "cose.resid";
+import "duresscli.resid";
+
+pub Str record_name(List(Int) cid) { return "webauthn " + hex_encode(cid); }
+
+// At most this many lines in one `record` (an app's whole list).
+Int max_records() { return 1000; }
+
+// ─── One line of `record` ───────────────────────────────────────────
+
+pub type PasskeyLine = { Str rp; List(Int) cid; List(Int) user; Str username; Str display; Bool duress; };
+
+// The line read, or None for a malformed one.
+pub Option(PasskeyLine) passkey_line(Str l) {
+    List(Str) p = str_split(str_trim(l), " ");
+    if (p.len() != 6 || (p[5] != "0" && p[5] != "1")) { return None; }
+    List(Int) cid = cose_hex_decode(p[1]);
+    if (cid.len() != 32 || !hex_digits_only(p[1])) { return None; }
+    Str r = text_hex(p[0])?;
+    Str u = text_hex(p[3])?;
+    Str d = text_hex(p[4])?;
+    List(Int) h = bytes_hex(p[2])?;
+    if (str_len(r) == 0 || str_len(r) > 253) { return None; }
+    if (h.len() > 64 || str_len(u) > 1024 || str_len(d) > 1024) { return None; }
+    return Some(PasskeyLine {.rp = r, .cid = cid, .user = h, .username = u, .display = d, .duress = p[5] == "1"});
+}
+
+Bool hex_digits_only(Str s) { List(Int) b = utf8(s); return b.len() % 2 == 0 && hex_lower(b, 0); }
+Bool hex_lower(List(Int) b, Int i) {
+    if (i >= b.len()) { return true; }
+    Int c = b[i];
+    return ((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) && hex_lower(b, i + 1);
+}
+
+// "-" is empty; anything else must be hex.
+Option(List(Int)) bytes_hex(Str s) {
+    List(Int) none = [];
+    if (s == "-") { return Some(none); }
+    if (!hex_digits_only(s)) { return None; }
+    return Some(cose_hex_decode(s));
+}
+
+Option(Str) text_hex(Str s) {
+    Option(List(Int)) ob = bytes_hex(s);
+    return match ob { None => None, Some(b) => Some(text_of(b)) };
+}
+
+// ─── Records in the vault ───────────────────────────────────────────
+
+pub type PasskeyRecord = { Str rp; List(Int) cid; List(Int) pub; List(Int) user; Str username; Str display; Bool duress; Bool removed; };
+
+@requires(declassify)
+PasskeyRecord record_of(List(FieldPlain) fs) {
+    return PasskeyRecord {.rp = field_text(fs, "rp_id"), .cid = cose_hex_decode(field_text(fs, "credential_id")), .pub = cose_hex_decode(field_text(fs, "public_key")),
+                          .user = cose_hex_decode(field_text(fs, "user_handle")), .username = field_text(fs, "username"), .display = field_text(fs, "display_name"),
+                          .duress = field_text(fs, "duress") == "1", .removed = str_len(field_text(fs, "removed")) > 0};
+}
+
+// Every record in a view. Records are never protected items; one that
+// is (moved there by hand) is skipped, as the Synced scan skips them.
+@requires(declassify)
+pub List(PasskeyRecord) records_all(List(Item) items, List(Secret(UInt(8))) vk, List(Int) vid, Int i, ListBuf(PasskeyRecord) acc) {
+    if (i >= items.len()) { return acc.finish(); }
+    if (item_is_protected(items[i])) { return records_all(items, vk, vid, i + 1, acc); }
+    Result(List(FieldPlain), SymbolonError) r = item_open(vk, vid, items[i]);
+    return records_all(items, vk, vid, i + 1, match r {
+        Err(_) => acc,
+        Ok(fs) => if (field_text(fs, "type") == "webauthn" && cose_hex_decode(field_text(fs, "credential_id")).len() == 32) { acc.push(record_of(fs)) } else { acc }
+    });
+}
+
+// The fields of a record (a removed one keeps what it had).
+List(FieldPlain) record_fields(Str rp, List(Int) cid, List(Int) pub, List(Int) user, Str username, Str display, Bool duress, Str created, Str removed) {
+    List(FieldPlain) base = [pf("name", record_name(cid)), pf("type", "webauthn"), pf("rp_id", rp), pf("credential_id", hex_encode(cid)), pf("public_key", hex_encode(pub))];
+    List(FieldPlain) more = (if (user.len() > 0) { [pf("user_handle", hex_encode(user))] } else { [] })
+        .concat(if (str_len(username) > 0) { [pf("username", username)] } else { [] })
+        .concat(if (str_len(display) > 0) { [pf("display_name", display)] } else { [] })
+        .concat(if (duress) { [pf("duress", "1")] } else { [] })
+        .concat(if (str_len(created) > 0) { [pf("created", created)] } else { [] })
+        .concat(if (str_len(removed) > 0) { [pf("removed", removed)] } else { [] });
+    return base.concat(more);
+}
+
+Str hxt(Str s) { return if (str_len(s) == 0) { "-" } else { hex_encode(utf8(s)) }; }
+
+FieldPlain pf(Str n, Str v) { return FieldPlain {.name = n, .value = secret_bytes(utf8(v))}; }
+
+// Whether the item under a record's name is one this file may read and
+// change: none, or a standard item of type "webauthn" that opens. Anything
+// else there (an item someone named so, a protected one) is left alone.
+@requires(declassify)
+Bool record_slot_ok(Option(Item) old, List(Secret(UInt(8))) vk, List(Int) vid) {
+    return match old {
+        None => true,
+        Some(it) => !item_is_protected(it) && match item_open(vk, vid, it) { Err(_) => false, Ok(fs) => field_text(fs, "type") == "webauthn" }
+    };
+}
+
+Str slot_taken() { return "another item has this passkey's record name"; }
+
+// ─── `device webauthn record` ───────────────────────────────────────
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Int device_wa_record(Str dir) {
+    Result(Opened, Str) ro = open_vault(dir);
+    return match ro { Err(m) => dfail(m), Ok(o) => record_lines(dir, o, read_record_lines(ListBuf(), 0)) };
+}
+
+// The lines after the PIN, up to an empty line or the end (one more than
+// allowed at most, to tell that there were too many).
+List(Str) read_record_lines(ListBuf(Str) acc, Int n) {
+    Str l = str_trim(read_pin());
+    if (str_len(l) == 0 || n > max_records()) { return acc.finish(); }
+    return read_record_lines(acc.push(l), n + 1);
+}
+
+@requires(filesystem, network, device, declassify, clock, environment)
+Int record_lines(Str dir, Opened o, List(Str) ls) {
+    if (ls.len() > max_records()) { return dfail(f"at most {max_records()} passkeys at a time"); }
+    RecordStep s = record_each(dir, o, ls, 0, RecordStep {.items = o.st.items, .out = [], .changed = false, .bad = ""});
+    if (str_len(s.bad) > 0) { return dfail(s.bad); }
+    if (s.changed && publish_items(dir, o, s.items) != 0) { return 1; }
+    return print_lines(s.out, 0);
+}
+
+Int print_lines(List(Str) ls, Int i) {
+    if (i >= ls.len()) { return 0; }
+    println(ls[i]);
+    return print_lines(ls, i + 1);
+}
+
+// The items as they become, the lines to print, whether any item changed,
+// and a failure that stops the whole run.
+type RecordStep = { List(Item) items; List(Str) out; Bool changed; Str bad; };
+
+@requires(filesystem, network, device, declassify, clock, environment)
+RecordStep record_each(Str dir, Opened o, List(Str) ls, Int i, RecordStep s) {
+    if (i >= ls.len() || str_len(s.bad) > 0) { return s; }
+    Option(PasskeyLine) ol = passkey_line(ls[i]);
+    return record_each(dir, o, ls, i + 1, match ol {
+        None => RecordStep {.items = s.items, .out = s.out.concat(["refused - " + hex_encode(utf8(f"line {i + 1} is not RP CID USER USERNAME DISPLAY DURESS"))]), .changed = s.changed, .bad = ""},
+        Some(l) => record_one(dir, o, l, s)
+    });
+}
+
+@requires(filesystem, network, device, declassify, clock, environment)
+RecordStep record_one(Str dir, Opened o, PasskeyLine l, RecordStep s) {
+    Str c = hex_encode(l.cid);
+    // Only a credential this household made for this site: its tag checks
+    // under the household's chain code (A-12).
+    Option(List(Int)) on = credential_nonce(o.u.real.cc, l.rp, l.cid);
+    return match on {
+        None => RecordStep {.items = s.items, .out = s.out.concat(["refused " + c + " " + hex_encode(utf8("not a Symbolon passkey of this household for " + l.rp))]), .changed = s.changed, .bad = ""},
+        Some(nonce) => record_checked(dir, o, l, nonce, s)
+    };
+}
+
+@requires(filesystem, network, device, declassify, clock, environment)
+RecordStep record_checked(Str dir, Opened o, PasskeyLine l, List(Int) nonce, RecordStep s) {
+    Str c = hex_encode(l.cid);
+    List(Secret(UInt(8))) vk = o.p.vk;
+    List(Int) id = item_id_of(vk, record_name(l.cid));
+    Option(Item) old = item_by_id(s.items, id, 0);
+    if (!record_slot_ok(old, vk, o.p.vid)) { return RecordStep {.items = s.items, .out = s.out.concat(["refused " + c + " " + hex_encode(utf8(slot_taken()))]), .changed = s.changed, .bad = ""}; }
+    Option(PasskeyRecord) have = match old { None => None, Some(it) => match item_open(vk, o.p.vid, it) { Err(_) => None, Ok(fs) => Some(record_of(fs)) } };
+    return match have {
+        Some(h) => RecordStep {.items = s.items, .out = s.out.concat([(if (h.removed) { "removed " } else { "known " }) + c]), .changed = s.changed, .bad = ""},
+        None => record_new(dir, o, l, nonce, old, id, s)
+    };
+}
+
+@requires(filesystem, network, device, declassify, clock, environment)
+RecordStep record_new(Str dir, Opened o, PasskeyLine l, List(Int) nonce, Option(Item) old, List(Int) id, RecordStep s) {
+    List(Int) pub = credential_pubkey(o.vh.head.quorum.root_pubkey, tweak_scalar(o.u.real.cc, l.rp, nonce));
+    if (pub.len() != 65) { return RecordStep {.items = s.items, .out = s.out, .changed = s.changed, .bad = "the household key is not a point"}; }
+    List(FieldPlain) fs = record_fields(l.rp, l.cid, pub, l.user, l.username, l.display, l.duress, f"{clock_now_seconds()}", "");
+    Result(Item, Str) ri = reseal_item(dir, opened_ctx(o), o.p.vk, o.p.vid, old, id, "password", fs);
+    return match ri {
+        Err(m) => RecordStep {.items = s.items, .out = s.out, .changed = s.changed, .bad = m},
+        Ok(it) => RecordStep {.items = without_item(s.items, id, 0, ListBuf()).concat([it]), .out = s.out.concat(["recorded " + hex_encode(l.cid)]), .changed = true, .bad = ""}
+    };
+}
+
+// ─── `device webauthn list` ─────────────────────────────────────────
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Int device_wa_list(Str dir) {
+    Result(View, Str) rv = open_view(dir);
+    return match rv {
+        Err(m) => dfail(m),
+        Ok(v) => list_and_adopt(dir, v, records_all(v.st.items, v.vk, v.vid, 0, ListBuf()))
+    };
+}
+
+@requires(filesystem, declassify)
+Int list_and_adopt(Str dir, View v, List(PasskeyRecord) rs) {
+    // The duress view (no context) holds no records, and has no real
+    // profile to put anything in a subset with.
+    Option(Opener) cx = v.ctx;
+    _ = match cx { None => 0, Some(x) => adopt_subset(dir, x.u, rs, 0) };
+    return print_records(rs, 0);
+}
+
+// Each live record marked for the duress PIN that this device's subset
+// lacks goes into it; one that does not fit (the subset is full) or whose
+// ID does not check is said on standard error and left out.
+@requires(filesystem, declassify)
+Int adopt_subset(Str dir, Unlocked u, List(PasskeyRecord) rs, Int i) {
+    if (i >= rs.len() || u.kind != 1) { return 0; }
+    PasskeyRecord r = rs[i];
+    Bool want = r.duress && !r.removed && match in_duress_subset(dir, u.real.dek, r.cid) { None => false, Some(b) => !b };
+    _ = if (want) { adopt_one(dir, u, r) } else { 0 };
+    return adopt_subset(dir, u, rs, i + 1);
+}
+
+@requires(filesystem, declassify)
+Int adopt_one(Str dir, Unlocked u, PasskeyRecord r) {
+    Option(List(Int)) on = credential_nonce(u.real.cc, r.rp, r.cid);
+    return match on {
+        None => not_ours(r),
+        Some(nonce) => adopt_nonce(dir, u, r, nonce)
+    };
+}
+
+Int not_ours(PasskeyRecord r) { eprintln("device: the passkey " + hex_encode(r.cid) + " for " + r.rp + " is not this household's: not added for the duress PIN"); return 1; }
+
+@requires(filesystem, declassify)
+Int adopt_nonce(Str dir, Unlocked u, PasskeyRecord r, List(Int) nonce) {
+    if (!update_duress(dir, u.real, r.cid, bn_to_be(tweak_scalar(u.real.cc, r.rp, nonce), 32), true)) {
+        eprintln("device: the passkey for " + r.rp + " could not be added for the duress PIN (the duress subset may be full)");
+        return 1;
+    }
+    eprintln("device: the passkey for " + r.rp + " now works under the duress PIN on this device too");
+    return 0;
+}
+
+Int print_records(List(PasskeyRecord) rs, Int i) {
+    if (i >= rs.len()) { return 0; }
+    PasskeyRecord r = rs[i];
+    Str flags = if (r.duress && r.removed) { "duress,removed" } else { if (r.duress) { "duress" } else { if (r.removed) { "removed" } else { "-" } } };
+    println("passkey " + hex_encode(r.cid) + " " + hxt(r.rp) + " " + (if (r.user.len() == 0) { "-" } else { hex_encode(r.user) }) + " " + hxt(r.username) + " " + hxt(r.display)
+            + " " + (if (r.pub.len() == 0) { "-" } else { hex_encode(r.pub) }) + " " + flags);
+    return print_records(rs, i + 1);
+}
+
+// ─── `device webauthn forget` ───────────────────────────────────────
+
+@requires(filesystem, network, device, declassify, clock, provision, environment)
+pub Int device_wa_forget(Str dir, Str cid_hex) {
+    List(Int) cid = cose_hex_decode(cid_hex);
+    if (cid.len() != 32 || !hex_digits_only(cid_hex)) { return dfail("a Symbolon passkey's credential ID is 32 bytes, in hex"); }
+    Result(Opened, Str) ro = open_vault(dir);
+    return match ro { Err(m) => dfail(m), Ok(o) => forget_in(dir, o, cid) };
+}
+
+// The record marked removed; a passkey never recorded gets a record that
+// says only that, so that a device that still lists it does not record it
+// later.
+@requires(filesystem, network, device, declassify, clock, environment)
+Int forget_in(Str dir, Opened o, List(Int) cid) {
+    List(Secret(UInt(8))) vk = o.p.vk;
+    List(Int) id = item_id_of(vk, record_name(cid));
+    Option(Item) old = item_by_id(o.st.items, id, 0);
+    if (!record_slot_ok(old, vk, o.p.vid)) { return dfail(slot_taken()); }
+    Option(List(FieldPlain)) ofs = match old { None => None, Some(it) => match item_open(vk, o.p.vid, it) { Err(_) => None, Ok(fs) => Some(fs) } };
+    Str now = f"{clock_now_seconds()}";
+    List(FieldPlain) fs = match ofs {
+        None => record_fields("", cid, [], [], "", "", false, "", now),
+        Some(x) => if (str_len(field_text(x, "removed")) > 0) { x } else { x.concat([pf("removed", now)]) }
+    };
+    Result(Item, Str) ri = reseal_item(dir, opened_ctx(o), vk, o.p.vid, old, id, "password", fs);
+    return match ri {
+        Err(m) => dfail(m),
+        Ok(it) => if (publish_items(dir, o, without_item(o.st.items, id, 0, ListBuf()).concat([it])) != 0) { 1 } else { forgot_line(cid) }
+    };
+}
+
+Int forgot_line(List(Int) cid) { println("removed " + hex_encode(cid)); return 0; }

@@ -1,0 +1,55 @@
+// The household's passkey list (src/agent/passkeys.resid): reading the
+// lines `device webauthn record` takes. The end-to-end behaviour (two
+// devices, the vault, the duress subset) is tests/passkeysync_e2e.sh.
+import "passkeys.resid";
+import "cose.resid";
+
+Str cid_hex() { return "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"; }
+Str hx(Str s) { return hex_encode(utf8(s)); }
+
+test "a full line is read, text from hex" {
+    Option(PasskeyLine) o = passkey_line(hx("login.example.com") + " " + cid_hex() + " 0a0b " + hx("jo") + " " + hx("Jo Doe") + " 1");
+    expect(match o { None => false, Some(_) => true }).toEqual(true);
+    PasskeyLine l = o else { PasskeyLine {.rp = "", .cid = [], .user = [], .username = "", .display = "", .duress = false} };
+    expect(l.rp).toEqual("login.example.com");
+    expect(hex_encode(l.cid)).toEqual(cid_hex());
+    expect(hex_encode(l.user)).toEqual("0a0b");
+    expect(l.username).toEqual("jo");
+    expect(l.display).toEqual("Jo Doe");
+    expect(l.duress).toEqual(true);
+}
+
+test "empty text and user handle are -" {
+    Option(PasskeyLine) o = passkey_line(hx("a.example") + " " + cid_hex() + " - - - 0");
+    PasskeyLine l = o else { PasskeyLine {.rp = "", .cid = [0], .user = [0], .username = "x", .display = "x", .duress = true} };
+    expect(l.rp).toEqual("a.example");
+    expect(l.user.len()).toEqual(0);
+    expect(l.username).toEqual("");
+    expect(l.display).toEqual("");
+    expect(l.duress).toEqual(false);
+}
+
+Bool refused(Str l) { return match passkey_line(l) { None => true, Some(_) => false }; }
+
+test "malformed lines are refused" {
+    Str rp = hx("a.example");
+    // too few and too many fields
+    expect(refused(rp + " " + cid_hex() + " - - -")).toEqual(true);
+    expect(refused(rp + " " + cid_hex() + " - - - 0 x")).toEqual(true);
+    // DURESS other than 0 or 1
+    expect(refused(rp + " " + cid_hex() + " - - - 2")).toEqual(true);
+    // a credential ID that is not 32 bytes, or not hex
+    expect(refused(rp + " 0011 - - - 0")).toEqual(true);
+    expect(refused(rp + " " + cid_hex() + "00 - - - 0")).toEqual(true);
+    expect(refused(rp + " zz112233445566778899aabbccddeeff00112233445566778899aabbccddeeff - - - 0")).toEqual(true);
+    // no site, or a field that is not hex
+    expect(refused("- " + cid_hex() + " - - - 0")).toEqual(true);
+    expect(refused(rp + " " + cid_hex() + " xyz - - 0")).toEqual(true);
+    expect(refused(rp + " " + cid_hex() + " - abc - 0")).toEqual(true);
+    // a user handle over 64 bytes (WebAuthn's limit)
+    expect(refused(rp + " " + cid_hex() + " " + hex_encode(utf8("0123456789012345678901234567890123456789012345678901234567890123x")) + " - - 0")).toEqual(true);
+}
+
+test "a record's name is fixed by its credential ID" {
+    expect(record_name(cose_hex_decode(cid_hex()))).toEqual("webauthn " + cid_hex());
+}

@@ -553,6 +553,9 @@ pub Int list_items(View v, Int form, Int i) {
 @requires(declassify)
 Int print_entry(List(FieldPlain) fs, Bool has_secret, Int form, Bool prot, Bool newer) {
     Str t = type_of(fs, has_secret);
+    // The household's passkey list (passkeys.resid) is the Passkeys
+    // screen's, not items to show or edit.
+    if (t == "webauthn") { return 0; }
     Str name = field_text(fs, "name");
     Str shown = if (str_len(name) == 0 && newer) { "(an item saved by a newer Symbolon)" } else { name + if (newer) { " (newer)" } else { "" } };
     if (form == 0) { println(shown); return 0; }

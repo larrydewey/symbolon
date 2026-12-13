@@ -24,16 +24,31 @@ class Credential {
   // [replacedBy] is the credential ID of the one that replaced it.
   final bool synced;
   final String replacedBy;
+  // A Symbolon passkey this device has offered to the household's list in
+  // the vault (SPEC 10.3.1, lib/passkey_sync.dart): recorded there, known
+  // there already, or refused. One not yet offered is offered at the next
+  // sync; one offered is not offered again.
+  final bool offered;
   const Credential(this.rp, this.id, this.publicKey,
-      {this.duress = false, this.userName = '', this.displayName = '', this.userHandle = '', this.synced = false, this.replacedBy = ''});
+      {this.duress = false, this.userName = '', this.displayName = '', this.userHandle = '', this.synced = false, this.replacedBy = '', this.offered = false});
 
-  Credential replaced(String by) =>
-      Credential(rp, id, publicKey, duress: duress, userName: userName, displayName: displayName, userHandle: userHandle, synced: synced, replacedBy: by);
+  Credential replaced(String by) => copy(replacedBy: by);
+
+  Credential copy({String? publicKey, bool? duress, String? userName, String? displayName, String? userHandle, String? replacedBy, bool? offered}) =>
+      Credential(rp, id, publicKey ?? this.publicKey,
+          duress: duress ?? this.duress,
+          userName: userName ?? this.userName,
+          displayName: displayName ?? this.displayName,
+          userHandle: userHandle ?? this.userHandle,
+          synced: synced,
+          replacedBy: replacedBy ?? this.replacedBy,
+          offered: offered ?? this.offered);
 
   Map<String, dynamic> toJson() => {
         'rp': rp, 'id': id, 'publicKey': publicKey, 'duress': duress, 'userName': userName, 'displayName': displayName, 'userHandle': userHandle,
         if (synced) 'synced': true,
         if (replacedBy.isNotEmpty) 'replacedBy': replacedBy,
+        if (offered) 'offered': true,
       };
 
   static Credential fromJson(Map<String, dynamic> j) => Credential(j['rp'] as String, j['id'] as String, j['publicKey'] as String,
@@ -42,7 +57,8 @@ class Credential {
       displayName: (j['displayName'] as String?) ?? '',
       userHandle: (j['userHandle'] as String?) ?? '',
       synced: (j['synced'] as bool?) ?? false,
-      replacedBy: (j['replacedBy'] as String?) ?? '');
+      replacedBy: (j['replacedBy'] as String?) ?? '',
+      offered: (j['offered'] as bool?) ?? false);
 
   /// The lines of `device webauthn synced`: "passkey CID RP USER USERNAME
   /// DISPLAY PUBLIC-KEY REPLACED-BY", text in hex, "-" for none.
@@ -77,6 +93,9 @@ class Settings extends ChangeNotifier {
   // number of times each password was seen, and the protected items skipped.
   // Kept so the vault, the item and the fill windows can warn.
   Map<String, BreachFindings> breach = {};
+  // Symbolon passkeys a device removed for the household (SPEC 10.3.1):
+  // never offered again, even when a site names one (lib/passkey_sync.dart).
+  Set<String> removedPasskeys = {};
 
   // Not saved: what this run of the app found. On Android, where the agent
   // reaches the Keystore through the app (SYMBOLON_KEYSTORE), and whether
@@ -114,15 +133,39 @@ class Settings extends ChangeNotifier {
       s.darkStyle = (j['darkStyle'] as String?) ?? s.darkStyle;
       s.credentials = ((j['credentials'] as List?) ?? []).map((e) => Credential.fromJson(e as Map<String, dynamic>)).toList();
       s.breach = BreachFindings.allFromJson(j['breach']);
+      s.removedPasskeys = _ids(j['removedPasskeys']);
     } on FormatException {
       // A damaged file: start from the defaults rather than refuse to open.
     }
     return s;
   }
 
+  static Set<String> _ids(Object? j) => {for (final x in (j is List ? j : const [])) if (x is String) x};
+
+  static int _saves = 0;
+
+  // A read-change-save is synchronous, with no wait in the middle: a sync
+  // in the background (lib/passkey_sync.dart) and a change on screen then
+  // cannot each read the file before the other saved, so neither change is
+  // lost. The file is small.
+  Future<void> _atomically(void Function() change) async {
+    await Future<void>.value();   // as reloadCredentials; the change itself runs whole
+    change();
+    notifyListeners();
+  }
+
+  /// Written whole: a new file renamed over the old one, so the passkey
+  /// screens and the provider, which read it while this app syncs, never
+  /// see it half written.
   Future<void> save() async {
-    await file.parent.create(recursive: true);
-    await file.writeAsString(const JsonEncoder.withIndent('  ').convert({
+    _saveSync();
+    notifyListeners();
+  }
+
+  void _saveSync() {
+    file.parent.createSync(recursive: true);
+    final tmp = File('${file.path}.new-$pid-${_saves++}');
+    tmp.writeAsStringSync(const JsonEncoder.withIndent('  ').convert({
       'binary': binary,
       'deviceDir': deviceDir,
       'chromium': chromium,
@@ -134,12 +177,13 @@ class Settings extends ChangeNotifier {
       'darkStyle': darkStyle,
       'credentials': credentials.map((c) => c.toJson()).toList(),
       if (breach.isNotEmpty) 'breach': {for (final e in breach.entries) e.key: e.value.toJson()},
+      if (removedPasskeys.isNotEmpty) 'removedPasskeys': (removedPasskeys.toList()..sort()),
     }));
-    notifyListeners();
+    tmp.renameSync(file.path);
   }
 
-  Future<void> update({String? binary, String? deviceDir, String? chromium, int? keepUnlockedMinutes, String? demoUrl, bool? tutorialSeen, bool? siteIcons, String? themeMode, String? darkStyle}) async {
-    await reloadCredentials();   // what the other windows wrote is kept
+  Future<void> update({String? binary, String? deviceDir, String? chromium, int? keepUnlockedMinutes, String? demoUrl, bool? tutorialSeen, bool? siteIcons, String? themeMode, String? darkStyle}) => _atomically(() {
+    _reloadSync();   // what the other windows wrote is kept
     this.binary = binary ?? this.binary;
     this.deviceDir = deviceDir ?? this.deviceDir;
     this.chromium = chromium ?? this.chromium;
@@ -149,63 +193,88 @@ class Settings extends ChangeNotifier {
     this.siteIcons = siteIcons ?? this.siteIcons;
     this.themeMode = themeMode ?? this.themeMode;
     this.darkStyle = darkStyle ?? this.darkStyle;
-    await save();
-  }
+    _saveSync();
+  });
 
   // The passkey, fill and autofill screens the system opens run apart from
   // the app and write the same file: read what they change again before
   // changing it.
   Future<void> reloadCredentials() async {
+    await Future<void>.value();   // never notify inside the build that asked (initState)
+    if (_reloadSync()) notifyListeners();
+  }
+
+  bool _reloadSync() {
     try {
-      if (!await file.exists()) return;
-      final j = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      if (!file.existsSync()) return false;
+      final j = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
       credentials = ((j['credentials'] as List?) ?? []).map((e) => Credential.fromJson(e as Map<String, dynamic>)).toList();
       breach = BreachFindings.allFromJson(j['breach']);
-      notifyListeners();
+      removedPasskeys = _ids(j['removedPasskeys']);
+      return true;
     } on FormatException {
-      // keep what is in memory
+      return false;   // keep what is in memory
     }
   }
 
-  Future<void> addCredential(Credential c) async {
-    await reloadCredentials();
+  Future<void> addCredential(Credential c) => _atomically(() {
+    _reloadSync();
     credentials = [...credentials.where((x) => x.id != c.id), c];
-    await save();
-  }
+    _saveSync();
+  });
 
   /// The imported passkeys as the agent lists them now, in place of those
   /// this file had.
-  Future<void> setSynced(List<Credential> synced) async {
-    await reloadCredentials();
+  Future<void> setSynced(List<Credential> synced) => _atomically(() {
+    _reloadSync();
     credentials = [...credentials.where((x) => !x.synced), ...synced];
-    await save();
-  }
+    _saveSync();
+  });
 
-  Future<void> removeCredential(String id) async {
-    await reloadCredentials();
+  /// The Symbolon passkeys changed by a sync with the household's list
+  /// ([change] gets this file's list as it is now, read again, and gives
+  /// the new one): see lib/passkey_sync.dart.
+  Future<void> updateCredentials(List<Credential> Function(List<Credential>) change) => _atomically(() {
+    _reloadSync();
+    credentials = change(credentials);
+    _saveSync();
+  });
+
+  /// [ids] removed for the household: dropped here and never offered again.
+  Future<void> addRemoved(Iterable<String> ids) => _atomically(() {
+    final add = {for (final i in ids) i.toLowerCase()};
+    _reloadSync();
+    if (add.every(removedPasskeys.contains) && !credentials.any((c) => !c.synced && add.contains(c.id))) return;
+    removedPasskeys = {...removedPasskeys, ...add};
+    credentials = [for (final c in credentials) if (c.synced || !add.contains(c.id)) c];
+    _saveSync();
+  });
+
+  Future<void> removeCredential(String id) => _atomically(() {
+    _reloadSync();
     credentials = credentials.where((x) => x.id != id).toList();
-    await save();
-  }
+    _saveSync();
+  });
 
   /// How many times [name]'s password was seen in breaches at the last
   /// check of [share]'s vault; null when it was not found (or not checked).
   int? breachedCount(String name, {String share = ''}) => breach[share]?.items[name];
 
-  Future<void> setBreach(String share, BreachFindings f) async {
-    await reloadCredentials();
+  Future<void> setBreach(String share, BreachFindings f) => _atomically(() {
+    _reloadSync();
     breach = {...breach, share: f};
-    await save();
-  }
+    _saveSync();
+  });
 
   /// [name] no longer has the password the last check found (it was
   /// changed, renamed away or deleted).
-  Future<void> clearBreached(String name, {String share = ''}) async {
-    await reloadCredentials();
+  Future<void> clearBreached(String name, {String share = ''}) => _atomically(() {
+    _reloadSync();
     final f = breach[share];
     if (f == null || !f.items.containsKey(name)) return;
     breach = {...breach, share: f.without(name)};
-    await save();
-  }
+    _saveSync();
+  });
 }
 
 class BreachFindings {
